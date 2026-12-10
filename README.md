@@ -62,15 +62,22 @@ Things to know before you go live:
 - **Cost.** Every task has a spend cap (`cap_usd`, default $5 per run). When a task reaches it, the council decides
   among more budget, another approach, the fallback, or parking the order. The dashboard shows the spend per task and
   per order. The live preset starts with 3 loops and 1 approach per task, to keep costs down.
-- **Safety.** Live agents run shell commands on this machine, without a sandbox, in their task folder. Run live
-  orders on a machine or VM you are comfortable giving that access to.
+- **Safety.** Live agents run shell commands on this machine, in their task folder.
+  - Install `bubblewrap` and `socat` (`sudo apt install bubblewrap socat`). Their commands then run in Claude Code's
+    sandbox: they can't reach the factory's server or read its database, and they can't write outside their folder.
+  - Without those two programs, the dashboard shows **No sandbox**. Deny rules still block the agents' file tools
+    from the database and the checkers' folders, and every transcript is scanned for attempts to reach the factory's
+    controls. A determined agent with a shell could still get around this, so run live orders on a machine or VM you
+    are comfortable giving that access to.
+  - The **Sandbox** setting chooses `auto` (use it when installed), `required` (refuse to run live agents without
+    it) or `off`.
 - **Rule P5** says the checker comes from another model family. With only Claude configured, maker and checker share a
   family, and the dashboard shows a P5 warning. Set the checker to another family's CLI in Settings (the `command`
   backend: an argv template with `{prompt_file}`, `{workdir}`, `{model}`, `{schema_file}`). For example, the
   installed `gemini` CLI can serve as the checker.
-- **Hidden tests.** Hidden tests live only in the database and in throwaway folders while they run. Every maker
-  folder and transcript is scanned for the hidden tests' canary strings. A hit voids the try and is written to the
-  journal as a P5 breach.
+- **Hidden tests.** Hidden tests live only in the database and in throwaway folders while they run. The checker's
+  own transcript is deleted once its tests are stored. Every maker folder and transcript is scanned for the hidden
+  tests' canary strings. A hit voids the try and is written to the journal as a P5 breach.
 - **What a real order needs.** The blueprint's own tasks need real resources:
   - the model's weights and a machine that can run them (`run-reference`);
   - a signed process-kit agreement (`sign-access`);

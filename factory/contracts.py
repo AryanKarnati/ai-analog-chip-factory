@@ -119,7 +119,9 @@ class TaskState:
     restart: bool = False               # an input moved while it was active
     run_open: bool = False              # a run (one or more tries) is in progress
     last_outcome: str | None = None     # 'pass' | 'fail' | 'error' | 'void' | 'expired' | None
-    spent_usd: float = 0.0
+    spent_usd: float = 0.0              # spend of the current run; reset when a new run opens (cap_usd is per run)
+    spent_total_usd: float = 0.0        # spend of every run of this task in this order
+    errors: int = 0                     # consecutive runs that ended in an error (not a failed test); 3 parks the order
     cap_usd: float = 5.0
     max_tries: int = 3
     inputs: dict[str, int] = field(default_factory=dict)        # dep task id -> result_version the last post stood on
@@ -216,6 +218,7 @@ class AgentCall:
     seed: int = 0
     meta: dict = field(default_factory=dict)   # e.g. {"try": 2, "approach": 1, "kind": "make", "canary": "..."}
     cancel: Any = None            # a threading.Event; when set, the backend stops the agent at once (lease lost)
+    deny_paths: list = field(default_factory=list)  # absolute paths the agent may not read or edit (DB, checker folders)
 
 
 @dataclass
@@ -359,6 +362,9 @@ class Settings:
     dryrun_speed: float = 0.5              # seconds of wall time per blueprint sim time unit (tests use ~0.01)
     dryrun_seed: int = 2026
     dryrun_request_rate: float = 0.02      # chance a dry-run maker opens a request (becomes a lab task)
+    dryrun_cost_usd: float = 0.0           # simulated cost of each dry-run agent call (tests use it to reach the cap)
+    sandbox: str = "auto"                  # 'auto' | 'required' | 'off': run live agents' Bash in Claude Code's sandbox
+    sandbox_domains: list[str] = field(default_factory=list)  # extra network domains a sandboxed agent may reach
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -389,6 +395,11 @@ LIVE_PRESET: dict = {
                 {"type": "claude-code", "model": "sonnet", "family": "anthropic"},
                 {"type": "claude-code", "model": "haiku", "family": "anthropic"}],
 }
+
+# Names a maker may give its numbers: no slashes, so a number can never land on a key the engine or checker owns.
+NAME_RE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"
+RESERVED_NAMES = frozenset({"summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools"})
+SANDBOX_MODES = ("auto", "required", "off")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUEPRINT_JSON = REPO_ROOT / "parallel" / "src" / "data.json"

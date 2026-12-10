@@ -394,6 +394,92 @@ posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.subm
 
 ---------------------------------------------------------------------------------------------------
 
+### 5.4 Hardening rules (review round 2)
+
+**Pages a maker may write (engine).**
+- A number's `name` must match `contracts.NAME_RE` (letters, digits, `_ . -`; no `/`; ≤ 64 chars). It must not be
+  one of `contracts.RESERVED_NAMES` (summary, artifacts, signature, accepted, open, hidden, case, form, tools).
+  Otherwise the number is refused with an error event "{task} used a number name the factory keeps for itself:
+  {name}." or "... a number name that is not allowed: {name}."
+- The keys `<task>/open`, `<task>/hidden` and `<task>/case/<n>` on the tests page belong to the checker and the
+  engine only. A task with `tests` in its writes may post ordinary numbers there (eval sets, sealed prompt files)
+  under other names.
+- A number with no `page` goes to `orders` if the task writes `orders`, else to the first page in its writes. The
+  maker's prompt lists the pages it may write and the name rule.
+- Artifacts are hashed and copied (`_stash`) before the engine lock is taken. The copy is content-addressed, so
+  doing it twice is harmless.
+
+**Errors are not hot loops.**
+- The task loop validates every answer (numbers need a `name` and a `value`, pages must be strings) before
+  `post`. An invalid answer, or a `post` that raises ValueError, is a **failed try** whose case is the error.
+- Any other error calls `engine.give_up(order, task, loop, reason)`. It releases the lease and adds 1 to
+  `state.errors`. At 3 consecutive errors it parks the order with the note "{task} hit the same error 3 times:
+  {reason}. The order is parked until a person resumes it." `errors` resets on a post or a failed try.
+- A failing council, a bad backend type, or a missing sandbox that the settings require all end up here.
+- `apply_council` ignores reopen ids that are not tasks of the order. It journals them as a finding instead of
+  raising.
+
+**Spend.**
+- `state.spent_usd` is this run's spend. It is reset to 0 when a new run opens (`claim` with `run_open` False).
+  `cap_usd` is per run.
+- `state.spent_total_usd` adds up every run's spend. `engine.spent(order)` is the sum of all tasks'
+  `spent_total_usd`.
+
+**Restarts and shutdown.**
+- `engine.recover()` runs at server and CLI start. It releases every lease held by a loop (not the foundry lease),
+  logs "The factory restarted. {task} goes back to the ready list.", and returns the count.
+- `TaskLoop.cancel_all()` sets the cancel event of every run in flight. `LoopPool.stop()` calls it before joining
+  its threads. Server shutdown stops the pool.
+- Each claim's working folder is `try-<n>-<6 hex>` (unique per claim), so a loop whose lease expired can never
+  write into its successor's folder.
+
+**Signatures, journal, foundry.**
+- `sign` bumps the result version only when what it covers, or the signer, changes. Re-signing the same thing
+  does not make dependents stale.
+- Journal keys hash the kind and the text.
+- A checker that cannot write a runnable test fails the try with `fail_try(..., kind="finding")`. That journals a
+  finding: no tests case, and it is not shown to makers as a case.
+- `foundry_result` finishes the open foundry attempt (outcome pass/fail). Bundles keep each artifact's path
+  relative to the task's output folder.
+
+**Approach hints.** `state.approach_hint` is set by `apply_council` only for "another approach" and "the
+fallback". The task loop reads it from the state for the next try. It is cleared when the run posts.
+
+**P5/P8 without and with a sandbox.**
+- Checker transcripts hold the hidden test, so after the checker's tests are stored, its `transcript.jsonl` is
+  deleted. A `transcript.txt` with one line per tool call (tool names, no inputs) and the final summary is kept.
+  The server never serves transcripts of role `checker`.
+- Every agent call carries `deny_paths`: the database files (`runs/factory.sqlite*`) and the order's `checker/`
+  folder, plus other tries' folders for makers.
+- The Claude Code backend always sends permission deny rules for them: `Read(//<path>/**)` and
+  `Edit(//<path>/**)`, plus `Read(//<db file>)`.
+- With `settings.sandbox` "auto" or "required", when `bwrap` and `socat` are on PATH, it also sends Claude Code's
+  sandbox:
+  ```
+  {"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false,
+               "failIfUnavailable": true, "filesystem": {"denyRead": deny_paths},
+               "network": {"allowedDomains": settings.sandbox_domains}}}
+  ```
+  A sandboxed Bash command cannot reach the factory's server (no localhost) or read the database.
+- With "required" and no `bwrap`/`socat`, the call fails with "The sandbox is required but bubblewrap and socat
+  are not installed." That ends in `give_up`, which parks the order after 3.
+- "off" sends no sandbox.
+- After every maker and red-team call the task loop scans the transcript for the factory's controls: the database
+  file name, `/api/orders`, `/api/settings`, `-m factory`, and the order's checker folder path. A hit voids the
+  approach and journals "P8 breach: a maker reached the factory's controls."
+- `/api/health` and `doctor` report `sandbox: available | missing`. The dashboard shows "Agents run without a
+  sandbox" next to the mode badge when the maker is live and the sandbox is missing.
+- None of this is a full guarantee without the sandbox. README says so.
+
+**Dry run.**
+- Dry-run makers post numbers only to pages in the task's writes (the loop passes `meta["writes"]`).
+- They write a short `transcript.txt`.
+- Every dry-run call reports `cost_usd = settings.dryrun_cost_usd`, so tests can reach the spend cap and the
+  council.
+
+**Tools built by tasks.** The tools page stores a maker-built tool's path relative to `runs/<order>/`.
+`materialize` resolves it there (the registry gets `runs_dir`), not relative to the current directory.
+
 ## 6. Agents (backends/, prompts.py, council.py)
 
 ### 6.1 Backends — `make_backend(cfg: AgentConfig, settings: Settings) -> AgentBackend`
