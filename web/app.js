@@ -31,7 +31,14 @@
     ['sky130A', 'Process kit: SKY130', 'The open SKY130 process kit: the rules and devices for one chip process.'],
     ['ihp-sg13g2', 'Process kit: IHP SG13G2', 'The open IHP SG13G2 process kit: the rules and devices the Pilot uses.']
   ];
-  const BACKENDS = [['dryrun', 'dry run (simulated, no model)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
+  const SANDBOX_TEXT = "Live agents can run shell commands on this machine. Install bubblewrap and socat (sudo apt install bubblewrap socat) so their commands run in Claude Code's sandbox.";
+  const SANDBOX_OPTS = [['auto', 'auto'], ['required', 'required'], ['off', 'off']];
+  const SANDBOX_HELP = [
+    ['auto', 'auto: use the sandbox when bubblewrap and socat are installed; otherwise run without it.'],
+    ['required', 'required: refuse to run live agents unless the sandbox is installed.'],
+    ['off', 'off: never use the sandbox, even when it is installed.']
+  ];
+  const BACKENDS = [['dryrun', 'dry run (simulated)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
   const FOUNDRY = [['dryrun', 'dry run (simulated)'], ['local-precheck', 'local checks only'], ['manual', 'a person records the answer']];
   // The same values as factory/presets.py. give_up_first: the checkbox's preset state (null sends the preset's list).
   const PRESETS = {
@@ -62,7 +69,13 @@
   const enc = encodeURIComponent;
   const money = n => '$' + Number(n || 0).toFixed(2);
   const pct = p => Math.round((p || 0) * 100) + '%';
-  const clock = ts => (ts ? new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
+  const two = n => String(n).padStart(2, '0');
+  // 24-hour HH:MM:SS (no AM/PM, so it never wraps onto a second line).
+  const clock = ts => {
+    if (!ts) return '';
+    const d = new Date(ts * 1000);
+    return two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds());
+  };
   const base = () => '/api/orders/' + enc(ST.orderId);
 
   // Writes HTML into an element only when it changed, so buttons keep keyboard focus during the 1 s refresh.
@@ -215,6 +228,9 @@
         ? 'Dry run: the agents are simulated. No model is called.'
         : 'Live: a model does the work through the local Claude Code CLI.';
     }
+    const sb = $('#sandbox-badge');
+    sb.hidden = !sandboxWarning();
+    sb.title = SANDBOX_TEXT;
     const p5 = $('#p5-badge');
     const p5Bad = (!!s && s.p5_ok === false) || !!(ST.order && ST.order.settings && ST.order.settings.p5_ok === false);
     p5.hidden = !p5Bad;
@@ -224,6 +240,13 @@
     $('#needs-you').hidden = !wait;
     $('#needs-you').textContent = wait === 1 ? 'Needs you (1)' : 'Needs you (' + wait + ')';
     $('#needs-you').title = 'A person must sign or answer before the order can go on.';
+  }
+  // True when a live maker runs without the sandbox: the setting is "off", or bubblewrap/socat are missing.
+  // If the server does not send the sandbox block yet, there is no warning.
+  function sandboxWarning() {
+    const s = ST.settings, sb = ST.health && ST.health.sandbox;
+    if (!s || !s.maker || s.maker.type === 'dryrun' || !sb) return false;
+    return s.sandbox === 'off' || !sb.available;
   }
   const STATUS_ORDER_LIST = () => ['done', 'active', 'ready', 'blocked', 'person'];
 
@@ -380,7 +403,6 @@
     if (!ST.orderId || !ST.order || !ST.spec || !ST.snap) return;
     const o = ST.order, snap = ST.snap, form = o.form || {};
     const targets = form.targets || {};
-    const budget = form.budget_usd ? money(form.budget_usd) : 'no limit set';
     const total = ST.spec.tasks.length;
     const done = snap.counts.done || 0;
     $('#ov-title').textContent = o.name;
@@ -391,7 +413,7 @@
       <dt title="Running: loops take tasks. Paused: nothing moves until you press Start. Parked: the council stopped it, a person may resume.">Status</dt><dd>${esc(statusWord)}</dd>
       <dt>Model</dt><dd>${esc(form.model || '—')}</dd>
       <dt>Targets</dt><dd>${esc(targets.tokens_per_s ? Number(targets.tokens_per_s).toLocaleString() + ' tokens/s' : 'no speed target')}${targets.context_len ? ', ' + esc(Number(targets.context_len).toLocaleString()) + ' tokens of context' : ''}${targets.users_per_chip ? ', ' + esc(targets.users_per_chip) + ' user(s) per chip' : ''}</dd>
-      <dt title="Money spent on agents so far, out of the budget.">Spent</dt><dd class="num">${money(snap.spent_usd)} of ${esc(budget)}</dd>
+      <dt title="Money spent on agents so far, out of the budget.">Spent</dt><dd class="num">${form.budget_usd ? money(snap.spent_usd) + ' of ' + money(form.budget_usd) : money(snap.spent_usd)}</dd>
       <dt title="Tasks posted and not stale, out of all tasks in this order.">Tasks done</dt><dd class="num">${done} of ${total}</dd>
     </dl>`);
     const bars = (ST.spec.stages || []).map(s => {
@@ -404,11 +426,28 @@
     }).join('');
     put('#ov-stages', `<div class="d-bars">${bars}</div>`);
     const loops = (ST.spec.pool && ST.spec.pool.loops) || [];
-    const rows = loops.map(l => {
+    // Idle loops in a row are identical, so they collapse into one line: "loop-01 … loop-10: idle, waiting for a ready task".
+    const rowsL = [];
+    let idleRun = null;
+    loops.forEach(l => {
       const x = (snap.leases || []).find(z => z.loop === l);
-      if (!x) return `<li><span class="d-loop-id">${esc(l)}</span><span class="d-muted">idle, waiting for a ready task</span><span></span></li>`;
+      if (!x) {
+        if (!idleRun) { idleRun = []; rowsL.push({ idle: idleRun }); }
+        idleRun.push(l);
+        return;
+      }
+      idleRun = null;
+      rowsL.push({ lease: x, loop: l });
+    });
+    const rows = rowsL.map(r => {
+      if (r.idle) {
+        const a = r.idle[0], b = r.idle[r.idle.length - 1];
+        if (a === b) return `<li><span class="d-loop-id">${esc(a)}</span><span class="d-muted">idle, waiting for a ready task</span><span></span></li>`;
+        return `<li class="d-loop-run"><span class="d-loop-id">${esc(a)} … ${esc(b)}:</span> <span class="d-muted">idle, waiting for a ready task</span></li>`;
+      }
+      const x = r.lease;
       const step = x.step ? esc(x.step) : 'working';
-      return `<li><span class="d-loop-id">${esc(l)}</span>
+      return `<li><span class="d-loop-id">${esc(r.loop)}</span>
         <span class="d-loop-task"><button type="button" data-act="open" data-id="${esc(x.task)}">${esc(x.task)}</button>
         <span class="d-muted"> · ${step}</span></span>
         <span class="d-bar" role="img" aria-label="${pct(x.progress)} done"><i style="width:${pct(x.progress)}"></i></span></li>`;
@@ -591,9 +630,9 @@
     const sign = t.sign && s.status === 'person'
       ? `<div class="d-person-act"><button class="btn person" type="button" data-act="sign" data-id="${esc(id)}">${esc(t.sign)}</button></div>` : '';
     const attempts = (d.attempts || []).length
-      ? `<table class="d-table"><thead><tr><th scope="col">Try</th><th scope="col">Role</th><th scope="col">Result</th><th scope="col">Cost</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Transcript</span></th></tr></thead><tbody>${
-        d.attempts.map(a => `<tr><td class="num">${esc(a.try_n)}</td><td>${esc(a.role)}</td><td>${esc(a.outcome)}</td><td class="num">${money(a.cost_usd)}</td><td>${esc(a.summary)}</td>
-          <td><button class="btn" type="button" data-act="transcript" data-aid="${esc(a.id)}" data-tid="${esc(id)}">Tail</button></td></tr>`).join('')}</tbody></table>`
+      ? `<table class="d-table d-att"><thead><tr><th scope="col">Try</th><th scope="col">Role</th><th scope="col">Result</th><th scope="col">Cost</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Transcript</span></th></tr></thead><tbody>${
+        d.attempts.map(a => `<tr><td class="num d-nw">${esc(a.try_n)}</td><td class="d-nw">${esc(a.role)}</td><td class="d-nw">${esc(a.outcome)}</td><td class="num d-nw">${money(a.cost_usd)}</td><td class="d-sum">${esc(a.summary)}</td>
+          <td class="d-nw"><button class="btn" type="button" data-act="transcript" data-aid="${esc(a.id)}" data-tid="${esc(id)}">Tail</button></td></tr>`).join('')}</tbody></table>`
       : '<p class="d-muted">No tries yet.</p>';
     const entries = (d.entries || []).length
       ? `<ul class="d-list">${d.entries.map(e => `<li><span class="mono">${esc(e.key)}</span> ${rungBadge(e.rung)} <span class="d-val">${esc(preview(e.value))}</span></li>`).join('')}</ul>`
@@ -796,8 +835,10 @@
           <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."></label>
           <label class="field"><span>Spend cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."></label>
           <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>
+          ${s.sandbox !== undefined ? `<label class="field"><span>Sandbox</span><select name="sandbox" title="How live agents' shell commands are run">${opts(SANDBOX_OPTS, s.sandbox)}</select></label>` : ''}
           <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>
         </div>
+        ${s.sandbox !== undefined ? `<ul class="d-sandbox-help" aria-label="What each sandbox setting does">${SANDBOX_HELP.map(([v, t]) => `<li><b class="mono">${esc(v)}</b>: ${esc(t.slice(v.length + 2))}</li>`).join('')}</ul>` : ''}
         ${agentFields('maker', 'Maker (writes the design)', s.maker)}
         ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
         ${seats}`);
@@ -815,7 +856,11 @@
         <span><span class="d-st ${ok ? 'd-st-done' : 'd-st-blocked'}" title="${ok ? 'Found on this computer.' : 'Not found on this computer.'}">${ok ? 'found' : 'missing'}</span>
         ${ok ? `<br><span class="mono d-muted">${esc(path)}</span>` : ''}</span></li>`;
     };
-    const progs = HEALTH_PROGRAMS.map(([k, name, why]) => row(h.programs[k], name, why)).join('');
+    const sb = h.sandbox;
+    const sandboxRow = sb ? `<li><span><b>Sandbox</b><br><span class="d-muted">${esc(SANDBOX_TEXT)}</span></span>
+        <span><span class="d-st ${sb.available ? 'd-st-done' : 'd-st-blocked'}" title="${sb.available ? 'bubblewrap and socat found on this computer.' : 'bubblewrap or socat is not installed.'}">${sb.available ? 'available' : 'missing'}</span>
+        ${sb.available ? `<br><span class="mono d-muted">${esc([sb.bwrap, sb.socat].filter(Boolean).join(', '))}</span>` : ''}</span></li>` : '';
+    const progs = HEALTH_PROGRAMS.map(([k, name, why]) => row(h.programs[k], name, why)).join('') + sandboxRow;
     const pdks = HEALTH_PDKS.map(([k, name, why]) => row(h.pdks[k], name, why)).join('');
     return `<h3 class="d-label">Programs</h3><ul class="d-health">${progs}</ul>
       <h3 class="d-label">Process kits</h3><ul class="d-health">${pdks}</ul>`;
@@ -835,7 +880,9 @@
     const s = ST.settings;
     const seats = (s.council || []).map((c, i) => agent('council-' + i, c));
     const cb = root.querySelector('[name="autostart"]');
+    const sbx = root.querySelector('[name="sandbox"]');
     return {
+      ...(sbx ? { sandbox: sbx.value } : {}),
       pool_size: Math.round(num('pool_size', 'Loops')), approaches: Math.round(num('approaches', 'Approaches')),
       max_tries: Math.round(num('max_tries', 'Max tries')), cap_usd: num('cap_usd', 'Spend cap'),
       foundry: val('foundry'), autostart: !!(cb && cb.checked),
