@@ -1,0 +1,96 @@
+"""Order presets, the order form (DESIGN.md §8.2.1) and the two settings presets (dryrun, live)."""
+from __future__ import annotations
+
+import copy
+
+from factory.contracts import LIVE_PRESET, Settings
+
+GIVE_UP_ORDER = ["users per chip", "tokens/J", "context length", "tokens/s"]
+
+ORDER1: dict = {
+    "name": "Order 1 — Llama 3.1 8B",
+    "preset": "order1",
+    "model": "meta-llama/Llama-3.1-8B",
+    "decoding": "greedy",
+    "targets": {
+        "tokens_per_s": 20000,
+        "context_len": 131072,
+        "users_per_chip": 1,
+        "tokens_per_j": None,
+        "accuracy_floor": 0.99,
+    },
+    "budget_usd": None,
+    "process_candidates": [],
+    "adapters_allowed": False,
+    "give_up_first": list(GIVE_UP_ORDER),
+    "notes": "",
+}
+
+PILOT: dict = {
+    "name": "Pilot — tiny model on IHP SG13G2",
+    "preset": "pilot",
+    "model": "roneneldan/TinyStories-1M",
+    "decoding": "greedy",
+    "targets": {
+        "tokens_per_s": 1000,
+        "context_len": 256,
+        "users_per_chip": 1,
+        "tokens_per_j": None,
+        "accuracy_floor": 0.99,
+    },
+    "budget_usd": None,
+    "process_candidates": ["IHP SG13G2 (open PDK)"],
+    "adapters_allowed": False,
+    "give_up_first": ["tokens/s", "context length"],
+    "notes": "",
+}
+
+PRESETS: dict[str, dict] = {"order1": ORDER1, "pilot": PILOT}
+
+SETTINGS_PRESETS: dict[str, dict] = {
+    "dryrun": Settings().to_dict(),
+    "live": Settings.from_dict({**Settings().to_dict(), **copy.deepcopy(LIVE_PRESET)}).to_dict(),
+}
+
+
+def _split_candidates(value) -> list[str]:
+    """The dashboard sends a text box ("a, b" or one per line); the API also accepts a list."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = value.replace("\n", ",").split(",")
+        return [p.strip() for p in parts if p.strip()]
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
+def order_form(body: dict) -> dict:
+    """Fill a posted order form from its preset. Missing (or null) top-level fields take the preset's value;
+    targets merge key by key; give_up_first may be a list or the dashboard's checkbox (True = the preset's list)."""
+    body = dict(body or {})
+    preset_name = body.get("preset") or "order1"
+    if preset_name not in PRESETS:
+        raise ValueError(f"There is no preset named {preset_name!r}. Use order1 or pilot.")
+    base = copy.deepcopy(PRESETS[preset_name])
+    form: dict = {}
+    for key in ("name", "model", "decoding", "budget_usd", "adapters_allowed", "notes"):
+        v = body.get(key)
+        form[key] = base[key] if v is None else v
+    form["preset"] = preset_name
+    targets = dict(base["targets"])
+    for k, v in (body.get("targets") or {}).items():
+        targets[k] = v
+    form["targets"] = targets
+    form["process_candidates"] = _split_candidates(
+        body["process_candidates"] if body.get("process_candidates") is not None else base["process_candidates"])
+    gu = body.get("give_up_first")
+    if gu is None:
+        form["give_up_first"] = base["give_up_first"]
+    elif isinstance(gu, bool):
+        form["give_up_first"] = list(GIVE_UP_ORDER) if gu else []
+    else:
+        form["give_up_first"] = [str(x) for x in gu]
+    form["adapters_allowed"] = bool(form["adapters_allowed"])
+    if not form["name"]:
+        form["name"] = base["name"]
+    form["notes"] = form["notes"] or ""
+    return form

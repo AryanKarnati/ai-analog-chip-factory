@@ -1,0 +1,315 @@
+"""The command line (DESIGN.md §8.3): `python -m factory <command>`.
+
+serve, order, run, status, sign, foundry, doctor. Each command opens the same SQLite file under --runs.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from factory import contracts, presets
+from factory.blueprint import Blueprint
+from factory.contracts import FOUNDRY_LEASE, Settings
+from factory.engine import Engine
+from factory.store import Store
+from factory.tools import ToolRegistry
+
+FOUNDRY_NONE = "Nothing is waiting for the foundry."
+AUTO_SIGNER = "cli --auto-sign"
+
+
+def _open(runs: str | None):
+    """Open the store, blueprint, tools and engine under the runs folder."""
+    root = Path(runs) if runs else contracts.RUNS_DIR
+    root.mkdir(parents=True, exist_ok=True)
+    store = Store(root / "factory.sqlite")
+    bp = Blueprint.load()
+    tools = ToolRegistry(bp)
+    engine = Engine(store, bp, root, tools=tools)
+    return store, engine, tools, root
+
+
+def _line(ev: dict) -> str:
+    clock = time.strftime("%H:%M:%S", time.localtime(ev.get("ts") or time.time()))
+    where = f" [{ev['task_id']}]" if ev.get("task_id") else ""
+    return f"{clock} {ev.get('kind', ''):<8}{where} {ev.get('message', '')}"
+
+
+def _need_order(store, oid: str) -> dict | None:
+    o = store.get_order(oid)
+    if o is None:
+        print(f"There is no order named {oid}.", file=sys.stderr)
+    return o
+
+
+# ───────────────────────── commands ─────────────────────────
+
+def cmd_serve(args) -> int:
+    import uvicorn
+    from factory.server import create_app
+
+    app = create_app(runs_dir=Path(args.runs) if args.runs else None)
+    print(f"The factory is on http://{args.host}:{args.port}/", flush=True)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    return 0
+
+
+def cmd_order(args) -> int:
+    store, engine, _, _ = _open(args.runs)
+    try:
+        form = presets.order_form({"preset": args.preset})
+        if args.live:
+            old = engine.settings
+            engine.update_settings(Settings.from_dict(presets.SETTINGS_PRESETS["live"]))
+            try:
+                oid = engine.place_order(form)
+            finally:
+                engine.update_settings(old)
+        else:
+            oid = engine.place_order(form)
+        print(oid)
+        return 0
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+
+
+def cmd_run(args) -> int:
+    try:
+        from factory.taskloop import TaskLoop
+    except ImportError as e:
+        if getattr(e, "name", None) != "factory.taskloop":
+            raise
+        print("The task loop is not installed yet (factory/taskloop.py is missing).", file=sys.stderr)
+        return 1
+    from factory.loops import LoopPool, Supervisor
+
+    store, engine, tools, root = _open(args.runs)
+    pool = sup = None
+    try:
+        oid = args.order
+        o = _need_order(store, oid)
+        if o is None:
+            return 1
+        if o["status"] == "finished":
+            print(f"{oid} is already finished.")
+            return 0
+        last = store.last_event_id(oid)
+        try:
+            engine.set_order_status(oid, "running")
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        pool = LoopPool(engine, TaskLoop(engine, tools, root), size=engine.settings.pool_size)
+        sup = Supervisor(engine, interval=0.5)
+        pool.start()
+        sup.start()
+        deadline = time.monotonic() + args.timeout if args.timeout else None
+        code = 1
+        while True:
+            snap = engine.snapshot(oid, after_event=last)
+            for ev in snap["events"]:
+                print(_line(ev), flush=True)
+                last = max(last, ev["id"])
+            if args.auto_sign:
+                for w in snap["waiting"]:
+                    if w["kind"] == "sign":
+                        try:
+                            engine.sign(oid, w["task"], AUTO_SIGNER)
+                        except ValueError:
+                            pass  # not yet signable (an input is rerunning); tried again next tick
+            if snap["finished"]:
+                code = 0
+                break
+            if engine.store.get_order(oid)["status"] == "parked":
+                print(f"{oid} is parked: the council could not finish it. Run it again to try once more.",
+                      file=sys.stderr)
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                print(f"Timed out after {args.timeout:g} seconds. The order is still open.", file=sys.stderr)
+                break
+            if len(snap["events"]) < 200:
+                time.sleep(0.5)
+        return code
+    except KeyboardInterrupt:
+        print("Stopped. The order stays open; run it again to continue.", file=sys.stderr)
+        return 1
+    finally:
+        if sup is not None:
+            sup.stop()
+        if pool is not None:
+            pool.stop(timeout=10)
+        store.close()
+
+
+def cmd_status(args) -> int:
+    store, engine, _, _ = _open(args.runs)
+    try:
+        o = _need_order(store, args.order)
+        if o is None:
+            return 1
+        snap = engine.snapshot(args.order, after_event=2 ** 62)
+        c = snap["counts"]
+        print(f"{o['name']} ({o['id']}): {o['status']}")
+        if o.get("note"):
+            print(o["note"])
+        print(f"done {c['done']} · active {c['active']} · ready {c['ready']} · blocked {c['blocked']} · "
+              f"person {c['person']}")
+        print(f"Spent ${snap['spent_usd']:.2f}")
+        for w in snap["waiting"]:
+            if w["kind"] == "sign":
+                print(f"Waiting for a signature: {w['task']} ({w['label']})")
+            else:
+                print(f"Waiting for the foundry: {w['task']}")
+        last_id = store.last_event_id(args.order)
+        events = store.events(args.order, after_id=max(0, last_id - 10), limit=10)
+        print("Last events:")
+        for e in events:
+            print("  " + _line({"ts": e.ts, "kind": e.kind, "task_id": e.task_id, "message": e.message}))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_sign(args) -> int:
+    store, engine, _, _ = _open(args.runs)
+    try:
+        if _need_order(store, args.order) is None:
+            return 1
+        if args.task not in engine.task_defs(args.order):
+            print(f"There is no task named {args.task} in order {args.order}.", file=sys.stderr)
+            return 1
+        try:
+            engine.sign(args.order, args.task, args.as_name, args.note or "")
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(f"{args.task} is signed by {args.as_name}.")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_foundry(args) -> int:
+    store, engine, _, _ = _open(args.runs)
+    try:
+        if _need_order(store, args.order) is None:
+            return 1
+        waiting = [s.task_id for s in store.list_states(args.order)
+                   if s.status.value == "active" and s.lease == FOUNDRY_LEASE]
+        if not waiting:
+            print(FOUNDRY_NONE, file=sys.stderr)
+            return 1
+        accepted = bool(args.accept)
+        try:
+            engine.foundry_result(args.order, waiting[0], accepted, args.report or "")
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(f"The foundry {'accepted' if accepted else 'rejected'} the files for {waiting[0]}.")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_doctor(args) -> int:
+    store, engine, tools, _ = _open(args.runs)
+    try:
+        health = tools.health()
+        for group, items in health.items():
+            print(f"{group}:")
+            for name, path in items.items():
+                mark = "found  " if path else "missing"
+                print(f"  {mark} {name:<16} {path or ''}")
+        s = engine.settings
+        print("P5 (the checker is from another model family than the maker):")
+        verdict = "ok" if s.p5_ok() else "NOT OK"
+        print(f"  {verdict}: maker family {s.maker.family!r}, checker family {s.checker.family!r}")
+        if args.ping:
+            claude = os.environ.get("CLAUDE_CODE_BIN") or "claude"
+            try:
+                res = subprocess.run([claude, "-p", "Reply with the single word OK."],
+                                     capture_output=True, text=True, timeout=120)
+                answer = (res.stdout or res.stderr).strip().splitlines()
+                print(f"claude -p answered (exit {res.returncode}): {answer[0] if answer else 'nothing'}")
+            except (OSError, subprocess.SubprocessError) as e:
+                print(f"claude -p did not answer: {e}")
+        return 0
+    finally:
+        store.close()
+
+
+# ───────────────────────── argument parsing ─────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m factory", description="The Analog Chip Factory.")
+    sub = p.add_subparsers(dest="cmd", metavar="command")
+
+    def runs_arg(sp):
+        sp.add_argument("--runs", metavar="DIR", default=None, help="the runs folder (default: ./runs)")
+
+    sp = sub.add_parser("serve", help="run the web server and the dashboard")
+    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--port", type=int, default=8765)
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_serve)
+
+    sp = sub.add_parser("order", help="place an order and print its id")
+    sp.add_argument("--preset", choices=sorted(presets.PRESETS), default="order1")
+    sp.add_argument("--live", action="store_true", help="use the live settings for this order")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_order)
+
+    sp = sub.add_parser("run", help="run an order headlessly until it finishes")
+    sp.add_argument("order")
+    sp.add_argument("--auto-sign", action="store_true", help="sign the person tasks as they appear")
+    sp.add_argument("--timeout", type=float, default=None, metavar="S", help="give up after S seconds")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_run)
+
+    sp = sub.add_parser("status", help="counts, what waits for a person, and the last events")
+    sp.add_argument("order")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("sign", help="sign a person task")
+    sp.add_argument("order")
+    sp.add_argument("task")
+    sp.add_argument("--as", dest="as_name", required=True, metavar="NAME", help="who signs")
+    sp.add_argument("--note", default="")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_sign)
+
+    sp = sub.add_parser("foundry", help="record the foundry's answer")
+    sp.add_argument("order")
+    grp = sp.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--accept", action="store_true")
+    grp.add_argument("--reject", action="store_true")
+    sp.add_argument("--report", default="", metavar="TEXT")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_foundry)
+
+    sp = sub.add_parser("doctor", help="check the programs, the process kits and the P5 setting")
+    sp.add_argument("--ping", action="store_true", help="also make one tiny `claude -p` call")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_doctor)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 1
+    return int(args.func(args) or 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
