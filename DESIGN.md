@@ -413,21 +413,28 @@ posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.subm
 - Dry-run council seats asked the spend-cap question lean like a sensible person: more budget 55%, another approach
   25%, the fallback 15%, park 5%.
 - Artifacts are hashed and copied (`_stash`) before the engine lock is taken. The copy is content-addressed, so
-  doing it twice is harmless.
+  doing it twice is harmless. It is written to a temp file and moved into place with `os.replace`, so a reader never
+  sees half a file.
+- Library entries are keyed by block name, not by task. A task that writes the library may offer a newer version of
+  a block another task offered; versions keep every offer. This is the one page where keys are not under the
+  author's id.
 
 **Errors are not hot loops.**
 - The task loop validates every answer (numbers need a `name` and a `value`, pages must be strings) before
   `post`. An invalid answer, or a `post` that raises ValueError, is a **failed try** whose case is the error.
 - Any other error calls `engine.give_up(order, task, loop, reason)`. It releases the lease and adds 1 to
-  `state.errors`. At 3 consecutive errors it parks the order with the note "{task} hit the same error 3 times:
-  {reason}. The order is parked until a person resumes it." `errors` resets on a post or a failed try.
+  `state.errors`. At 3 errors without a post in between, it parks the order with the note "{task} hit the same
+  error 3 times: {reason}. The order is parked until a person resumes it."
+- `errors` resets only on a post, and when a person resumes a parked order. A failed try does NOT reset it, so a
+  council that keeps crashing after failed tries still parks the order (review round 3).
 - A failing council, a bad backend type, or a missing sandbox that the settings require all end up here.
 - `apply_council` ignores reopen ids that are not tasks of the order. It journals them as a finding instead of
   raising.
 
 **Spend.**
 - `state.spent_usd` is this run's spend. It is reset to 0 when a new run opens (`claim` with `run_open` False).
-  `cap_usd` is per run.
+  `cap_usd` is per run. When a new run opens, `cap_usd` and `max_tries` go back to the order's settings, because
+  what a council granted ("more budget", extra tries) was for that run only.
 - `state.spent_total_usd` adds up every run's spend. `engine.spent(order)` is the sum of all tasks'
   `spent_total_usd`.
 - Council calls count toward the totals but not toward the run's cap (`add_spend(..., counts_to_cap=False)`).
@@ -458,7 +465,9 @@ fallback". The task loop reads it from the state for the next try. It is cleared
   deleted. A `transcript.txt` with one line per tool call (tool names, no inputs) and the final summary is kept.
   The server never serves transcripts of role `checker`.
 - Every agent call carries `deny_paths`: the database files (`runs/factory.sqlite*`) and the order's `checker/`
-  folder, plus other tries' folders for makers.
+  folder, plus, for makers, other tries' folders and the other approaches' folders of the same try.
+- The Claude Code backend writes its `--settings` JSON to a private temp file and passes the file path, not the
+  JSON itself, so a long deny list cannot overflow one command-line argument. The file is deleted when the call ends.
 - The Claude Code backend always sends permission deny rules for them: `Read(//<path>/**)` and
   `Edit(//<path>/**)`, plus `Read(//<db file>)`.
 - With `settings.sandbox` "auto" or "required", when `bwrap` and `socat` are on PATH, it also sends Claude Code's
@@ -473,8 +482,10 @@ fallback". The task loop reads it from the state for the next try. It is cleared
   are not installed." That ends in `give_up`, which parks the order after 3.
 - "off" sends no sandbox.
 - After every maker and red-team call the task loop scans the transcript for the factory's controls: the database
-  file name, `/api/orders`, `/api/settings`, `-m factory`, and the order's checker folder path. A hit voids the
-  approach and journals "P8 breach: a maker reached the factory's controls."
+  file name, `/api/orders`, `/api/settings`, `-m factory`, and the order's checker folder path. Only what the agent
+  ran is scanned: the inputs of its tool calls in `transcript.jsonl`, not tool results. So an `ls` that happens to
+  print `factory.sqlite` is not a breach. A plain `transcript.txt` (dry run, command backend) is scanned whole. A
+  hit voids the approach and journals "P8 breach: a maker reached the factory's controls."
 - `/api/health` and `doctor` report `sandbox: available | missing`. The dashboard shows "Agents run without a
   sandbox" next to the mode badge when the maker is live and the sandbox is missing.
 - None of this is a full guarantee without the sandbox. README says so.
