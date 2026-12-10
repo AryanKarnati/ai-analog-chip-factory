@@ -434,3 +434,25 @@ def test_memory_database_works():
         assert [t.id for t in s.order_tasks("m1")] == ["a"]
     finally:
         s.close()
+
+
+# ───────────────────────── spend and errors on task states (DESIGN §5.4) ─────────────────────────
+
+def test_spend_and_errors_round_trip(store):
+    new_order(store)
+    store.save_state(TaskState(order_id="o1", task_id="a", spent_usd=0.25, spent_total_usd=1.5, errors=2))
+    got = store.get_state("o1", "a")
+    assert (got.spent_usd, got.spent_total_usd, got.errors) == (0.25, 1.5, 2)
+
+
+def test_state_saved_without_the_new_fields_loads_with_defaults(store):
+    import json
+    new_order(store)
+    old = TaskState(order_id="o1", task_id="a").to_dict()
+    for k in ("spent_total_usd", "errors"):
+        old.pop(k)
+    with store.transaction():
+        store._conn.execute("INSERT OR REPLACE INTO task_states (order_id, task_id, state) VALUES (?, ?, ?)",
+                            ("o1", "a", json.dumps(old)))
+    got = store.get_state("o1", "a")
+    assert got.spent_total_usd == 0.0 and got.errors == 0

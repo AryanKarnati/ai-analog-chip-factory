@@ -306,18 +306,24 @@ def test_add_spend_never_raises_for_a_valid_task_without_a_lease(eng):
         eng.add_spend(oid, tid, 0.1)
     assert eng.spent(oid) == pytest.approx(0.1 * 65)
 
-    # a leased task, then the lease goes back: spend still lands
+    # a leased task, then the lease goes back: spend still lands. The claim opens a new run, so this
+    # run's spend starts at 0; the total keeps the 0.1 spent before it.
     take(eng, oid, "trace-ops")
     eng.add_spend(oid, "trace-ops", 0.25)
     eng.release(oid, "trace-ops", "loop-01", "")
     eng.add_spend(oid, "trace-ops", 0.5)
-    assert eng.state(oid, "trace-ops").spent_usd == pytest.approx(0.1 + 0.25 + 0.5)
+    st = eng.state(oid, "trace-ops")
+    assert st.spent_usd == pytest.approx(0.25 + 0.5)
+    assert st.spent_total_usd == pytest.approx(0.1 + 0.25 + 0.5)
 
-    # a finished task (a council or checker call can finish after the post)
+    # a finished task (a council or checker call can finish after the post); the run continues, no reset
     work(eng, oid)
     eng.add_spend(oid, "trace-ops", 1.0)
-    assert eng.state(oid, "trace-ops").status is Status.DONE
-    assert eng.state(oid, "trace-ops").spent_usd == pytest.approx(0.1 + 0.25 + 0.5 + 1.0)
+    st = eng.state(oid, "trace-ops")
+    assert st.status is Status.DONE
+    assert st.spent_usd == pytest.approx(0.25 + 0.5 + 1.0)
+    assert st.spent_total_usd == pytest.approx(0.1 + 0.25 + 0.5 + 1.0)
+    assert eng.spent(oid) == pytest.approx(0.1 * 64 + 0.1 + 0.25 + 0.5 + 1.0)
 
 
 def test_add_spend_on_a_dynamic_lab_task(eng):
@@ -595,3 +601,277 @@ def test_update_settings_persists_and_is_loaded_on_restart(eng, tmp_path, bp, ru
     again = Engine(store, bp, runs_dir, tools=FakeTools(bp))
     assert again.settings.lease_ttl_s == 42.0
     store.close()
+
+
+# ───────────────────────── 15. hardening rules (DESIGN §5.4) ─────────────────────────
+
+def test_tests_page_names_are_refused_and_the_hidden_entry_is_unchanged(eng):
+    oid = new_order(eng)
+    eng.store.put_entry(oid, "tests", "define-evals/hidden", {"sealed": "the cases"}, author="factory", hidden=True)
+    before = eng.store.latest(oid, "tests", "define-evals/hidden", include_hidden=True)
+    take(eng, oid, "define-evals")
+    nums = [{"name": n, "value": 1, "page": "tests"} for n in ["open", "hidden", "x/../y", "summary"]]
+    post_task(eng, oid, "define-evals", extra={"numbers": nums})
+    after = eng.store.latest(oid, "tests", "define-evals/hidden", include_hidden=True)
+    assert after.version == before.version and after.value == before.value and after.hidden
+    assert eng.store.latest(oid, "tests", "define-evals/open", include_hidden=True) is None
+    assert eng.store.latest(oid, "tests", "define-evals/summary", include_hidden=True) is None
+    msgs = messages(eng, oid)
+    assert "define-evals used a number name the factory keeps for itself: open." in msgs
+    assert "define-evals used a number name that is not allowed: x/../y." in msgs
+
+
+def test_unnamed_page_goes_to_the_first_written_page(eng):
+    oid = new_order(eng)
+    take(eng, oid, "define-evals")          # writes only the tests page
+    post_task(eng, oid, "define-evals", extra={"numbers": [{"name": "coverage", "value": 3}]})
+    assert eng.store.latest(oid, "tests", "define-evals/coverage").value == 3
+    assert eng.store.latest(oid, "orders", "define-evals/coverage") is None
+
+
+def test_unnamed_page_goes_to_orders_when_the_task_writes_orders(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={"numbers": [{"name": "rate", "value": 7}]})
+    assert eng.store.latest(oid, "orders", "trace-ops/rate").value == 7
+
+
+def test_task_with_no_writes_refuses_its_numbers_with_one_event(eng):
+    import dataclasses
+    oid = new_order(eng)
+    d = dataclasses.replace(eng.task_def(oid, "trace-ops"), writes=())
+    before = len(messages(eng, oid))
+    changed = eng._write_answer(oid, d, {"numbers": [{"name": "a", "value": 1}, {"name": "b", "value": 2}]},
+                                None, [], {})
+    assert changed is False
+    assert messages(eng, oid)[before:] == ["trace-ops has no page it may write to, so its numbers were refused."]
+    assert eng.store.latest(oid, "orders", "trace-ops/a") is None
+
+
+def test_give_up_three_times_parks_the_order_with_the_note(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    eng.give_up(oid, tid, "loop-01", "the agent crashed")
+    st = eng.state(oid, tid)
+    assert st.errors == 1 and st.lease is None and st.status is Status.READY
+    assert order_status(eng, oid) == "running"
+    for _ in range(2):
+        assert eng.claim(oid, "loop-01") == tid
+        eng.give_up(oid, tid, "loop-01", "the agent crashed")
+    assert eng.state(oid, tid).errors == 3
+    assert order_status(eng, oid) == "parked"
+    note = (f"{tid} hit the same error 3 times: the agent crashed. "
+            "The order is parked until a person resumes it.")
+    assert eng.store.get_order(oid)["note"] == note
+    assert note in messages(eng, oid)
+    assert eng.claim(oid, "loop-02") is None
+
+
+def test_give_up_without_the_lease_does_not_raise(eng):
+    oid = new_order(eng)
+    eng.give_up(oid, "trace-ops", "loop-99", "not my task")
+    assert eng.state(oid, "trace-ops").errors == 1
+    assert "trace-ops stopped on an error: not my task" in messages(eng, oid)
+
+
+def test_errors_reset_on_a_post_and_on_a_failed_try(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    eng.give_up(oid, tid, "loop-01", "x")
+    assert eng.state(oid, tid).errors == 1
+    take(eng, oid, tid)
+    assert eng.fail_try(oid, tid, "loop-01", "a case", None) == "retry"
+    assert eng.state(oid, tid).errors == 0
+    eng.release(oid, tid, "loop-01", "")
+    eng.give_up(oid, tid, "loop-01", "y")
+    take(eng, oid, tid)
+    post_task(eng, oid, tid)
+    assert eng.state(oid, tid).errors == 0
+
+
+def test_stale_rerun_starts_with_zero_spend_and_the_total_keeps_the_sum(eng):
+    oid = new_order(eng)
+    work(eng, oid)
+    eng.add_spend(oid, "trace-ops", 0.4)
+    assert eng.state(oid, "trace-ops").spent_usd == pytest.approx(0.4)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    st = eng.state(oid, "trace-ops")
+    assert st.spent_usd == 0.0
+    assert st.spent_total_usd == pytest.approx(0.4)
+    eng.add_spend(oid, "trace-ops", 0.1)
+    st = eng.state(oid, "trace-ops")
+    assert st.spent_usd == pytest.approx(0.1)
+    assert st.spent_total_usd == pytest.approx(0.5)
+    assert eng.spent(oid) == pytest.approx(0.5)
+    assert eng.snapshot(oid)["tasks"]["trace-ops"]["spent_total_usd"] == pytest.approx(0.5)
+
+
+def test_recover_releases_loop_leases_and_keeps_the_foundry_lease(eng):
+    oid = new_order(eng)
+    a = eng.claim(oid, "loop-01")
+    b = eng.claim(oid, "loop-02")
+    c = eng.claim(oid, "loop-03")
+    st = eng.state(oid, c)
+    st.lease = FOUNDRY_LEASE
+    st.lease_expires = None
+    eng.store.save_state(st)
+    assert eng.recover() == 2
+    for tid in (a, b):
+        s = eng.state(oid, tid)
+        assert s.lease is None and s.status is Status.READY
+        assert f"The factory restarted. {tid} goes back to the ready list." in messages(eng, oid)
+    assert eng.state(oid, c).lease == FOUNDRY_LEASE
+    assert eng.recover() == 0
+
+
+def test_resigning_the_same_covers_does_not_make_dependents_stale(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    dependents = [t for t in eng.graph(oid).dependents("sign-access")
+                  if eng.state(oid, t).result_version >= 1]
+    assert dependents
+    before = {t: eng.state(oid, t).result_version for t in dependents}
+
+    eng.apply_council(oid, "sign-access", {"choice": "more budget", "reopen": ["sign-access"]})
+    sig_v = eng.store.latest(oid, "orders", "sign-access/signature").version
+    signed_v = eng.state(oid, "sign-access").result_version
+    eng.sign(oid, "sign-access", "tester")
+    assert eng.store.latest(oid, "orders", "sign-access/signature").version == sig_v + 1   # still stored
+    assert eng.state(oid, "sign-access").result_version == signed_v                    # nothing new covered
+    assert eng.state(oid, "sign-access").status is Status.DONE
+    for t in dependents:
+        assert not eng.state(oid, t).stale
+        assert eng.state(oid, t).result_version == before[t]
+
+    # a different signer is a different signature: dependents are reached
+    eng.apply_council(oid, "sign-access", {"choice": "more budget", "reopen": ["sign-access"]})
+    eng.sign(oid, "sign-access", "someone else")
+    assert all(eng.state(oid, t).stale for t in dependents)
+
+
+def test_a_bad_reopen_id_is_journaled_and_does_not_raise(eng):
+    oid = new_order(eng)
+    work(eng, oid)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["no-such-task", "survey-prior"]})
+    assert eng.state(oid, "survey-prior").stale
+    rec = eng.store.council(oid, "trace-ops")[-1]
+    assert rec["reopen"] == ["survey-prior"]
+    assert any(e.value["text"] == "The council asked to reopen no-such-task, which is not a task of this order."
+               and e.value["kind"] == "finding"
+               for e in eng.store.entries(oid, "journal", author="trace-ops"))
+
+
+def test_approach_hint_is_set_for_another_approach_and_cleared_by_a_post(eng):
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": "another approach", "argument": "bias first"})
+    assert eng.state(oid, "trace-ops").approach_hint == "bias first"
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "argument": "more money"})
+    assert eng.state(oid, "trace-ops").approach_hint == "bias first"
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    assert eng.state(oid, "trace-ops").approach_hint is None
+
+
+def test_foundry_result_closes_the_running_foundry_attempt(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",), hold=("foundry-accept",))
+    eng.sign(oid, "sign-tapeout", "Ada")
+    take(eng, oid, "foundry-accept")
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    a1 = eng.store.start_attempt(Attempt(order_id=oid, task_id="foundry-accept", try_n=1, approach=0,
+                                         role="foundry", workdir="/w/f1"))
+    eng.foundry_result(oid, "foundry-accept", False, "metal2 spacing fails DRC\nsecond line")
+    att = eng.store.get_attempt(a1)
+    assert att.outcome == "fail" and att.summary == "metal2 spacing fails DRC" and att.ended_at is not None
+
+    drive_until(eng, oid, sign=("sign-tapeout",), hold=("foundry-accept",))
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    a2 = eng.store.start_attempt(Attempt(order_id=oid, task_id="foundry-accept", try_n=2, approach=0,
+                                         role="foundry", workdir="/w/f2"))
+    eng.foundry_result(oid, "foundry-accept", True, "accepted")
+    att = eng.store.get_attempt(a2)
+    assert att.outcome == "pass" and att.summary == "accepted"
+    assert eng.store.get_attempt(a1).outcome == "fail"
+
+
+def test_fail_try_finding_writes_no_case_entry_but_counts_the_try(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    assert eng.fail_try(oid, tid, "loop-01", "no runnable test", None, kind="finding") == "retry"
+    assert eng.store.entries(oid, "tests", prefix=f"{tid}/case/", include_hidden=True) == []
+    st = eng.state(oid, tid)
+    assert st.tries == 2 and st.last_outcome == "fail"
+    assert any(e.value["text"] == "no runnable test" and e.value["kind"] == "finding"
+               for e in eng.store.entries(oid, "journal", author=tid))
+    assert eng.fail_try(oid, tid, "loop-01", "again", None, kind="finding") == "retry"
+    assert eng.fail_try(oid, tid, "loop-01", "again", None, kind="finding") == "council"
+    with pytest.raises(ValueError):
+        eng.fail_try(oid, tid, "loop-01", "x", None, kind="guess")
+
+
+def test_journal_key_includes_the_kind(eng):
+    oid = new_order(eng)
+    a = eng.journal(oid, "trace-ops", "same text", "finding")
+    b = eng.journal(oid, "trace-ops", "same text", "case")
+    assert a.key != b.key
+    assert eng.journal(oid, "trace-ops", "same text", "case").value["count"] == 2
+
+
+def test_artifacts_are_copied_before_the_engine_lock_is_taken(eng, tmp_path, monkeypatch):
+    oid = new_order(eng)
+    work(eng, oid)
+    approach = tmp_path / "approach"
+    approach.mkdir()
+    (approach / "out.txt").write_text("hello")
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    seen: list[bool] = []
+    orig = eng._stash
+
+    def spy(order_id, folder, src):
+        seen.append(eng._lock._is_owned())
+        return orig(order_id, folder, src)
+
+    monkeypatch.setattr(eng, "_stash", spy)
+    post_task(eng, oid, "trace-ops", extra={"artifacts": ["out.txt"]}, approach_dir=approach)
+    assert seen == [False]
+    assert eng.store.latest(oid, "orders", "trace-ops/artifacts") is not None
+
+
+def test_post_checks_the_lease_again_under_the_lock(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    st = eng.state(oid, tid)
+    st.lease = "loop-02"
+    eng.store.save_state(st)
+    with pytest.raises(LeaseLost):
+        eng.post(oid, tid, "loop-01", None, answer(eng, oid, tid), {}, None)
+    assert eng.store.latest(oid, "orders", f"{tid}/summary") is None
+
+
+def test_refresh_is_cheap_when_nothing_changed(eng, monkeypatch):
+    oid = new_order(eng)
+    eng.refresh(oid)
+    calls = []
+    orig = eng._states
+
+    def counting(o):
+        calls.append(o)
+        return orig(o)
+
+    monkeypatch.setattr(eng, "_states", counting)
+    eng.refresh(oid)
+    assert calls == []
+    eng.refresh(oid, force=True)
+    assert calls == [oid]
+
+
+def test_plain_refresh_still_expires_a_lease_when_its_time_is_up(eng):
+    eng.update_settings(Settings(lease_ttl_s=0.05))
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    time.sleep(0.1)
+    eng.refresh(oid)
+    assert eng.state(oid, tid).status is Status.READY
+    assert f"The lease on {tid} ran out. Another loop will take it." in messages(eng, oid)

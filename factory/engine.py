@@ -17,6 +17,8 @@ from factory.blueprint import Blueprint, Graph
 from factory.contracts import (
     COUNCIL_CAP_OPTIONS,
     FOUNDRY_LEASE,
+    NAME_RE,
+    RESERVED_NAMES,
     Entry,
     Event,
     OrderStatus,
@@ -69,6 +71,10 @@ class Engine:
         self._lock = threading.RLock()
         self._tools = tools
         self._graphs: dict[str, Graph] = {}
+        # refresh cache: orders whose states changed since the last full refresh, and per order the earliest
+        # lease expiry seen by that refresh (None = no loop holds a lease). An order missing from _cache gets a full one.
+        self._dirty: set[str] = set()
+        self._cache: dict[str, float | None] = {}
         if settings is not None:
             self.settings = settings
         else:
@@ -114,6 +120,26 @@ class Engine:
              loop: str | None = None, data: dict | None = None) -> int:
         return self.store.add_event(Event(order_id=order_id, kind=kind, message=message,
                                           task_id=task_id, loop=loop, data=data or {}))
+
+    def _mark(self, order_id: str) -> None:
+        """A state of this order changed in a way refresh must see: the next refresh does a full pass."""
+        self._dirty.add(order_id)
+
+    @staticmethod
+    def _default_page(d: TaskDef) -> str | None:
+        """Where an unnamed number goes: orders if the task writes it, else its first page (None: no pages)."""
+        if "orders" in d.writes:
+            return "orders"
+        return d.writes[0] if d.writes else None
+
+    @staticmethod
+    def _name_error(name: str) -> str | None:
+        """Why a number name is refused, or None if it may be used (DESIGN §5.4)."""
+        if name in RESERVED_NAMES:
+            return "the factory keeps for itself"
+        if not re.fullmatch(NAME_RE, name):
+            return "that is not allowed"
+        return None
 
     def _derive(self, task_id: str, graph: Graph, states: dict[str, TaskState]) -> Status:
         """The status rule (DESIGN §4.1). ACTIVE is kept as is; everything else is decided here."""
@@ -204,6 +230,7 @@ class Engine:
             if note:
                 fields["note"] = note
             self.store.update_order(order_id, **fields)
+            self._mark(order_id)
             msg = f"The order is now {new.value}."
             if note:
                 msg += f" {note}"
@@ -230,10 +257,12 @@ class Engine:
         with self._lock:
             self.settings = settings
             self.store.put_settings(settings.to_dict())
+            self._cache.clear()   # settings may change lease rules: every order gets a full refresh next time
 
     def spent(self, order_id: str) -> float:
+        """What the order has spent over all its runs (the sum of every task's spent_total_usd)."""
         with self._lock:
-            return sum(st.spent_usd for st in self._states(order_id).values())
+            return sum(st.spent_total_usd for st in self._states(order_id).values())
 
     # ───────────────────────── graph and reads ─────────────────────────
 
@@ -260,9 +289,18 @@ class Engine:
                 self._graphs[order_id] = g
             return g
 
-    def refresh(self, order_id: str) -> None:
-        """Expire loop leases, derive every status, log the unlocks, and check the finish line."""
+    def refresh(self, order_id: str, force: bool = False) -> None:
+        """Expire loop leases, derive every status, log the unlocks, and check the finish line.
+
+        Cheap when nothing changed: a full pass runs only if the order is dirty, has never had one, has no
+        cached expiry, or its earliest lease expiry has passed. force=True always runs the full pass.
+        """
         with self._lock, self.store.transaction():
+            if not force and order_id in self._cache and order_id not in self._dirty:
+                nxt = self._cache[order_id]
+                if nxt is None or time.time() < nxt:
+                    return
+            self._dirty.discard(order_id)
             order = self._order(order_id)
             graph = self.graph(order_id)
             states = self._states(order_id)
@@ -299,12 +337,35 @@ class Engine:
                     for st in states.values()):
                 self.store.update_order(order_id, status=OrderStatus.FINISHED, finished_at=time.time())
                 self._log(order_id, "finish", self.blueprint.raw["meta"]["finished"])
+            expiries = [st.lease_expires for st in states.values()
+                        if st.status is Status.ACTIVE and st.lease is not None and st.lease != FOUNDRY_LEASE
+                        and st.lease_expires is not None]
+            self._cache[order_id] = min(expiries) if expiries else None
 
     def ready_list(self, order_id: str) -> list[str]:
         with self._lock:
             self.refresh(order_id)
             states = self._states(order_id)
             return [tid for tid in self.graph(order_id).rank if states[tid].status is Status.READY]
+
+    def recover(self) -> int:
+        """At start-up: give back every lease a loop held (the foundry's lease stays). Returns how many."""
+        count = 0
+        with self._lock:
+            for oid in self.open_orders():
+                with self.store.transaction():
+                    for st in self._states(oid).values():
+                        if st.lease is None or st.lease == FOUNDRY_LEASE:
+                            continue
+                        loop, tid = st.lease, st.task_id
+                        self._free(st)
+                        self.store.save_state(st)
+                        self._log(oid, "lease", f"The factory restarted. {tid} goes back to the ready list.",
+                                  task_id=tid, loop=loop)
+                        count += 1
+                self._mark(oid)
+                self.refresh(oid)
+        return count
 
     # ───────────────────────── claims and leases ─────────────────────────
 
@@ -326,6 +387,7 @@ class Engine:
                     st.tries = 1
                     st.run_open = True
                     st.last_outcome = None
+                    st.spent_usd = 0.0      # cap_usd is per run: a new run starts its spend again
                 st.status = Status.ACTIVE
                 st.lease = loop_id
                 st.lease_expires = time.time() + ttl
@@ -334,6 +396,7 @@ class Engine:
                 st.restart = False
                 st.claim_inputs = {dep: states[dep].result_version for dep in self._deps(graph, tid)}
                 self.store.save_state(st)
+                self._mark(order_id)
                 self._log(order_id, "claim", f"{loop_id} took {tid} on a lease.", task_id=tid, loop=loop_id)
                 return tid
             return None
@@ -370,16 +433,44 @@ class Engine:
             self.refresh(order_id)
             self._require_lease(order_id, task_id, loop_id)
             st = self.store.get_state(order_id, task_id)
-            st.lease = None
-            st.lease_expires = None
-            st.progress = None
-            st.status = Status.READY
-            st.step = Step.READY
+            self._free(st)
             self.store.save_state(st)
+            self._mark(order_id)
             msg = f"{loop_id} let go of {task_id}."
             if reason:
                 msg += f" {reason}"
             self._log(order_id, "lease", msg, task_id=task_id, loop=loop_id)
+            self.refresh(order_id)
+
+    @staticmethod
+    def _free(st: TaskState) -> None:
+        """Clear a task's lease and put it back on the ready list (refresh decides the final status)."""
+        st.lease = None
+        st.lease_expires = None
+        st.progress = None
+        st.status = Status.READY
+        st.step = Step.READY
+
+    def give_up(self, order_id: str, task_id: str, loop_id: str, reason: str) -> None:
+        """An error the loop could not recover from (not a failed test): log it, free the lease, count it.
+
+        Three errors in a row park the order (DESIGN §5.4). errors resets on a post or a failed try.
+        Never raises for a lease the loop does not hold.
+        """
+        with self._lock, self.store.transaction():
+            st = self.store.get_state(order_id, task_id)
+            self._log(order_id, "error", f"{task_id} stopped on an error: {reason}", task_id=task_id, loop=loop_id)
+            if st.status is Status.ACTIVE and st.lease == loop_id:
+                self._free(st)
+            st.errors += 1
+            self.store.save_state(st)
+            self._mark(order_id)
+            live = self._order(order_id)["status"] in (OrderStatus.RUNNING.value, OrderStatus.PAUSED.value)
+            if st.errors >= 3 and live:
+                note = (f"{task_id} hit the same error 3 times: {reason}. "
+                        "The order is parked until a person resumes it.")
+                self.store.update_order(order_id, status=OrderStatus.PARKED, note=note)
+                self._log(order_id, "error", note, task_id=task_id, loop=loop_id)
             self.refresh(order_id)
 
     # ───────────────────────── inputs and posts ─────────────────────────
@@ -423,14 +514,19 @@ class Engine:
 
     def post(self, order_id: str, task_id: str, loop_id: str, attempt_id: int | None, answer: dict,
              used_versions: dict, approach_dir: Path | None) -> None:
-        """Write a maker's answer to the pages, move the task to DONE, and reach its dependents (DESIGN §4.5)."""
+        """Write a maker's answer to the pages, move the task to DONE, and reach its dependents (DESIGN §4.5).
+
+        Files are hashed and copied before the engine lock is taken (the copies are content-addressed, so an
+        unused copy is harmless). The lease is checked again under the lock, before anything is written.
+        """
+        d = self.task_def(order_id, task_id)
+        stashed = self._stash_answer(order_id, d, answer, approach_dir)
         with self._lock:
             self.refresh(order_id)
             self._require_lease(order_id, task_id, loop_id)
             with self.store.transaction():
-                d = self.task_def(order_id, task_id)
                 prov = self._provenance(order_id, task_id)
-                changed = self._write_answer(order_id, d, answer, attempt_id, prov, approach_dir)
+                changed = self._write_answer(order_id, d, answer, attempt_id, prov, stashed)
                 if self.store.get_state(order_id, task_id).result_version == 0:
                     changed = True
                 graph = self.graph(order_id)
@@ -439,23 +535,54 @@ class Engine:
                            f"{task_id} passed its test ({oracles}).", loop=loop_id,
                            data={"to": graph.dependents(task_id)})
 
+    def _stash_answer(self, order_id: str, d: TaskDef, answer: dict, approach_dir: Path | None) -> dict:
+        """Hash and copy the answer's files. Runs without the engine lock.
+
+        Keys: ("artifact", name) and ("tool", name). A value is (path under runs/<order>, sha256, bytes), or None
+        when the file is missing or lies outside the approach folder. Only what the task may write is copied.
+        """
+        out: dict = {}
+        if "orders" in d.writes:
+            for name in answer.get("artifacts") or []:
+                src = self._inside(approach_dir, name)
+                out[("artifact", name)] = self._stash(order_id, d.id, src) if src is not None else None
+        if "tools" in d.writes:
+            for t in answer.get("tools") or []:
+                name = t.get("name", "")
+                if name not in d.tools:
+                    continue
+                src = self._inside(approach_dir, t.get("file", ""))
+                out[("tool", name)] = self._stash(order_id, f"tools/{name}", src) if src is not None else None
+        return out
+
     def _refuse_page(self, order_id: str, task_id: str, page: str) -> None:
         self._log(order_id, "error",
                   f"{task_id} tried to write to the {page} page, which it does not own. The write was refused.",
                   task_id=task_id)
 
     def _write_answer(self, order_id: str, d: TaskDef, answer: dict, attempt_id: int | None,
-                      prov: list[dict], approach_dir: Path | None) -> bool:
+                      prov: list[dict], stashed: dict) -> bool:
         """Write numbers, summary, artifacts, library, requests, tools and journal. True if a changing entry moved."""
         tid = d.id
         writes = set(d.writes)
+        default = self._default_page(d)
         changed = False
-        for n in answer.get("numbers") or []:
-            page = n.get("page") or "orders"
+        numbers = answer.get("numbers") or []
+        if numbers and default is None:
+            self._log(order_id, "error",
+                      f"{tid} has no page it may write to, so its numbers were refused.", task_id=tid)
+            numbers = []
+        for n in numbers:
+            name = n.get("name") if isinstance(n.get("name"), str) else ""
+            why = self._name_error(name)
+            if why is not None:
+                self._log(order_id, "error", f"{tid} used a number name {why}: {name}.", task_id=tid)
+                continue
+            page = n.get("page") or default
             if page not in writes:
                 self._refuse_page(order_id, tid, page)
                 continue
-            _, wrote = self.store.put_entry(order_id, page, f"{tid}/{n['name']}", n.get("value"), author=tid,
+            _, wrote = self.store.put_entry(order_id, page, f"{tid}/{name}", n.get("value"), author=tid,
                                             rung=n.get("rung") or d.rung, unit=n.get("unit"),
                                             attempt_id=attempt_id, inputs=prov)
             changed = changed or wrote
@@ -469,13 +596,13 @@ class Engine:
         elif arts:
             files = []
             for name in arts:
-                src = self._inside(approach_dir, name)
-                if src is None:
+                info = stashed.get(("artifact", name))
+                if info is None:
                     self._log(order_id, "error",
                               f"{tid} listed {name}, which is missing or outside its folder. It was skipped.",
                               task_id=tid)
                     continue
-                rel, sha, size = self._stash(order_id, tid, src)
+                rel, sha, size = info
                 files.append({"name": name, "path": rel, "sha256": sha, "bytes": size})
             if files:
                 _, wrote = self.store.put_entry(order_id, "orders", f"{tid}/artifacts", {"files": files},
@@ -493,16 +620,14 @@ class Engine:
         for r in answer.get("requests") or []:
             self.open_request(order_id, tid, r["kind"], r["title"], r["detail"])
         for t in answer.get("tools") or []:
-            self._accept_tool(order_id, d, t, approach_dir, attempt_id)
+            self._accept_tool(order_id, d, t, attempt_id, stashed)
         for j in answer.get("journal") or []:
             self._journal(order_id, tid, j.get("finding", ""), "finding", rerun=j.get("rerun"))
         return changed
 
-    def _accept_tool(self, order_id: str, d: TaskDef, t: dict, approach_dir: Path | None,
-                     attempt_id: int | None) -> None:
+    def _accept_tool(self, order_id: str, d: TaskDef, t: dict, attempt_id: int | None, stashed: dict) -> None:
         """A tool a task built or changed: accepted only if the tools rules allow it (DESIGN §7.2)."""
         name = t.get("name", "")
-        file = t.get("file", "")
         allowed = name in d.tools and "tools" in d.writes and self._registry().may_change(d, name)
         if not allowed:
             if self.blueprint.is_ruler(name):
@@ -511,13 +636,13 @@ class Engine:
                 msg = f"{d.id} may not change {name}."
             self._log(order_id, "error", msg, task_id=d.id)
             return
-        src = self._inside(approach_dir, file)
-        if src is None:
+        info = stashed.get(("tool", name))
+        if info is None:
             self._log(order_id, "error",
-                      f"{d.id} listed {file} for {name}, which is missing or outside its folder. It was skipped.",
-                      task_id=d.id)
+                      f"{d.id} listed {t.get('file', '')} for {name}, which is missing or outside its folder. "
+                      "It was skipped.", task_id=d.id)
             return
-        rel, sha, _ = self._stash(order_id, f"tools/{name}", src)
+        rel, sha, _ = info
         prev = self.store.latest(order_id, "tools", name)
         if prev is not None and isinstance(prev.value, dict) and "ruler" in prev.value:
             ruler = prev.value["ruler"]
@@ -541,10 +666,13 @@ class Engine:
         st.run_open = False
         st.last_outcome = "pass"
         st.restart = False
+        st.approach_hint = None    # the council's hint was for the try that is now posted
+        st.errors = 0
         st.inputs = {k: int(v) for k, v in dict(used).items()}
         current = self._current_versions(order_id, task_id)
         st.stale = any(st.inputs.get(dep, 0) != v for dep, v in current.items())
         self.store.save_state(st)
+        self._mark(order_id)
         self._log(order_id, kind, message, task_id=task_id, loop=loop, data=data)
         if changed:
             self._propagate(order_id, task_id)
@@ -578,6 +706,7 @@ class Engine:
         with self._lock, self.store.transaction():
             st = self.store.get_state(order_id, task_id)
             st.spent_usd += float(usd or 0.0)
+            st.spent_total_usd += float(usd or 0.0)
             self.store.save_state(st)
 
     def foundry_attempts(self, order_id: str) -> int:
@@ -585,24 +714,34 @@ class Engine:
         with self._lock:
             return sum(1 for a in self.store.attempts(order_id) if a.role == "foundry")
 
-    def fail_try(self, order_id: str, task_id: str, loop_id: str, case: str, attempt_id: int | None) -> str:
-        """A try failed its test: journal the case, make it a test, and say 'retry' or 'council'."""
+    def fail_try(self, order_id: str, task_id: str, loop_id: str, case: str, attempt_id: int | None,
+                 kind: str = "case") -> str:
+        """A try failed. kind 'case' (a failed test): journal the case and make it a tests case entry.
+        kind 'finding' (the checker could not write a runnable test): journal a finding only, no tests entry.
+        Either way the try counts. Returns 'retry' or 'council'."""
+        if kind not in ("case", "finding"):
+            raise ValueError(f"Unknown failure kind {kind!r}.")
         with self._lock, self.store.transaction():
             self.refresh(order_id)
             self._require_lease(order_id, task_id, loop_id)
             st = self.store.get_state(order_id, task_id)
             n = st.tries
-            self._journal(order_id, task_id, case, "case")
-            self.store.put_entry(order_id, "tests", f"{task_id}/case/{n}", {"case": case, "try": n},
-                                 author="factory", attempt_id=attempt_id)
-            self._log(order_id, "fail",
-                      f"{task_id} failed its test on try {n}. The case that broke it goes to the journal and becomes a test.",
-                      task_id=task_id, loop=loop_id, data={"try": n})
+            self._journal(order_id, task_id, case, kind)
+            if kind == "case":
+                self.store.put_entry(order_id, "tests", f"{task_id}/case/{n}", {"case": case, "try": n},
+                                     author="factory", attempt_id=attempt_id)
+                msg = (f"{task_id} failed its test on try {n}. "
+                       "The case that broke it goes to the journal and becomes a test.")
+            else:
+                msg = f"{task_id} failed on try {n}. The finding goes to the journal."
+            self._log(order_id, "fail", msg, task_id=task_id, loop=loop_id, data={"try": n})
             st.tries = n + 1
             st.last_outcome = "fail"
+            st.errors = 0
             council = st.tries > st.max_tries or st.spent_usd >= st.cap_usd
             st.step = Step.COUNCIL if council else Step.JOURNAL
             self.store.save_state(st)
+            self._mark(order_id)
             return "council" if council else "retry"
 
     def apply_council(self, order_id: str, task_id: str, decision: dict) -> None:
@@ -621,9 +760,14 @@ class Engine:
         with self._lock, self.store.transaction():
             self.refresh(order_id)
             graph = self.graph(order_id)
+            known = []
             for r in reopen:
-                if r not in graph.tasks:
-                    raise ValueError(f"The council asked to reopen an unknown task: {r}.")
+                if r in graph.tasks:
+                    known.append(r)
+                else:
+                    self._journal(order_id, task_id,
+                                  f"The council asked to reopen {r}, which is not a task of this order.", "finding")
+            reopen = known
             st = self.store.get_state(order_id, task_id)
             if choice == "more budget":
                 st.cap_usd *= 2
@@ -633,6 +777,7 @@ class Engine:
                 st.approach_hint = argument
             self.store.save_state(st)
             self.store.add_council(order_id, task_id, {"choice": choice, "argument": argument, "reopen": reopen})
+            self._mark(order_id)
             if no_quorum:
                 self._journal(order_id, task_id, argument, "council")
                 self._log(order_id, "council",
@@ -716,6 +861,7 @@ class Engine:
                 rs.extra_uses.append(lab_id)
                 self.store.save_state(rs)
             self._graphs.pop(order_id, None)
+            self._mark(order_id)
             self._log(order_id, "request", f"{from_task} asked for {title}. It becomes {lab_id}.",
                       task_id=from_task, data={"request": key, "lab": lab_id})
             self.refresh(order_id)
@@ -724,7 +870,8 @@ class Engine:
     def _journal(self, order_id: str, task_id: str, text: str, kind: str = "finding",
                  rerun: str | None = None) -> Entry:
         """One journal entry per text: the same text merges and counts up (DESIGN §3.1)."""
-        key = f"{task_id}/{hashlib.sha1(text.encode('utf-8')).hexdigest()[:10]}"
+        digest = hashlib.sha1(f"{kind}\n{text}".encode("utf-8")).hexdigest()[:10]
+        key = f"{task_id}/{digest}"
         prev = self.store.latest(order_id, "journal", key)
         count = (prev.value.get("count", 1) + 1) if prev is not None else 1
         st = self.store.get_state(order_id, task_id)
@@ -761,10 +908,15 @@ class Engine:
                 if not _done(states[n]):
                     raise ValueError(f"{n} is rerunning. Sign once it posts again.")
             covers = self._current_versions(order_id, task_id)
+            prev = self.store.latest(order_id, "orders", f"{task_id}/signature")
+            prev_v = prev.value if prev is not None and isinstance(prev.value, dict) else {}
+            same = (prev is not None and prev_v.get("covers") == covers and prev_v.get("signer") == signer)
             self.store.put_entry(order_id, "orders", f"{task_id}/signature",
                                  {"signer": signer, "note": note, "signed_at": time.time(), "covers": covers},
                                  author="person")
-            self._land(order_id, task_id, covers, True, "sign",
+            # the signature entry is always stored; dependents are reached only if what is signed changed
+            changed = (not same) or st.result_version == 0
+            self._land(order_id, task_id, covers, changed, "sign",
                        _SIGN_MSG.get(task_id, f"{task_id} was signed by a person."))
 
     # ───────────────────────── outside (the foundry) ─────────────────────────
@@ -780,9 +932,19 @@ class Engine:
             st.step = Step.FOUNDRY
             st.progress = None
             self.store.save_state(st)
+            self._mark(order_id)
             self._log(order_id, "foundry", f"The files for {task_id} went to the foundry. The loop is free.",
                       task_id=task_id, loop=loop_id)
             self.refresh(order_id)
+
+    def _close_foundry_attempt(self, order_id: str, accepted: bool, report: str) -> None:
+        """Finish the order's latest still-running foundry attempt: outcome pass or fail, summary = first line."""
+        running = [a for a in self.store.attempts(order_id) if a.role == "foundry" and a.outcome == "running"]
+        if not running or running[-1].id is None:
+            return
+        a = running[-1]
+        lines = report.strip().splitlines()
+        self.store.finish_attempt(a.id, "pass" if accepted else "fail", a.cost_usd, lines[0] if lines else "")
 
     def foundry_result(self, order_id: str, task_id: str, accepted: bool, report: str) -> None:
         """The foundry's answer. Accepted posts; rejected reopens finish-gdsii and the outside task's needs."""
@@ -792,6 +954,8 @@ class Engine:
             if st.status is not Status.ACTIVE or st.lease != FOUNDRY_LEASE:
                 raise ValueError(f"{task_id} is not at the foundry.")
             graph = self.graph(order_id)
+            self._close_foundry_attempt(order_id, accepted, report)
+            self._mark(order_id)
             if accepted:
                 _, wrote = self.store.put_entry(order_id, "orders", f"{task_id}/accepted",
                                                 {"accepted": True, "report": report}, author=task_id,
@@ -849,6 +1013,7 @@ class Engine:
                     "restart": st.restart,
                     "result_version": st.result_version,
                     "spent_usd": st.spent_usd,
+                    "spent_total_usd": st.spent_total_usd,
                     "cap_usd": st.cap_usd,
                     "last_outcome": st.last_outcome,
                     "failed": st.last_outcome == "fail",
@@ -875,7 +1040,7 @@ class Engine:
                 "waiting": waiting,
                 "events": events,
                 "last_event": self.store.last_event_id(order_id),
-                "spent_usd": sum(st.spent_usd for st in states.values()),
+                "spent_usd": sum(st.spent_total_usd for st in states.values()),
                 "p5_ok": Settings.from_dict(order["settings"]).p5_ok(),
                 "finished": order["status"] == OrderStatus.FINISHED.value,
                 "running": order["status"] == OrderStatus.RUNNING.value,
