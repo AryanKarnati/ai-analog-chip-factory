@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Analog Chip Factory</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/web/blueprint-base.css">
+<link rel="stylesheet" href="/web/app.css">
+</head>
+<body>
+
+<header class="d-top">
+  <div class="d-top-row">
+    <span class="d-mark">Analog Chip Factory</span>
+    <label class="d-pick"><span class="sr-only">Order</span>
+      <select id="order-pick" title="The order you are looking at"></select>
+    </label>
+    <button class="btn" type="button" id="new-order" title="Place a new order: fill in the order form">New order</button>
+    <div class="d-top-right">
+      <span class="d-badge" id="mode-badge" hidden></span>
+      <span class="d-badge d-warn" id="p5-badge" hidden>P5 warning</span>
+      <button class="btn person" type="button" id="needs-you" hidden>Needs you</button>
+      <button class="btn" type="button" id="startpause" disabled>Start</button>
+    </div>
+  </div>
+  <p class="d-counts" id="counts" aria-live="polite"></p>
+  <nav class="d-tabs" aria-label="Screens">
+    <a href="#overview" data-nav="overview">Overview</a>
+    <a href="#graph" data-nav="graph">Work graph</a>
+    <a href="#tasks" data-nav="tasks">Tasks</a>
+    <a href="#pages" data-nav="pages">Pages</a>
+    <a href="#council" data-nav="council">Council</a>
+    <a href="#settings" data-nav="settings">Settings</a>
+    <a class="d-bp" href="/blueprint/" target="_blank" rel="noopener">Blueprint</a>
+  </nav>
+</header>
+
+<p class="d-notice" id="notice" role="status" aria-live="polite" hidden></p>
+
+<main class="d-main" id="main" tabindex="-1"></main>
+
+<aside class="d-drawer" id="drawer" role="dialog" aria-labelledby="drawer-title" hidden>
+  <div class="d-drawer-head">
+    <h2 class="v-h2" id="drawer-title" tabindex="-1">Task</h2>
+    <button class="btn" type="button" id="drawer-close">Close</button>
+  </div>
+  <div id="drawer-body"></div>
+</aside>
+
+<dialog id="confirm" class="d-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="d-dialog-form">
+    <h2 class="v-h2" id="confirm-title">Please confirm</h2>
+    <p id="confirm-text" class="d-dialog-text"></p>
+    <div class="d-dialog-act">
+      <button class="btn" value="cancel" type="submit" id="confirm-cancel">Cancel</button>
+      <button class="btn person" value="ok" type="submit" id="confirm-ok">Confirm</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="order-dialog" class="d-dialog d-dialog-wide" aria-labelledby="order-title">
+  <form method="dialog" class="d-dialog-form" id="order-form">
+    <h2 class="v-h2" id="order-title">New order</h2>
+    <p class="fine">Pick a preset to fill the form in, then change anything you like. Nothing runs until you press Start.</p>
+    <fieldset class="d-presets">
+      <legend class="d-label">Preset</legend>
+      <label class="d-radio"><input type="radio" name="preset" value="order1" checked>
+        <span><b>Order 1</b> Llama 3.1 8B at 20,000 tokens/s (the blueprint's example)</span></label>
+      <label class="d-radio"><input type="radio" name="preset" value="pilot">
+        <span><b>Pilot</b> a tiny model (a 2-layer MLP) on the open IHP SG13G2 process kit</span></label>
+    </fieldset>
+    <div class="d-grid">
+      <label class="field"><span>Name</span><input name="name" required maxlength="80"></label>
+      <label class="field"><span>Model</span><input name="model" required maxlength="120" title="The model the chip should run"></label>
+      <label class="field"><span>Tokens per second</span><input name="tokens_per_s" type="number" min="1" step="1" title="How many words-worth of output the chip must make each second"></label>
+      <label class="field"><span>Context length (tokens)</span><input name="context_len" type="number" min="1" step="1" title="How much text the model can read at once"></label>
+      <label class="field"><span>Users per chip</span><input name="users_per_chip" type="number" min="1" step="1" title="How many people can use one chip at the same time"></label>
+      <label class="field"><span>Tokens per joule (optional)</span><input name="tokens_per_j" type="number" min="0" step="any" title="Energy efficiency target: output per unit of energy"></label>
+      <label class="field"><span>Accuracy floor (optional, 0 to 1)</span><input name="accuracy_floor" type="number" min="0" max="1" step="0.01" title="The lowest accuracy the chip may show against the reference model"></label>
+      <label class="field"><span>Budget (US dollars)</span><input name="budget_usd" type="number" min="1" step="1" title="Most money the factory may spend on agents for this order"></label>
+      <label class="field"><span>Process candidates</span><input name="process_candidates" title="Which manufacturing process kits may be used"></label>
+      <label class="field"><span>Outside adapters allowed</span>
+        <select name="adapters_allowed" title="Whether the factory may use outside tools and services"><option value="yes">yes</option><option value="no">no</option></select></label>
+    </div>
+    <label class="d-check"><input type="checkbox" name="give_up_first"> Give-up-first order: if it cannot be done, park it early and say why</label>
+    <label class="field"><span>Notes</span><textarea name="notes" rows="2" maxlength="500"></textarea></label>
+    <p class="d-notice-inline" id="order-error" role="alert" hidden></p>
+    <div class="d-dialog-act">
+      <button class="btn" value="cancel" type="submit" formnovalidate>Cancel</button>
+      <button class="btn primary" type="button" id="order-submit">Place order</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/web/app.js"></script>
+</body>
+</html>

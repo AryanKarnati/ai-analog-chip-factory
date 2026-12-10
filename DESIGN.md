@@ -149,6 +149,8 @@ posted(t)        = state(t).result_version >= 1
 needs_on_pages   = all(posted(n) for n in def.needs)
 if state.status == ACTIVE (lease held):  stays ACTIVE
 elif not posted(t):  status = (PERSON if kind == 'person' else READY) if needs_on_pages else BLOCKED
+# kind 'outside' only: needs_on_pages also requires every need DONE (posted, not stale, not active),
+# so the foundry only ever receives files whose signature is current.
 elif state.stale:    status = PERSON if kind == 'person' else READY
 else:                status = DONE
 ```
@@ -202,9 +204,10 @@ estimate for those, per its `guess` text).
    A page not in `def.writes` is refused (skip it and log kind `error`). Provenance `inputs` = list of
    `{"page","key","version"}` of every entry `inputs_for` returned.
 3. `summary` → `orders` key `{task}/summary`.
-4. Artifacts: copy each listed file (path relative to the approach folder, must stay inside it) to
-   `runs/<order>/pages/<task>/v<next>/...`; entry `{task}/artifacts` = `{"files":[{"path": rel to runs/<order>,
-   "sha256", "bytes"}]}`.
+4. Artifacts: copy each listed file (path relative to the approach folder, must stay inside it) to the
+   content-addressed path `runs/<order>/pages/<task>/<sha256[:16]>/<file name>` (identical content → identical path,
+   so an unchanged rerun does not bump the version); entry `{task}/artifacts` = `{"files":[{"name": path as listed,
+   "path": rel to runs/<order>, "sha256", "bytes"}]}`.
 5. Library offers → `library` page (§3.1). Requests → `open_request` (§4.8). Tools → §7.2. Journal findings →
    journal entries.
 6. `changed` = any entry above got a new version (journal excluded), or the task had never posted.
@@ -275,7 +278,9 @@ A lab task's own requests are recorded on the page but create no further lab tas
 - `foundry_result(order_id, task_id, accepted: bool, report: str)`:
   accepted → post `{accepted: true, report}` as the task's numbers (event `"The foundry accepted the files."`);
   rejected → release, journal + `tests` entry `finish-gdsii/case/<n>` = the report, mark `finish-gdsii` stale
-  (`"The foundry rejected the files. finish-gdsii reopens with the foundry's report as a new test."`).
+  **and every need of the outside task** (the signature covered the rejected files, so it must be given again once
+  the files are fixed), event `"The foundry rejected the files. finish-gdsii reopens with the foundry's report as a
+  new test."`. Because an outside task opens only when its needs are DONE (§4.1), the same files are never resubmitted.
 
 ### 4.11 For the UI — `snapshot(order_id, after_event: int = 0) -> dict`
 
@@ -388,7 +393,7 @@ posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.subm
    [--max-budget-usd X] [--effort E]`. Executable from `$CLAUDE_CODE_BIN` or `claude`. Every stream line goes to
   `<workdir>/transcript.jsonl`; short readable lines (tool names + first 120 chars) go to `on_event`. The final
   `{"type":"result"}` line gives `structured_output`, `total_cost_usd`, `is_error`, `subtype`. Timeout → kill the
-  process group, `ok=False`. Council and red-team calls may use `--tools ""` (answer only).
+  process group, `ok=False`. Council calls use `--tools ""` (answer only); red-team calls use `--tools Read,Glob,Grep` (read-only, to inspect the outputs).
 - **command** (`CommandBackend`): argv template from `cfg.command` with `{prompt_file}`, `{workdir}`, `{model}`,
   `{schema_file}`; cwd = workdir; parses the last JSON object in stdout as `data`. For another model family's CLI.
 
@@ -490,6 +495,16 @@ GET  /api/loops
 /            → web/index.html (static /web)     /blueprint/ → parallel/index.html
 /blueprint-src/<file> → parallel/src/<file>    /live/graph.html → web/graph.html
 ```
+
+### 8.2.1 Order form (POST /api/orders body; also the `order/form` entry)
+
+```
+{"name": str, "preset": "order1"|"pilot"|null, "model": str, "decoding": str,
+ "targets": {"tokens_per_s": num, "context_len": int, "users_per_chip": int, "tokens_per_j": num|null, "accuracy_floor": num|null},
+ "budget_usd": num|null, "process_candidates": [str], "adapters_allowed": bool, "give_up_first": [str], "notes": str}
+```
+Missing fields default from the preset (`factory/presets.py`: ORDER1 = the blueprint's example, PILOT = a tiny model on IHP SG13G2).
+`POST /start` on a paused or parked order sets it running (idempotent; 200); `/resume` is an alias.
 
 ### 8.3 CLI (`python -m factory …`)
 

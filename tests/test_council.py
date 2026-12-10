@@ -1,0 +1,226 @@
+"""Tests for factory/council.py (DESIGN.md §6.3). Uses a fake backend and a fake store; no model is called."""
+import re
+
+import pytest
+
+from factory.contracts import AgentConfig, AgentResult, Settings
+from factory.council import NO_ANSWER, Council, _pick_option
+
+OPTIONS = ["z-option", "y-option", "x-option"]  # deliberately not alphabetical, so option order is not the tie-break
+
+
+class FakeStore:
+    def __init__(self):
+        self.councils = []
+
+    def add_council(self, order_id, task_id, record):
+        self.councils.append((order_id, task_id, record))
+        return len(self.councils)
+
+
+class FakeBackend:
+    """Behaves as set per seat family in `behaviour`. Records every call in `calls`."""
+
+    name = "fake"
+
+    def __init__(self, cfg, behaviour, calls):
+        self.cfg = cfg
+        self.family = cfg.family
+        self.b = behaviour[cfg.family]
+        self.calls = calls
+
+    def run(self, call, on_event=None):
+        self.calls.append((self.cfg.family, call))
+        step = call.meta["council_step"]
+        if step in self.b.get("raise", ()):
+            raise RuntimeError("seat exploded")
+        if step in self.b.get("fail", ()):
+            return AgentResult(ok=False, error="seat failed")
+        if step == "answer":
+            choice, argument = self.b["answer"]
+            return AgentResult(ok=True, data={"choice": choice, "argument": argument})
+        if step == "rank":
+            prio = self.b.get("prio", {})
+            labels = list(call.meta["labels"])
+            ranking = sorted(labels, key=lambda lab: prio.get(_choice_in_prompt(call.prompt, lab), 99))
+            return AgentResult(ok=True, data={"ranking": ranking})
+        if step == "vote":
+            return AgentResult(ok=True, data={"choice": self.b["vote"], "reopen": self.b.get("reopen", [])})
+        raise AssertionError(f"unexpected step {step}")
+
+
+def _choice_in_prompt(prompt: str, label: str) -> str:
+    match = re.search(rf"Answer {label}:\n  choice: (.*)\n", prompt)
+    assert match, f"label {label} not in prompt"
+    return match.group(1).strip()
+
+
+def _council(behaviour, runs_dir):
+    calls: list = []
+    store = FakeStore()
+    council = Council(store, runs_dir, backend_factory=lambda cfg, settings: FakeBackend(cfg, behaviour, calls))
+    return council, store, calls
+
+
+def _seats(n):
+    return [AgentConfig(type="fake", model=None, family=f"fam-{i}") for i in range(1, n + 1)]
+
+
+def _decide(council, seats, options=OPTIONS, question="Which option?", order_id="order-1", task_id="task-1"):
+    return council.decide(order_id, task_id, question, options, "some context", seats, Settings())
+
+
+def test_majority_wins_and_tripwire_is_a_losing_argument(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("y-option", "argument from seat one"), "vote": "y-option"},
+        "fam-2": {"answer": ("y-option", "argument from seat two"), "vote": "y-option"},
+        "fam-3": {"answer": ("x-option", "argument from seat three"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] == "y-option"
+    assert rec["argument"] in ("argument from seat one", "argument from seat two")
+    assert rec["tripwire"] == "argument from seat three"
+    assert rec["reopen"] == []
+
+
+def test_reopen_is_the_union_of_the_winners_lists(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "reopen": ["task-a", "task-b"]},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "reopen": ["task-b"]},
+        "fam-3": {"answer": ("z-option", "c"), "vote": "z-option", "reopen": ["task-loser"]},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] == "x-option"
+    assert rec["reopen"] == ["task-a", "task-b"]
+
+
+def test_tie_is_broken_by_borda_points_not_option_order(runs_dir):
+    # Each seat votes for its own answer, so every option has one vote.
+    # Every seat prefers x > y > z. Borda over the others: x gets 2 points, y 1, z 0.
+    prio = {"x-option": 0, "y-option": 1, "z-option": 2}
+    behaviour = {
+        "fam-1": {"answer": ("z-option", "argument z"), "vote": "z-option", "prio": prio},
+        "fam-2": {"answer": ("y-option", "argument y"), "vote": "y-option", "prio": prio},
+        "fam-3": {"answer": ("x-option", "argument x"), "vote": "x-option", "prio": prio},
+    }
+    # Make the answers really be these: seat one answers z, seat two y, seat three x. Rankings read the choice text.
+    # Option order is z, y, x, so a tie broken by option order would pick z; Borda must pick x.
+    behaviour["fam-1"]["answer"] = ("z-option", "argument z")
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3), options=["z-option", "y-option", "x-option"])
+    assert rec["choice"] == "x-option"
+    assert rec["argument"] == "argument x"
+    assert rec["tripwire"] in ("argument y", "argument z")
+    # The best losing argument is the one ranked higher: y had 1 point, z had 0.
+    assert rec["tripwire"] == "argument y"
+
+
+def test_tripwire_is_the_best_ranked_losing_argument(runs_dir):
+    prio = {"y-option": 0, "x-option": 1, "z-option": 2}
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "the winner"), "vote": "x-option", "prio": prio},
+        "fam-2": {"answer": ("x-option", "also the winner"), "vote": "x-option", "prio": prio},
+        "fam-3": {"answer": ("y-option", "best losing argument"), "vote": "y-option", "prio": prio},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] == "x-option"
+    assert rec["tripwire"] == "best losing argument"
+
+
+def test_even_seats_are_dropped_to_odd(runs_dir):
+    behaviour = {f"fam-{i}": {"answer": ("x-option", f"arg {i}"), "vote": "x-option"} for i in range(1, 5)}
+    council, _, calls = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(4))
+    families = {fam for fam, _ in calls}
+    assert "fam-4" not in families
+    assert families == {"fam-1", "fam-2", "fam-3"}
+    assert len(rec["answers"]) == 3
+    assert len(rec["votes"]) == 3
+
+
+@pytest.mark.parametrize("failure", ["result", "raise"])
+def test_a_failing_seat_counts_as_an_answer_for_the_first_option(runs_dir, failure):
+    key = "fail" if failure == "result" else "raise"
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "argument x"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "never used"), "vote": "x-option", key: ("answer",)},
+        "fam-3": {"answer": ("x-option", "argument x3"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    failed = [a for a in rec["answers"] if a["argument"] == NO_ANSWER]
+    assert len(failed) == 1
+    assert failed[0]["choice"] == OPTIONS[0]
+    assert rec["choice"] == "x-option"
+
+
+def test_a_failing_vote_counts_for_the_first_option(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "fail": ("vote",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert [v["choice"] for v in rec["votes"]].count(OPTIONS[0]) == 1
+    assert rec["choice"] == "x-option"
+
+
+def test_rank_prompts_never_reveal_the_seat(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("y-option", "b"), "vote": "y-option"},
+        "fam-3": {"answer": ("z-option", "c"), "vote": "z-option"},
+    }
+    council, _, calls = _council(behaviour, runs_dir)
+    _decide(council, _seats(3))
+    rank_calls = [(fam, call) for fam, call in calls if call.meta["council_step"] == "rank"]
+    assert len(rank_calls) == 3
+    for fam, call in rank_calls:
+        assert fam not in call.prompt
+        assert "fam-" not in call.prompt
+        # Only the other two seats' answers are shown, under letters.
+        shown = re.findall(r"^Answer ([A-Z]+):", call.prompt, flags=re.M)
+        assert len(shown) == 2
+        assert sorted(shown) == sorted(call.meta["labels"])
+    labels = sorted({lab for _, call in rank_calls for lab in call.meta["labels"]})
+    assert labels == ["A", "B", "C"]
+
+
+def test_labels_are_shuffled_but_stable_for_the_same_question(runs_dir):
+    behaviour = {f"fam-{i}": {"answer": ("x-option", f"arg {i}"), "vote": "x-option"} for i in range(1, 4)}
+    council, _, _ = _council(behaviour, runs_dir)
+    first = _decide(council, _seats(3), task_id="same-task")
+    second = _decide(council, _seats(3), task_id="same-task")
+    assert [(a["label"], a["seat"]) for a in first["answers"]] == [(a["label"], a["seat"]) for a in second["answers"]]
+
+
+def test_record_is_stored_and_returned_with_id(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option"},
+        "fam-3": {"answer": ("y-option", "c"), "vote": "y-option"},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3), order_id="order-9", task_id="task-7", question="Pick?")
+    assert rec["id"] == 1
+    order_id, task_id, stored = store.councils[0]
+    assert (order_id, task_id) == ("order-9", "task-7")
+    assert stored["question"] == "Pick?"
+    assert stored["options"] == OPTIONS
+    assert set(stored) >= {"question", "options", "answers", "rankings", "votes", "choice", "argument",
+                           "tripwire", "reopen"}
+    assert {a["family"] for a in stored["answers"]} == {"fam-1", "fam-2", "fam-3"}
+    assert all(set(a) == {"label", "seat", "family", "choice", "argument"} for a in stored["answers"])
+    assert len(stored["rankings"]) == 3
+    assert "id" not in stored
+
+
+def test_pick_option_maps_choices_to_options():
+    options = ["more budget", "another approach", "park the order"]
+    assert _pick_option("More Budget", options) == "more budget"
+    assert _pick_option("I would choose another approach, clearly", options) == "another approach"
+    assert _pick_option("something else entirely", options) == "more budget"

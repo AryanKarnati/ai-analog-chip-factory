@@ -7,3 +7,4 @@ runs/
 *.sqlite-wal
 *.sqlite-shm
 node_modules/
+web/mock/api/

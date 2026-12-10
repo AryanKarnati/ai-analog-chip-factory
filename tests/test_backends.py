@@ -1,0 +1,417 @@
+"""Tests for factory/backends. Nothing here calls a real model: the Claude Code backend runs tests/fake_claude.py."""
+import json
+import os
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from factory.backends import ClaudeCodeBackend, CommandBackend, DryRunBackend, make_backend
+from factory.contracts import MAKER_SCHEMA, AgentCall, AgentConfig, Settings
+
+ROOT = Path(__file__).resolve().parent.parent
+FAKE_CLAUDE = ROOT / "tests" / "fake_claude.py"
+
+
+@pytest.fixture(autouse=True)
+def _fake_claude_is_executable():
+    mode = FAKE_CLAUDE.stat().st_mode
+    if not mode & stat.S_IXUSR:
+        os.chmod(FAKE_CLAUDE, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _call(workdir: Path, role="maker", kind="make", try_n=1, approach=0, **meta_extra) -> AgentCall:
+    meta = {"kind": kind, "try": try_n, "approach": approach, "rung": "ref", "canary": "CANARY-123"}
+    meta.update(meta_extra)
+    return AgentCall(
+        role=role,
+        order_id="order-1",
+        task_id="trace-ops",
+        prompt="Do the task.",
+        workdir=workdir,
+        schema=MAKER_SCHEMA if role == "maker" else None,
+        meta=meta,
+    )
+
+
+def _settings(**kw) -> Settings:
+    kw.setdefault("dryrun_speed", 0.001)
+    return Settings(**kw)
+
+
+def _fast_sim(fail_make=0.0, max_tries=3):
+    return {
+        "duration": {"make": 1.0, "lab": 1.0, "outside": 1.0},
+        "jitter": 0.0,
+        "fail": {"make": fail_make, "lab": fail_make, "outside": fail_make},
+        "maxTries": max_tries,
+    }
+
+
+def _number(data: dict, name: str):
+    for n in data["numbers"]:
+        if n["name"] == name:
+            return n["value"]
+    raise KeyError(name)
+
+
+# ───────────────────────── dry run: maker ─────────────────────────
+
+def test_dryrun_maker_is_deterministic(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun", None, "dryrun-maker"), _settings())
+    a = backend.run(_call(tmp_path / "a", try_n=1))
+    b = backend.run(_call(tmp_path / "b", try_n=1))
+    assert a.ok and b.ok
+    assert a.data == b.data
+    out_a = json.loads((tmp_path / "a" / "outputs" / "dryrun.json").read_text())
+    out_b = json.loads((tmp_path / "b" / "outputs" / "dryrun.json").read_text())
+    assert out_a == out_b
+    assert out_a["task"] == "trace-ops" and out_a["try"] == 1 and out_a["approach"] == 0
+
+
+def test_dryrun_maker_output_and_data_shape(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    res = backend.run(_call(tmp_path / "w"))
+    assert res.ok and res.cost_usd == 0.0
+    data = res.data
+    assert set(MAKER_SCHEMA["required"]) <= set(data)
+    assert data["artifacts"] == ["outputs/dryrun.json"]
+    assert data["tools"] == [] and data["journal"] == []
+    assert _number(data, "dryrun_ok") in (0, 1)
+    est = [n for n in data["numbers"] if n["name"] == "estimate"][0]
+    assert 0.5 <= est["value"] <= 2.0 and est["unit"] == "a.u." and est["rung"] == "ref"
+    assert (tmp_path / "w" / "outputs" / "dryrun.json").exists()
+
+
+def test_dryrun_fail_rate_roughly_matches_blueprint(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings(dryrun_speed=0.0001, dryrun_request_rate=0.0))
+    n = 400
+    fails = 0
+    for i in range(n):
+        call = _call(tmp_path / f"t{i}")
+        call.task_id = f"task-{i}"
+        res = backend.run(call)
+        if _number(res.data, "dryrun_ok") == 0:
+            fails += 1
+    rate = fails / n
+    # blueprint sim fail rate for make tasks is 0.2
+    assert 0.12 < rate < 0.28, rate
+
+
+def test_dryrun_never_fails_on_last_try(tmp_path):
+    sim = _fast_sim(fail_make=1.0, max_tries=3)  # would always fail if allowed
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings(), sim=sim)
+    for i in range(20):
+        call = _call(tmp_path / f"t{i}", try_n=3)
+        call.task_id = f"task-{i}"
+        res = backend.run(call)
+        assert _number(res.data, "dryrun_ok") == 1
+        assert json.loads((call.workdir / "outputs" / "dryrun.json").read_text())["ok"] is True
+    # on try 1 with fail probability 1 it always fails
+    res = backend.run(_call(tmp_path / "first", try_n=1))
+    assert _number(res.data, "dryrun_ok") == 0
+
+
+def test_dryrun_sleep_scales_with_speed(tmp_path):
+    sim = _fast_sim()  # 1.0 time unit, no jitter
+    backend = DryRunBackend(AgentConfig("dryrun"), Settings(dryrun_speed=0.2), sim=sim)
+    events = []
+    t0 = time.monotonic()
+    res = backend.run(_call(tmp_path / "slow"), on_event=events.append)
+    elapsed = time.monotonic() - t0
+    assert res.ok
+    assert 0.19 <= elapsed < 1.5, elapsed
+    assert events == ["working 25%", "working 50%", "working 75%", "working 100%"]
+
+    fast = DryRunBackend(AgentConfig("dryrun"), Settings(dryrun_speed=0.001), sim=sim)
+    t0 = time.monotonic()
+    fast.run(_call(tmp_path / "fast"))
+    assert time.monotonic() - t0 < 0.15
+
+
+def test_dryrun_lab_adds_offer_and_no_requests(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings(dryrun_request_rate=1.0))
+    res = backend.run(_call(tmp_path / "lab", kind="lab"))
+    assert res.data["library"] == [{"name": "trace-ops-block", "description": "Dry-run block"}]
+    assert res.data["requests"] == []
+
+
+def test_dryrun_request_rate_one_opens_request_for_make(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings(dryrun_request_rate=1.0))
+    res = backend.run(_call(tmp_path / "make"))
+    assert len(res.data["requests"]) == 1
+    assert res.data["requests"][0]["kind"] == "block"
+
+
+def test_dryrun_decision_needed_only_on_first_try_approach_zero(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    seen = 0
+    for i in range(60):
+        call = _call(tmp_path / f"c{i}", council_rule="Which option?")
+        call.task_id = f"task-{i}"
+        res = backend.run(call)
+        if res.data["decision_needed"] is not None:
+            seen += 1
+            assert res.data["decision_needed"]["question"] == "Which option?"
+            assert len(res.data["decision_needed"]["options"]) == 2
+    assert 0 < seen < 60
+
+    for i in range(20):
+        call = _call(tmp_path / f"d{i}", council_rule="Q?", try_n=2)
+        call.task_id = f"task-{i}"
+        assert backend.run(call).data["decision_needed"] is None
+        call = _call(tmp_path / f"e{i}", council_rule="Q?", approach=1)
+        call.task_id = f"task-{i}"
+        assert backend.run(call).data["decision_needed"] is None
+
+
+# ───────────────────────── dry run: checker and red team ─────────────────────────
+
+def test_dryrun_checker_writes_both_test_files(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    call = _call(tmp_path / "checker", role="checker", try_n=2)
+    res = backend.run(call)
+    assert res.ok
+    assert set(res.data) >= {"open_description", "hidden_description", "requests"}
+    assert (tmp_path / "checker" / "tests" / "open" / "test_open.py").exists()
+    assert (tmp_path / "checker" / "tests" / "hidden" / "test_hidden.py").exists()
+
+
+def test_dryrun_checker_canary_only_in_hidden(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    call = _call(tmp_path / "checker", role="checker")
+    backend.run(call)
+    open_text = (tmp_path / "checker" / "tests" / "open" / "test_open.py").read_text()
+    hidden_text = (tmp_path / "checker" / "tests" / "hidden" / "test_hidden.py").read_text()
+    assert "CANARY-123" not in open_text
+    assert "CANARY-123" in hidden_text
+
+
+@pytest.mark.parametrize("value,expect_pass", [(1, True), (0, False)])
+def test_dryrun_checker_files_pass_and_fail_correctly(tmp_path, value, expect_pass):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    workdir = tmp_path / "checker"
+    backend.run(_call(workdir, role="checker", try_n=1))
+    result = {"numbers": [{"name": "dryrun_ok", "value": value}, {"name": "estimate", "value": 1.0}]}
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    for part in ("open", "hidden"):
+        test = workdir / "tests" / part / f"test_{part}.py"
+        env = dict(os.environ, FACTORY_RESULT=str(tmp_path / "result.json"))
+        proc = subprocess.run([sys.executable, str(test)], cwd=str(workdir), env=env,
+                              capture_output=True, text=True, timeout=60)
+        last = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert last["pass"] is expect_pass
+        assert last["metrics"] == {"dryrun_ok": value}
+        if expect_pass:
+            assert last["case"] == ""
+            assert proc.returncode == 0
+        else:
+            assert last["case"] == "dryrun_ok was 0 on try 1"
+            assert proc.returncode != 0
+
+
+def test_dryrun_redteam_always_passes(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    res = backend.run(_call(tmp_path / "rt", role="redteam"))
+    assert res.ok
+    assert res.data == {"pass": True, "findings": [], "case": ""}
+
+
+# ───────────────────────── dry run: council ─────────────────────────
+
+def test_dryrun_council_steps(tmp_path):
+    backend = DryRunBackend(AgentConfig("dryrun"), _settings())
+    options = ["more budget", "another approach", "the fallback"]
+    answer = backend.run(_call(tmp_path / "ans", role="council", council_step="answer",
+                               options=options, seat="dryrun-a"))
+    assert answer.ok and answer.data["choice"] in options and answer.data["argument"]
+
+    labels = ["A", "B", "C"]
+    rank = backend.run(_call(tmp_path / "rank", role="council", council_step="rank",
+                             labels=labels, seat="dryrun-a"))
+    assert rank.ok and sorted(rank.data["ranking"]) == labels
+
+    vote = backend.run(_call(tmp_path / "vote", role="council", council_step="vote",
+                             options=options, seat="dryrun-b"))
+    assert vote.ok and vote.data["choice"] in options and vote.data["reopen"] == []
+
+
+# ───────────────────────── claude-code backend ─────────────────────────
+
+def _cc_call(workdir: Path, role="maker", timeout_s=60, schema=True, model=None, budget=None) -> AgentCall:
+    return AgentCall(
+        role=role,
+        order_id="order-1",
+        task_id="trace-ops",
+        prompt="Build the thing.",
+        workdir=workdir,
+        schema=MAKER_SCHEMA if schema else None,
+        model=model,
+        timeout_s=timeout_s,
+        max_budget_usd=budget,
+    )
+
+
+@pytest.fixture
+def fake_claude(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CODE_BIN", str(FAKE_CLAUDE))
+    log = tmp_path / "fake-log.jsonl"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    monkeypatch.delenv("FAKE_CLAUDE_MODE", raising=False)
+    monkeypatch.delenv("FAKE_CLAUDE_OUTPUT", raising=False)
+    return log
+
+
+def _logged(log: Path):
+    return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_claude_code_ok_mode(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    monkeypatch.setenv("FAKE_CLAUDE_OUTPUT", json.dumps({"summary": "made it", "numbers": []}))
+    workdir = tmp_path / "work"
+    seen = []
+    backend = ClaudeCodeBackend(AgentConfig("claude-code", "opus", "anthropic", effort="high"), _settings())
+    res = backend.run(_cc_call(workdir, budget=1.5), on_event=seen.append)
+
+    assert res.ok, res.error
+    assert res.data == {"summary": "made it", "numbers": []}
+    assert res.text == "done"
+    assert res.cost_usd == pytest.approx(0.0123)
+    assert res.model == "claude-opus-5-5"
+    assert res.duration_s >= 0
+
+    # argv and cwd
+    entry = _logged(fake_claude)[-1]
+    argv = entry["argv"]
+    assert Path(entry["cwd"]).resolve() == workdir.resolve()
+    assert argv[0] == "-p"
+    for flag, value in [
+        ("--output-format", "stream-json"),
+        ("--model", "opus"),
+        ("--permission-mode", "bypassPermissions"),
+        ("--tools", "Bash,Read,Write,Edit,Glob,Grep"),
+        ("--max-budget-usd", "1.50"),
+        ("--effort", "high"),
+    ]:
+        assert argv[argv.index(flag) + 1] == value, flag
+    assert "--verbose" in argv and "--safe-mode" in argv and "--no-session-persistence" in argv
+    assert json.loads(argv[argv.index("--json-schema") + 1]) == MAKER_SCHEMA
+
+    # transcript holds every line, on_event got readable lines
+    lines = (workdir / "transcript.jsonl").read_text().splitlines()
+    assert len(lines) == 3  # init, assistant, result
+    assert json.loads(lines[-1])["type"] == "result"
+    assert res.transcript_path == str(workdir / "transcript.jsonl")
+    assert any(s.startswith("Bash: ") and "ls outputs" in s for s in seen)
+    assert "Listing the outputs folder." in seen
+
+
+def test_claude_code_model_override_and_roles_tools(tmp_path, fake_claude):
+    backend = ClaudeCodeBackend(AgentConfig("claude-code", "sonnet", "anthropic"), _settings())
+    backend.run(_cc_call(tmp_path / "m", model="haiku"))
+    backend.run(_cc_call(tmp_path / "r", role="redteam", schema=True))
+    backend.run(_cc_call(tmp_path / "c", role="council", schema=True))
+    entries = _logged(fake_claude)
+    argvs = [e["argv"] for e in entries]
+    assert argvs[0][argvs[0].index("--model") + 1] == "haiku"
+    assert argvs[1][argvs[1].index("--tools") + 1] == "Read,Glob,Grep"
+    assert argvs[2][argvs[2].index("--tools") + 1] == ""
+    assert "--max-budget-usd" not in argvs[0]
+    assert "--effort" not in argvs[0]
+
+
+def test_claude_code_error_mode(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "error")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "err"))
+    assert res.ok is False
+    assert res.error and "fake failure" in res.error
+    assert res.cost_usd == pytest.approx(0.004)
+
+
+def test_claude_code_noresult_mode(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "noresult")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "nores"))
+    assert res.ok is False
+    assert "fake claude: something went wrong before any result" in res.error
+
+
+def test_claude_code_missing_structured_output(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_OUTPUT", json.dumps("just a string"))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "nostruct", schema=True))
+    assert res.ok is False
+    assert res.error == "no structured output"
+
+
+def test_claude_code_timeout_kills_process(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    t0 = time.monotonic()
+    res = backend.run(_cc_call(tmp_path / "sleepy", timeout_s=1))
+    elapsed = time.monotonic() - t0
+    assert res.ok is False
+    assert res.error == "timed out after 1 s"
+    assert elapsed < 15
+    pid = _logged(fake_claude)[-1]["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_claude_code_missing_cli(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_BIN", str(tmp_path / "no-such-claude"))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "missing"))
+    assert res.ok is False
+    assert "Claude Code CLI not found" in res.error
+
+
+# ───────────────────────── command backend ─────────────────────────
+
+def test_command_backend_runs_template_and_parses_last_json(tmp_path):
+    script = "import sys, json; print('noise'); print(json.dumps({'first': 1})); print(json.dumps({'last': sys.argv[1]}))"
+    cfg = AgentConfig("command", "x", "other", command=[sys.executable, "-c", script, "{prompt_file}"])
+    backend = CommandBackend(cfg, _settings())
+    workdir = tmp_path / "cmd"
+    res = backend.run(_cc_call(workdir, role="maker"))
+    assert res.ok, res.error
+    assert res.data == {"last": str(workdir / "prompt.txt")}
+    assert (workdir / "prompt.txt").read_text() == "Build the thing."
+    assert json.loads((workdir / "schema.json").read_text()) == MAKER_SCHEMA
+    assert "noise" in (workdir / "transcript.txt").read_text()
+
+
+def test_command_backend_no_json_is_not_ok(tmp_path):
+    cfg = AgentConfig("command", command=[sys.executable, "-c", "print('hello')"])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "nojson"))
+    assert res.ok is False
+
+
+def test_command_backend_placeholders_expand_workdir_and_model(tmp_path):
+    script = "import sys, json; print(json.dumps({'args': sys.argv[1:]}))"
+    cfg = AgentConfig("command", model="m1", command=[sys.executable, "-c", script, "{workdir}", "{model}", "{schema_file}"])
+    workdir = tmp_path / "ph"
+    res = CommandBackend(cfg, _settings()).run(_cc_call(workdir))
+    assert res.ok
+    assert res.data["args"] == [str(workdir), "m1", str(workdir / "schema.json")]
+
+
+# ───────────────────────── dispatch ─────────────────────────
+
+def test_make_backend_dispatch():
+    s = _settings()
+    assert isinstance(make_backend(AgentConfig("dryrun"), s), DryRunBackend)
+    assert isinstance(make_backend(AgentConfig("claude-code"), s), ClaudeCodeBackend)
+    assert isinstance(make_backend(AgentConfig("command", command=["true"]), s), CommandBackend)
+    b = make_backend(AgentConfig("dryrun", family="fam-x"), s)
+    assert b.name == "dryrun" and b.family == "fam-x"
+
+
+def test_make_backend_unknown_type_raises():
+    with pytest.raises(ValueError):
+        make_backend(AgentConfig("telepathy"), _settings())

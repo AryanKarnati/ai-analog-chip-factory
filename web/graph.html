@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Work graph, live</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/web/blueprint-base.css">
+<link rel="stylesheet" href="/blueprint-src/graph.css">
+<style>
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { font: 14px/1.45 var(--f-ui); padding: 14px 16px 24px; }
+  #view-graph { min-width: 0; }
+  #live-msg {
+    margin: 0 0 12px; padding: 8px 10px; border: 1px solid var(--hair); border-left: 3px solid var(--gold);
+    background: var(--gold-t); color: var(--ink); font-size: 13px; line-height: 1.45;
+  }
+  #live-msg[hidden] { display: none; }
+</style>
+</head>
+<body>
+<p id="live-msg" role="status" aria-live="polite" hidden></p>
+<section id="view-graph" aria-label="Work graph"></section>
+<script src="/web/graph-live.js"></script>
+</body>
+</html>

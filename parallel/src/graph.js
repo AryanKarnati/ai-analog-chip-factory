@@ -223,7 +223,7 @@
     const n = S.transients.length;
     S.transients = S.transients.filter(x => x.until > now);
     if (S.transients.length !== n) S.edgesDirty = true;
-    if (S.running && !S.finished) {
+    if (!PF.live && S.running && !S.finished) {
       S.time += dt * S.speed;
       T.forEach(t => {
         const r = S.rt[t.id];
@@ -238,15 +238,17 @@
   }
 
   function play() {
+    if (PF.live) { PF.live.play(); return; }
     if (S.finished) return;
     S.running = true;
     S.last = performance.now();
     flush();
   }
-  function pause() { S.running = false; flush(); }
+  function pause() { if (PF.live) { PF.live.pause(); return; } S.running = false; flush(); }
   function setSpeed(n) { if (SIM.speeds.includes(n)) { S.speed = n; flush(); } }
 
   function reset(mode) {
+    if (PF.live) return;
     S = freshRun(mode);
     if (mode === 'order') {
       log('Replayed from the order: every task waits for its needs, and tasks with none are ready.');
@@ -266,6 +268,11 @@
   };
   const waitingSign = () => T.find(t => t.sign && S.rt[t.id].status === 'person') || null;
   function sign(id) {
+    if (PF.live) {
+      const lt = id ? byId[id] : waitingSign();
+      if (lt && lt.sign && S.rt[lt.id] && S.rt[lt.id].status === 'person') PF.live.sign(lt.id);
+      return;
+    }
     const t = id ? byId[id] : waitingSign();
     if (!t || !t.sign) return;
     const r = S.rt[t.id];
@@ -580,6 +587,7 @@
     if (t.council) h += sec('Council', `<p>${esc(t.council)}</p>`);
     if (t.redo) h += sec('Reruns when', `<p>${esc(t.redo)}</p>`);
     if (t.who && (t.kind === 'outside' || t.kind === 'person')) h += sec('Done by', `<p>${esc(t.who)}</p>`);
+    if (PF.live) h += `<div class="g-rec-act"><button class="btn" type="button" data-open="${esc(t.id)}">Open details</button></div>`;
     if (r.status === 'active') {
       h += sec('Lease', `<div class="g-lease">${LOCK_SVG}<span class="mono">${esc(r.lease)}</span><span class="mono g-lv" data-live="${esc(t.id)}"></span><span class="g-thin"><i data-live-bar="${esc(t.id)}"></i></span></div>`);
     }
@@ -660,7 +668,7 @@
 
   function updateTicker() {
     if (!TICK) return;
-    TICK.textContent = `example order 1 · ${S.log[S.log.length - 1] || ''}`;
+    TICK.textContent = `${PF.live ? 'this order' : 'example order 1'} · ${S.log[S.log.length - 1] || ''}`;
   }
 
   function flush() {
@@ -699,6 +707,7 @@
     const statusOpts = FILTER_STATUS.map(s => `<option value="${s}">${esc(STATUS_LABEL[s])}</option>`).join('');
     const kindOpts = spec.kinds.map(k => `<option value="${esc(k.id)}">${esc(k.name)}</option>`).join('');
     const speeds = SIM.speeds.map(n => `<button class="btn g-speed" type="button" data-speed="${n}" aria-pressed="${n === 1}">${n}×</button>`).join('');
+    const live = !!PF.live;
 
     let grid = '';
     grid += '<div class="g-corner">Workstream</div>';
@@ -733,7 +742,7 @@
 
     return `
     <div class="v-head">
-      <p class="eyebrow">${esc(v.eyebrow)}</p>
+      <p class="eyebrow">${esc(live ? 'Work graph · this order, live' : v.eyebrow)}</p>
       <h1 class="v-title">${esc(v.title)}</h1>
       <p class="lede">${esc(lede)}</p>
     </div>
@@ -742,9 +751,9 @@
       <div class="g-counts" id="g-counts"></div>
       <div class="g-ctrl">
         <button class="btn" type="button" id="g-play"></button>
-        <div class="g-speeds" role="group" aria-label="Simulation speed">${speeds}</div>
-        <button class="btn" type="button" id="g-replay">Replay from the order</button>
-        <button class="btn" type="button" id="g-snap">Back to the snapshot</button>
+        <div class="g-speeds" role="group" aria-label="Simulation speed"${live ? ' hidden' : ''}>${speeds}</div>
+        <button class="btn" type="button" id="g-replay"${live ? ' hidden' : ''}>Replay from the order</button>
+        <button class="btn" type="button" id="g-snap"${live ? ' hidden' : ''}>Back to the snapshot</button>
         <button class="btn person" type="button" id="g-sign" hidden>Sign the tapeout</button>
       </div>
     </div>
@@ -849,6 +858,8 @@
       if (e.target.closest('[data-unfocus]')) { unfocus(); return; }
       const sb = e.target.closest('[data-sign]');
       if (sb) { sign(sb.dataset.sign); return; }
+      const ob = e.target.closest('[data-open]');
+      if (ob && PF.live) { PF.live.open(ob.dataset.open); return; }
       const g = e.target.closest('[data-goto]');
       if (g) goTo(g.dataset.goto);
     });
@@ -896,12 +907,12 @@
 
   /* ---------- start ---------- */
   S = freshRun('snapshot');
-  {
+  if (!PF.live) {
     const c = counts();
     log(`Order 1 opens on the example snapshot: ${c.done} done, ${c.active} active, ${c.ready} ready, ${c.blocked} blocked.`);
+    schedule();
+    checkFinished();
   }
-  schedule();
-  checkFinished();
   // The clock runs whether or not this view is shown; only drawing waits for show().
   setInterval(tick, 100);
 
@@ -946,6 +957,35 @@
     edges() { return EDGES.length; },
     dots() { return SVG ? SVG.querySelectorAll('.g-dot').length : 0; },
     sign(id) { sign(id); },
+    // Live mode (PF.live set): the dashboard's poll hands over the order's state; nothing here is simulated.
+    // state = {tasks: {id: {status, tries, progress, lease, failed}}, events: [{message}], finished, running}
+    apply(state) {
+      if (!S || !state) return;
+      const tasks = state.tasks || {};
+      for (const id of Object.keys(tasks)) {
+        const r = S.rt[id], src = tasks[id];
+        if (!r || !src) continue;
+        const before = r.status, beforeTries = r.tries;
+        const next = { status: src.status || r.status, tries: src.tries || 1, progress: src.progress == null ? null : src.progress,
+          lease: src.lease || null, failed: !!src.failed };
+        const changed = next.status !== before || next.tries !== r.tries || next.lease !== r.lease || next.failed !== r.failed;
+        Object.assign(r, next);
+        let anim = null;
+        if (before !== r.status) {
+          if (r.status === 'done') anim = 'pass';
+          else if (before === 'done') anim = 'gold';
+          else if (before === 'blocked' && r.status === 'ready') anim = 'open';
+        }
+        if (!anim && r.tries > beforeTries) anim = 'fail';
+        if (anim) S.anim[id] = anim;
+        if (next.status !== before) S.edgesDirty = true;
+        if (changed || anim) S.dirty.add(id);
+      }
+      (state.events || []).forEach(e => { if (e && e.message) log(e.message); });
+      S.finished = !!state.finished;
+      S.running = !!state.running && !S.finished;
+      flush();
+    },
     play() { play(); },
     pause() { pause(); },
     setSpeed(n) { setSpeed(n); },

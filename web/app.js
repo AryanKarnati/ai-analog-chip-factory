@@ -1,0 +1,971 @@
+/* Analog Chip Factory dashboard. Vanilla JS, no build step. It talks to the factory's API (DESIGN.md 8.2)
+   and shows six screens: Overview, Work graph, Tasks, Pages, Council, Settings. Plain words throughout. */
+(function () {
+  'use strict';
+
+  const POLL_MS = 1000;
+  const VIEW_NAMES = ['overview', 'graph', 'tasks', 'pages', 'council', 'settings'];
+  const SIGN_WORDS = {
+    'sign-access': 'the foundry agreements and tool licences',
+    'sign-tapeout': 'the locked predictions and the GDSII files they cover — this commits the mask money'
+  };
+  const SIGN_AFTER = {
+    'sign-access': 'After signing, the process kits and tool licences arrive.',
+    'sign-tapeout': 'After signing, the predictions and GDSII files it covers are locked.'
+  };
+  const STATUS_NAME = { done: 'done', active: 'active', ready: 'ready', blocked: 'blocked', person: 'needs a person' };
+  const STATUS_FALLBACK = {
+    done: 'Passed its test. Its numbers are on the pages.',
+    person: 'Waits for a person to sign. Only two signatures hold anything up.'
+  };
+  const HEALTH_NAMES = {
+    ngspice: 'ngspice (circuit simulator)',
+    klayout: 'KLayout (layout viewer and design-rule checks)',
+    magic: 'Magic (layout editor)',
+    netgen: 'Netgen (netlist comparison)',
+    claude: 'Claude Code (the local CLI that runs the agents)',
+    gemini: 'Gemini CLI (a second model family for checks)',
+    pdk_sky130a: 'Process kit: sky130A',
+    pdk_ihp_sg13g2: 'Process kit: IHP SG13G2'
+  };
+  const BACKENDS = [['dryrun', 'dry run (simulated, no model)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
+  const FOUNDRY = [['dryrun', 'dry run (simulated)'], ['local-precheck', 'local checks only'], ['manual', 'a person records the answer']];
+  const PRESETS = {
+    order1: {
+      name: 'Order 1', model: 'Llama 3.1 8B', tokens_per_s: 20000, context_len: 131072, users_per_chip: 1,
+      tokens_per_j: '', accuracy_floor: '', budget_usd: '', process_candidates: '', adapters_allowed: 'yes',
+      give_up_first: false, decoding: 'greedy',
+      notes: 'The blueprint example: Llama 3.1 8B at 20,000 tokens/s, greedy decoding, one user per chip.'
+    },
+    pilot: {
+      name: 'Pilot', model: '2-layer MLP (tiny test model)', tokens_per_s: 1000, context_len: 512, users_per_chip: 1,
+      tokens_per_j: '', accuracy_floor: 0.95, budget_usd: 500, process_candidates: 'IHP SG13G2', adapters_allowed: 'no',
+      give_up_first: true, decoding: 'greedy', notes: 'A small first run on an open process kit.'
+    }
+  };
+
+  const ST = {
+    bp: null, settings: null, health: null, orders: [], orderId: null, order: null, spec: null, snap: null,
+    lastEvent: 0, events: [], tick: 0, pollErr: false, viewKey: '', page: 'orders', pageKey: '', pageEntries: [],
+    pageSearch: '', council: [], filters: { q: '', status: '', stage: '', kind: '' }, drawerId: null, drawerSig: '',
+    lastPageTab: ''
+  };
+  const LAST = new WeakMap();
+
+  /* ---------- small helpers ---------- */
+  const $ = (s, r) => (r || document).querySelector(s);
+  const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const enc = encodeURIComponent;
+  const money = n => '$' + Number(n || 0).toFixed(2);
+  const pct = p => Math.round((p || 0) * 100) + '%';
+  const clock = ts => (ts ? new Date(ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '');
+  const base = () => '/api/orders/' + enc(ST.orderId);
+
+  // Writes HTML into an element only when it changed, so buttons keep keyboard focus during the 1 s refresh.
+  function put(sel, html) {
+    const el = typeof sel === 'string' ? $(sel) : sel;
+    if (!el) return;
+    if (LAST.get(el) !== html) { LAST.set(el, html); el.innerHTML = html; }
+  }
+
+  function notice(text) {
+    const n = $('#notice');
+    n.textContent = text || '';
+    n.hidden = !text;
+  }
+  const fail = e => notice(e && e.message ? e.message : String(e));
+
+  async function api(method, path, body) {
+    const init = { method, headers: {} };
+    if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
+    const r = await fetch(path, init);
+    if (!r.ok) {
+      let detail = '';
+      try { detail = (await r.json()).detail; } catch (e) { detail = ''; }
+      const err = new Error(typeof detail === 'string' && detail ? detail : 'The factory could not do that (' + r.status + ').');
+      err.status = r.status;
+      throw err;
+    }
+    const type = r.headers.get('content-type') || '';
+    return type.indexOf('json') >= 0 ? r.json() : r.text();
+  }
+
+  // A confirm dialog in plain words. Resolves true only when the person presses the confirm button.
+  function ask(title, text, okLabel) {
+    return new Promise(resolve => {
+      const d = $('#confirm');
+      $('#confirm-title').textContent = title;
+      $('#confirm-text').textContent = text;
+      $('#confirm-ok').textContent = okLabel;
+      d.returnValue = '';
+      const done = () => { d.removeEventListener('close', done); resolve(d.returnValue === 'ok'); };
+      d.addEventListener('close', done);
+      d.showModal();
+      $('#confirm-cancel').focus();
+    });
+  }
+
+  /* ---------- blueprint texts (hover text comes from here) ---------- */
+  function statusText(s) {
+    const o = (ST.bp.statuses || []).find(x => x.id === s);
+    return (o && o.text) || STATUS_FALLBACK[s] || STATUS_NAME[s] || s;
+  }
+  function stBadge(s) {
+    return `<span class="d-st d-st-${esc(s)}" title="${esc(statusText(s))}">${esc(STATUS_NAME[s] || s)}</span>`;
+  }
+  function rungBadge(id) {
+    const r = (ST.bp.rungs || []).find(x => x.id === id);
+    if (!r) return '<span class="d-muted">none</span>';
+    return `<span class="rung" title="${esc(r.name + ': ' + r.text)}" aria-label="rung ${esc(r.name)}">${esc(r.badge)}</span>`;
+  }
+  function oracleChips(list) {
+    return (list || []).map(o => {
+      const x = (ST.bp.oracles || []).find(y => y.id === o);
+      return `<span class="chip" title="${esc(x ? x.text : '')}">${esc(o)}</span>`;
+    }).join('');
+  }
+  function kindChip(k) {
+    const o = (ST.bp.kinds || []).find(x => x.id === k);
+    return `<span class="chip" title="${esc(o ? o.text : '')}">${esc(o ? o.name : k)}</span>`;
+  }
+  function preview(v) {
+    if (v == null) return '—';
+    if (typeof v === 'object') {
+      if (v.sealed) return 'sealed';
+      const s = JSON.stringify(v);
+      return s.length > 140 ? s.slice(0, 140) + '…' : s;
+    }
+    const s = String(v);
+    return s.length > 140 ? s.slice(0, 140) + '…' : s;
+  }
+  function stageOf(id) { return (ST.spec.stages || []).find(s => s.id === id); }
+  function snapTask(id) {
+    if (ST.snap && ST.snap.tasks && ST.snap.tasks[id]) return ST.snap.tasks[id];
+    const t = ST.spec ? ST.spec.tasks.find(x => x.id === id) : null;
+    return { status: t ? t.state : 'blocked', step: '', tries: t ? t.tries : 1, progress: t ? t.progress : null, lease: t ? t.lease : null, spent_usd: 0, cap_usd: 0 };
+  }
+
+  /* ---------- route ---------- */
+  function currentRoute() {
+    const h = (location.hash || '#overview').slice(1);
+    const parts = h.split('/');
+    const name = VIEW_NAMES.indexOf(parts[0]) >= 0 ? parts[0] : 'overview';
+    return { name, arg: parts.slice(1).join('/') };
+  }
+  function highlightNav(name) {
+    $$('[data-nav]').forEach(a => { if (a.dataset.nav === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  }
+
+  function onRoute() {
+    const r = currentRoute();
+    highlightNav(r.name);
+    if (r.name === 'pages' && r.arg && ['orders', 'tests', 'library', 'requests', 'journal', 'tools'].indexOf(r.arg) >= 0) ST.page = r.arg;
+    if (r.name !== ST.viewKey) {
+      ST.viewKey = r.name;
+      enter(r.name);
+    } else if (r.name === 'pages' && ST.pageKey !== ST.page) {
+      loadPages();
+    }
+    if (r.name === 'tasks' && r.arg) {
+      if (ST.drawerId !== r.arg) openDrawer(r.arg);
+    } else if (ST.drawerId) {
+      closeDrawer();
+    }
+  }
+
+  function enter(name) {
+    const main = $('#main');
+    main.scrollTop = 0;
+    if (name === 'overview') return enterOverview();
+    if (name === 'graph') return enterGraph();
+    if (name === 'tasks') return enterTasks();
+    if (name === 'pages') return enterPages();
+    if (name === 'council') return enterCouncil();
+    if (name === 'settings') return enterSettings();
+  }
+
+  function noOrder() {
+    return '<div class="d-view"><div class="d-card"><h2 class="v-h2">No order yet</h2>'
+      + '<p class="d-empty">An order is the person’s request: what chip to make, and by when. Press <b>New order</b> to fill in the order form.</p>'
+      + '<div><button class="btn primary" type="button" data-act="new">New order</button></div></div></div>';
+  }
+
+  /* ---------- top bar ---------- */
+  function renderTop() {
+    const snap = ST.snap;
+    const counts = snap ? snap.counts : null;
+    put('#counts', counts ? STATUS_ORDER_LIST().map(k =>
+      `<span title="${esc(statusText(k))}"><b>${counts[k] || 0}</b>${esc(STATUS_NAME[k])}</span>`).join('<span aria-hidden="true">·</span>') : '');
+    const sp = $('#startpause');
+    const os = ST.order ? ST.order.status : '';
+    sp.textContent = os === 'running' ? 'Pause' : (os === 'finished' ? 'Finished' : 'Start');
+    sp.disabled = !ST.order || os === 'finished';
+    sp.title = os === 'running' ? 'Pause: loops stop taking new tasks. Work in progress is kept.' : 'Start: loops take ready tasks from the top of the list.';
+    const s = ST.settings;
+    const mb = $('#mode-badge');
+    if (s) {
+      const t = s.maker ? s.maker.type : 'dryrun';
+      mb.hidden = false;
+      mb.textContent = t === 'dryrun' ? 'Dry run' : (t === 'claude-code' ? 'Live: Claude Code' : 'Live: ' + t);
+      mb.title = t === 'dryrun'
+        ? 'Dry run: the agents are simulated. No model is called.'
+        : 'Live: a model does the work through the local Claude Code CLI.';
+    }
+    const p5 = $('#p5-badge');
+    const p5Bad = (snap && snap.p5_ok === false) || (s && s.p5_ok === false);
+    p5.hidden = !p5Bad;
+    const rule = (ST.bp.rules || []).find(r => r.id === 'P5');
+    p5.title = rule ? rule.text : 'The checker must come from another model family than the maker.';
+    const wait = snap && snap.waiting ? snap.waiting.length : 0;
+    $('#needs-you').hidden = !wait;
+    $('#needs-you').textContent = wait === 1 ? 'Needs you (1)' : 'Needs you (' + wait + ')';
+    $('#needs-you').title = 'A person must sign or answer before the order can go on.';
+  }
+  const STATUS_ORDER_LIST = () => ['done', 'active', 'ready', 'blocked', 'person'];
+
+  function renderPicker() {
+    const pick = $('#order-pick');
+    const opts = ST.orders.map(o => `<option value="${esc(o.id)}"${o.id === ST.orderId ? ' selected' : ''}>${esc(o.name)} (${esc(o.status)})</option>`).join('');
+    put(pick, opts || '<option value="">no orders yet</option>');
+  }
+
+  async function togglePlay() {
+    const sp = $('#startpause');
+    sp.disabled = true;
+    try {
+      if (ST.order.status === 'running') {
+        await api('POST', base() + '/pause');
+      } else {
+        try { await api('POST', base() + '/start'); } catch (e) { if (e.status === 409) await api('POST', base() + '/resume'); else throw e; }
+      }
+      notice('');
+      await loadOrderDetail();
+    } catch (e) { fail(e); }
+    finally { renderTop(); }
+  }
+
+  /* ---------- loading ---------- */
+  async function loadOrders() {
+    ST.orders = await api('GET', '/api/orders');
+    renderPicker();
+  }
+
+  async function loadOrderDetail() {
+    if (!ST.orderId) return;
+    const id = ST.orderId;
+    const order = await api('GET', '/api/orders/' + enc(id));
+    if (id !== ST.orderId) return;
+    ST.order = order;
+  }
+
+  async function loadSpec() {
+    const id = ST.orderId;
+    const spec = await api('GET', base() + '/spec');
+    if (id === ST.orderId) ST.spec = spec;
+  }
+
+  async function selectOrder(id) {
+    ST.orderId = id || null;
+    try { if (id) localStorage.setItem('acf-order', id); } catch (e) { /* private mode: fine */ }
+    ST.snap = null; ST.spec = null; ST.order = null; ST.events = []; ST.lastEvent = 0; ST.drawerSig = '';
+    closeDrawer();
+    if (!id) { renderTop(); ST.viewKey = ''; onRoute(); return; }
+    try {
+      await Promise.all([loadOrderDetail(), loadSpec(), loadSnapshot()]);
+      await loadSettingsAndHealthOnce();
+      renderTop();
+      ST.viewKey = '';
+      onRoute();
+    } catch (e) { fail(e); }
+  }
+
+  async function loadSnapshot() {
+    const id = ST.orderId;
+    const snap = await api('GET', base() + '/snapshot?after=' + ST.lastEvent);
+    if (id !== ST.orderId) return;
+    ST.snap = snap;
+    ST.lastEvent = Math.max(ST.lastEvent, snap.last_event || 0);
+    const seen = new Set(ST.events.map(e => e.id));
+    (snap.events || []).forEach(e => { if (!seen.has(e.id)) { ST.events.push(e); seen.add(e.id); } });
+    if (ST.events.length > 400) ST.events = ST.events.slice(-400);
+  }
+
+  let settingsLoaded = false;
+  async function loadSettingsAndHealthOnce() {
+    if (settingsLoaded) return;
+    settingsLoaded = true;
+    try { ST.settings = await api('GET', '/api/settings'); } catch (e) { fail(e); }
+    try { ST.health = await api('GET', '/api/health'); } catch (e) { ST.health = null; }
+  }
+
+  // One poll: the snapshot every second; the order detail and the spec when the task list changes.
+  async function pollOnce() {
+    if (!ST.orderId) return;
+    const id = ST.orderId;
+    const before = ST.spec ? ST.spec.tasks.length : 0;
+    await loadSnapshot();
+    if (id !== ST.orderId) return;
+    ST.tick += 1;
+    if (ST.snap && Object.keys(ST.snap.tasks || {}).length !== before) {
+      await Promise.all([loadSpec(), loadOrderDetail()]);
+    } else if (ST.tick % 5 === 0) {
+      await loadOrderDetail();
+    }
+    if (ST.tick % 10 === 0) { await loadOrders(); }
+    if (ST.pollErr) { ST.pollErr = false; notice(''); }
+    renderTop();
+    updateView();
+  }
+
+  async function loop() {
+    if (document.visibilityState === 'visible') {
+      try { await pollOnce(); }
+      catch (e) {
+        if (!ST.pollErr) notice('The factory is not answering. This page keeps trying every second.');
+        ST.pollErr = true;
+      }
+    }
+    setTimeout(loop, POLL_MS);
+  }
+
+  // Updates what is on screen without rebuilding its controls.
+  function updateView() {
+    const r = currentRoute();
+    if (!ST.snap || !ST.spec) return;
+    if (r.name === 'overview') updateOverview();
+    if (r.name === 'tasks') updateTaskRows();
+    if (r.name === 'council' && ST.tick % 5 === 0) loadCouncil();
+    if (ST.drawerId) {
+      const t = ST.snap.tasks[ST.drawerId];
+      const sig = t ? [t.status, t.step, t.tries, t.lease].join('|') : '';
+      if (sig !== ST.drawerSig) loadDrawer(ST.drawerId);
+    }
+  }
+
+  /* ---------- overview ---------- */
+  function enterOverview() {
+    if (!ST.orderId) { $('#main').innerHTML = noOrder(); return; }
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Overview</p>
+          <h1 class="v-title" id="ov-title"></h1>
+          <p class="lede">What the factory is doing for this order, on one screen. Counts and bars move every second.</p>
+        </div>
+        <div id="ov-banner"></div>
+        <div class="d-two">
+          <div class="d-stack">
+            <section class="d-card" aria-labelledby="h-order"><h2 class="d-label" id="h-order">The order</h2><div id="ov-order"></div></section>
+            <section class="d-card" aria-labelledby="h-stages"><h2 class="d-label" id="h-stages">Stages</h2><div id="ov-stages"></div></section>
+            <section class="d-card" aria-labelledby="h-loops"><h2 class="d-label" id="h-loops">The ten loops</h2><div id="ov-loops"></div></section>
+          </div>
+          <div class="d-stack">
+            <section class="d-card" id="ov-people-card" aria-labelledby="h-people"><h2 class="d-label" id="h-people">Needs a person</h2><div id="ov-people"></div></section>
+            <section class="d-card" aria-labelledby="h-events"><h2 class="d-label" id="h-events">Latest events</h2><div id="ov-events"></div></section>
+          </div>
+        </div>
+      </div>`;
+    updateOverview();
+  }
+
+  function updateOverview() {
+    if (!ST.orderId || !ST.order || !ST.spec || !ST.snap) return;
+    const o = ST.order, snap = ST.snap, form = o.form || {};
+    const targets = form.targets || {};
+    const budget = form.budget_usd ? money(form.budget_usd) : 'no limit set';
+    const total = ST.spec.tasks.length;
+    const done = snap.counts.done || 0;
+    $('#ov-title').textContent = o.name;
+    put('#ov-banner', snap.finished
+      ? `<div class="d-banner" role="status"><b>Finished.</b> ${esc(ST.bp.meta.finished)}</div>` : '');
+    const statusWord = { running: 'running', paused: 'paused', parked: 'parked', finished: 'finished' }[o.status] || o.status;
+    put('#ov-order', `<dl class="d-kv">
+      <dt title="Running: loops take tasks. Paused: nothing moves until you press Start. Parked: the council stopped it, a person may resume.">Status</dt><dd>${esc(statusWord)}</dd>
+      <dt>Model</dt><dd>${esc(form.model || '—')}</dd>
+      <dt>Targets</dt><dd>${esc(targets.tokens_per_s ? Number(targets.tokens_per_s).toLocaleString() + ' tokens/s' : 'no speed target')}${targets.context_len ? ', ' + esc(Number(targets.context_len).toLocaleString()) + ' tokens of context' : ''}${targets.users_per_chip ? ', ' + esc(targets.users_per_chip) + ' user(s) per chip' : ''}</dd>
+      <dt title="Money spent on agents so far, out of the budget.">Spent</dt><dd class="num">${money(snap.spent_usd)} of ${esc(budget)}</dd>
+      <dt title="Tasks posted and not stale, out of all tasks in this order.">Tasks done</dt><dd class="num">${done} of ${total}</dd>
+    </dl>`);
+    const bars = (ST.spec.stages || []).map(s => {
+      const ts = ST.spec.tasks.filter(t => t.stage === s.id);
+      const dn = ts.filter(t => snapTask(t.id).status === 'done').length;
+      const w = ts.length ? Math.round(100 * dn / ts.length) : 0;
+      return `<div class="d-bar-row"><span title="${esc(s.why || '')}">${esc(s.n + ' · ' + s.name)}</span>
+        <div class="d-bar" role="img" aria-label="${dn} of ${ts.length} done"><i style="width:${w}%"></i></div>
+        <span class="d-num">${dn} / ${ts.length}</span></div>`;
+    }).join('');
+    put('#ov-stages', `<div class="d-bars">${bars}</div>`);
+    const loops = (ST.spec.pool && ST.spec.pool.loops) || [];
+    const rows = loops.map(l => {
+      const x = (snap.leases || []).find(z => z.loop === l);
+      if (!x) return `<li><span class="d-loop-id">${esc(l)}</span><span class="d-muted">idle, waiting for a ready task</span><span></span></li>`;
+      const step = x.step ? esc(x.step) : 'working';
+      return `<li><span class="d-loop-id">${esc(l)}</span>
+        <span class="d-loop-task"><button type="button" data-act="open" data-id="${esc(x.task)}">${esc(x.task)}</button>
+        <span class="d-muted"> · ${step}</span></span>
+        <span class="d-bar" role="img" aria-label="${pct(x.progress)} done"><i style="width:${pct(x.progress)}"></i></span></li>`;
+    }).join('');
+    put('#ov-loops', `<ul class="d-loops">${rows}</ul>`);
+    put('#ov-people', peopleHTML());
+    const ev = ST.events.slice(-15).reverse();
+    put('#ov-events', ev.length
+      ? `<ol class="d-events" aria-label="Latest events, newest first">${ev.map(e => `<li><time>${clock(e.ts)}</time><span>${esc(e.message)}</span></li>`).join('')}</ol>`
+      : '<p class="d-empty">Nothing has happened yet.</p>');
+  }
+
+  function peopleHTML() {
+    const waiting = ST.snap.waiting || [];
+    if (!waiting.length) return '<p class="d-empty">Nobody needs to sign right now.</p>';
+    return waiting.map(w => {
+      if (w.kind === 'foundry') {
+        return `<div class="d-person"><p><b>${esc(w.task)}</b>: ${esc(w.label)}</p>
+          <div class="d-foundry"><label class="field"><span>Report from the foundry (plain words)</span><textarea id="fd-report" rows="3"></textarea></label>
+          <div class="d-person-act">
+            <button class="btn person" type="button" data-act="foundry" data-ok="1">The foundry accepted the files</button>
+            <button class="btn" type="button" data-act="foundry" data-ok="0">The foundry rejected the files</button>
+          </div></div></div>`;
+      }
+      const after = SIGN_AFTER[w.task] || '';
+      return `<div class="d-person"><p><b>${esc(w.task)}</b> is waiting for a signature.</p>
+        <p class="d-muted">${esc(after || (ST.spec.tasks.find(t => t.id === w.task) || {}).makes || '')}</p>
+        <div class="d-person-act"><button class="btn person" type="button" data-act="sign" data-id="${esc(w.task)}" title="Opens a confirm box that says what is signed">${esc(w.label)}</button></div></div>`;
+    }).join('');
+  }
+
+  function signText(id, label) {
+    const what = SIGN_WORDS[id] || label || id;
+    return `This signs ${what}. The signature is recorded as made by the dashboard user. ${SIGN_AFTER[id] || ''}`.trim();
+  }
+
+  async function signTask(id) {
+    const t = ST.spec.tasks.find(x => x.id === id);
+    const label = t && t.sign ? t.sign : 'Sign';
+    const ok = await ask('Sign ' + id + '?', signText(id, label), label);
+    if (!ok) return;
+    try {
+      await api('POST', base() + '/sign/' + enc(id), { signer: 'dashboard user', note: '' });
+      notice('');
+      await pollOnce();
+    } catch (e) { fail(e); }
+  }
+
+  async function foundryAnswer(accepted) {
+    const report = ($('#fd-report') || {}).value || '';
+    const words = accepted ? 'accepted the files for mask making' : 'rejected the files';
+    const ok = await ask('Record the foundry’s answer?', `This records that the foundry ${words}. ${accepted ? 'Its acceptance ends the order.' : 'The report reopens finish-gdsii as a new test.'}`, 'Record it');
+    if (!ok) return;
+    try {
+      await api('POST', base() + '/foundry', { accepted, report });
+      notice('');
+      await pollOnce();
+    } catch (e) { fail(e); }
+  }
+
+  /* ---------- work graph (an iframe of the live graph) ---------- */
+  function enterGraph() {
+    if (!ST.orderId) { $('#main').innerHTML = noOrder(); return; }
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Work graph</p>
+          <h1 class="v-title">Every task, and what it waits for</h1>
+          <p class="lede">Each pill is one task. A lock means it waits for another task’s result. Hover a task to see its links. Click it, then <b>Open details</b>, to open its record here.</p>
+        </div>
+        <iframe class="d-frame" id="graph-frame" title="Work graph for this order" src="/live/graph.html?order=${enc(ST.orderId)}"></iframe>
+      </div>`;
+  }
+
+  /* ---------- tasks ---------- */
+  function enterTasks() {
+    if (!ST.orderId || !ST.spec) { $('#main').innerHTML = noOrder(); return; }
+    const f = ST.filters;
+    const stages = (ST.spec.stages || []).map(s => `<option value="${esc(s.id)}"${f.stage === s.id ? ' selected' : ''}>${esc(s.n + ' · ' + s.name)}</option>`).join('');
+    const kinds = (ST.bp.kinds || []).map(k => `<option value="${esc(k.id)}"${f.kind === k.id ? ' selected' : ''}>${esc(k.name)}</option>`).join('');
+    const sts = STATUS_ORDER_LIST().map(s => `<option value="${s}"${f.status === s ? ' selected' : ''}>${esc(STATUS_NAME[s])}</option>`).join('');
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Tasks</p>
+          <h1 class="v-title">Every task in this order</h1>
+          <p class="lede">Click a task to read its record: the loop steps it is on, its tries, the numbers it posted and its tests. Hidden tests show as sealed.</p>
+        </div>
+        <form class="d-filters" role="search" onsubmit="return false">
+          <label class="field d-search"><span>Search</span><input type="search" id="t-q" value="${esc(f.q)}" placeholder="id, name or request, e.g. Q-22" autocomplete="off" data-filter="q"></label>
+          <label class="field"><span>Status</span><select data-filter="status"><option value="">any</option>${sts}</select></label>
+          <label class="field"><span>Stage</span><select data-filter="stage"><option value="">any</option>${stages}</select></label>
+          <label class="field"><span>Kind</span><select data-filter="kind"><option value="">any</option>${kinds}</select></label>
+          <span class="d-count" id="t-count" aria-live="polite"></span>
+        </form>
+        <div class="d-scroll">
+          <table class="d-table">
+            <caption class="sr-only">Tasks of this order</caption>
+            <thead><tr><th scope="col">Task</th><th scope="col">Name</th><th scope="col">Stage</th><th scope="col">Status</th><th scope="col">Step</th><th scope="col">Tries</th><th scope="col">Rung</th><th scope="col">Spent / cap</th></tr></thead>
+            <tbody id="t-body"></tbody>
+          </table>
+        </div>
+      </div>`;
+    updateTaskRows();
+  }
+
+  function updateTaskRows() {
+    if (!ST.spec || !$('#t-body')) return;
+    const f = ST.filters, q = f.q.toLowerCase();
+    let shown = 0;
+    const rows = ST.spec.tasks.filter(t => {
+      const s = snapTask(t.id);
+      const ok = (!f.status || s.status === f.status) && (!f.stage || t.stage === f.stage) && (!f.kind || t.kind === f.kind)
+        && (!q || [t.id, t.name, ...(t.req || [])].some(x => String(x).toLowerCase().indexOf(q) >= 0));
+      return ok;
+    }).map(t => {
+      shown += 1;
+      const s = snapTask(t.id);
+      const st = stageOf(t.stage);
+      const cap = s.cap_usd ? ' / ' + money(s.cap_usd) : '';
+      return `<tr>
+        <td class="d-id"><button type="button" data-act="open" data-id="${esc(t.id)}">${esc(t.id)}</button></td>
+        <td>${esc(t.name)}</td>
+        <td>${esc(st ? st.n + ' ' + st.name : t.stage)}</td>
+        <td>${stBadge(s.status)}</td>
+        <td class="mono">${esc(s.step || '—')}</td>
+        <td class="num">${esc(s.tries || 1)}</td>
+        <td>${rungBadge(t.rung)}</td>
+        <td class="num">${money(s.spent_usd)}${cap}</td></tr>`;
+    }).join('');
+    put('#t-body', rows || '<tr><td colspan="8" class="d-empty">No task matches these filters.</td></tr>');
+    put('#t-count', `${shown} of ${ST.spec.tasks.length} tasks`);
+  }
+
+  /* ---------- task drawer ---------- */
+  function openDrawer(id) {
+    ST.drawerId = id;
+    $('#drawer').hidden = false;
+    $('#drawer-title').textContent = id;
+    put('#drawer-body', '<p class="d-empty">Loading the record…</p>');
+    loadDrawer(id, true);
+    $('#drawer-title').focus();
+  }
+
+  function closeDrawer() {
+    ST.drawerId = null;
+    ST.drawerSig = '';
+    $('#drawer').hidden = true;
+  }
+
+  async function loadDrawer(id, focusAfter) {
+    try {
+      const d = await api('GET', base() + '/tasks/' + enc(id));
+      if (ST.drawerId !== id) return;
+      const t = ST.snap.tasks[id];
+      ST.drawerSig = t ? [t.status, t.step, t.tries, t.lease].join('|') : '';
+      renderDrawer(id, d);
+    } catch (e) {
+      if (ST.drawerId === id) put('#drawer-body', `<p class="d-notice-inline">${esc(e.message)}</p>`);
+    }
+  }
+
+  const LOOP_ORDER = () => (ST.bp.loop && ST.bp.loop.steps ? ST.bp.loop.steps.map(s => s.id) : []);
+  const STEP_FOR_STATUS = { done: 'unlock', ready: 'ready', blocked: 'locked', person: 'sign' };
+
+  function renderDrawer(id, d) {
+    const t = ST.spec.tasks.find(x => x.id === id) || d.def;
+    const s = snapTask(id);
+    const cur = s.status === 'active' ? s.step : STEP_FOR_STATUS[s.status];
+    const steps = LOOP_ORDER();
+    const at = steps.indexOf(cur);
+    const strip = steps.length ? `<div class="d-strip" aria-label="Loop steps, current step marked">${
+      (ST.bp.loop.steps || []).map((x, i) => `<span class="${i === at ? 'on' : (at >= 0 && i < at ? 'past' : '')}" title="${esc(x.text || '')}"${i === at ? ' aria-current="step"' : ''}>${esc(x.name)}</span>`).join('')}</div>`
+      : '';
+    const links = arr => arr && arr.length
+      ? `<div class="d-chips">${arr.map(x => `<button type="button" class="chip" data-act="open" data-id="${esc(x)}">${esc(x)}</button>`).join('')}</div>`
+      : '<p class="d-muted">none</p>';
+    const stg = stageOf(t.stage);
+    const lease = s.status === 'active' ? `<p>On loop <span class="mono">${esc(s.lease)}</span>, try ${esc(s.tries)}, ${pct(s.progress)} done.</p>` : '';
+    const sign = t.sign && s.status === 'person'
+      ? `<div class="d-person-act"><button class="btn person" type="button" data-act="sign" data-id="${esc(id)}">${esc(t.sign)}</button></div>` : '';
+    const attempts = (d.attempts || []).length
+      ? `<table class="d-table"><thead><tr><th scope="col">Try</th><th scope="col">Role</th><th scope="col">Result</th><th scope="col">Cost</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Transcript</span></th></tr></thead><tbody>${
+        d.attempts.map(a => `<tr><td class="num">${esc(a.try_n)}</td><td>${esc(a.role)}</td><td>${esc(a.outcome)}</td><td class="num">${money(a.cost_usd)}</td><td>${esc(a.summary)}</td>
+          <td><button class="btn" type="button" data-act="transcript" data-aid="${esc(a.id)}" data-tid="${esc(id)}">Tail</button></td></tr>`).join('')}</tbody></table>`
+      : '<p class="d-muted">No tries yet.</p>';
+    const entries = (d.entries || []).length
+      ? `<ul class="d-list">${d.entries.map(e => `<li><span class="mono">${esc(e.key)}</span> ${rungBadge(e.rung)} <span class="d-val">${esc(preview(e.value))}</span></li>`).join('')}</ul>`
+      : '<p class="d-muted">Nothing posted yet.</p>';
+    const tests = (d.tests || []).map(x => {
+      const hidden = x.hidden || (x.value && x.value.sealed);
+      const shown = hidden ? '<span class="d-sealed">sealed: the hidden part is never shown to the maker</span>' : esc((x.value && x.value.description) || preview(x.value));
+      return `<li><span class="mono">${esc(x.key)}</span><br>${shown}</li>`;
+    }).join('');
+    const journal = (d.journal || []).map(j => `<li>${esc((j.value && j.value.text) || preview(j.value))}</li>`).join('');
+    const council = (d.council || []).map(c => `<li>${esc(c.question || (c.record && c.record.question) || 'A council question')} <b>${esc(c.choice || (c.record && c.record.choice) || '')}</b></li>`).join('');
+    const html = `
+      <div class="d-stack">
+        <div class="d-chips">${stBadge(s.status)} ${kindChip(t.kind)} ${rungBadge(t.rung)}</div>
+        <p class="d-muted">${esc(stg ? 'Stage ' + stg.n + ' ' + stg.name : '')} · ${esc(t.lane || '')}</p>
+        <h3 class="v-h3">${esc(t.name)}</h3>
+        ${lease}${sign}
+        <section class="d-card"><h4 class="d-label">Loop steps</h4>${strip || '<p class="d-muted">no steps listed</p>'}</section>
+        <section class="d-card"><h4 class="d-label">Makes</h4><p>${esc(t.makes || '—')}</p></section>
+        <section class="d-card"><h4 class="d-label">Its test, inside the loop</h4><p>${esc(t.test || '—')}</p>
+          <div class="d-chips">${oracleChips(t.oracle)}</div></section>
+        <section class="d-card"><h4 class="d-label">Needs (locks)</h4>${links(t.needs)}
+          <h4 class="d-label">Feeds</h4>${links(ST.spec.tasks.filter(x => (x.needs || []).indexOf(id) >= 0).map(x => x.id))}</section>
+        <section class="d-card"><h4 class="d-label">Attempts</h4>${attempts}<div id="drawer-tr"></div></section>
+        <section class="d-card"><h4 class="d-label">Numbers posted</h4>${entries}</section>
+        <section class="d-card"><h4 class="d-label">Tests</h4>${tests ? `<ul class="d-list">${tests}</ul>` : '<p class="d-muted">No test written yet.</p>'}</section>
+        <section class="d-card"><h4 class="d-label">Journal: cases that broke a try</h4>${journal ? `<ul class="d-list">${journal}</ul>` : '<p class="d-muted">No failed tries.</p>'}</section>
+        <section class="d-card"><h4 class="d-label">Council</h4>${council ? `<ul class="d-list">${council}</ul>` : '<p class="d-muted">The council has not decided anything here.</p>'}</section>
+      </div>`;
+    put('#drawer-body', html);
+  }
+
+  /* ---------- pages ---------- */
+  function enterPages() {
+    if (!ST.orderId) { $('#main').innerHTML = noOrder(); return; }
+    const tabs = (ST.bp.pages || []).map(p => `<button class="btn" type="button" data-act="page" data-page="${esc(p.id)}" aria-pressed="${p.id === ST.page}" title="${esc(p.holds || '')}">${esc(p.name)}</button>`).join('');
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Pages</p>
+          <h1 class="v-title">The six shared pages</h1>
+          <p class="lede" id="pg-holds"></p>
+        </div>
+        <div class="d-tabs-sub" role="group" aria-label="Pages">${tabs}</div>
+        <form class="d-filters" role="search" onsubmit="return false">
+          <label class="field d-search"><span>Search this page</span><input type="search" id="pg-q" value="${esc(ST.pageSearch)}" placeholder="a key or a value" autocomplete="off" data-filter="pagesearch"></label>
+          <span class="d-count" id="pg-count" aria-live="polite"></span>
+        </form>
+        <div class="d-scroll"><table class="d-table">
+          <caption class="sr-only">Entries on this page</caption>
+          <thead><tr><th scope="col">Key</th><th scope="col">Version</th><th scope="col">Value</th><th scope="col">Rung</th><th scope="col">Author</th><th scope="col">When</th></tr></thead>
+          <tbody id="pg-body"><tr><td colspan="6" class="d-empty">Loading…</td></tr></tbody></table></div>
+        <section class="d-card" id="pg-hist" aria-live="polite" hidden></section>
+      </div>`;
+    loadPages();
+  }
+
+  async function loadPages() {
+    if (!ST.orderId) return;
+    ST.pageKey = ST.page;
+    $$('[data-act="page"]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.page === ST.page)));
+    const pg = (ST.bp.pages || []).find(p => p.id === ST.page) || {};
+    put('#pg-holds', esc(pg.holds || ''));
+    const hist = $('#pg-hist');
+    if (hist) hist.hidden = true;
+    try {
+      const list = await api('GET', base() + '/pages/' + enc(ST.page) + '?prefix=&versions=0');
+      if (ST.pageKey !== ST.page) return;
+      ST.pageEntries = list;
+      renderPageRows();
+    } catch (e) { fail(e); }
+  }
+
+  function renderPageRows() {
+    if (!$('#pg-body')) return;
+    const q = ST.pageSearch.toLowerCase();
+    const rows = ST.pageEntries.filter(e => !q || String(e.key).toLowerCase().indexOf(q) >= 0 || preview(e.value).toLowerCase().indexOf(q) >= 0);
+    put('#pg-count', `${rows.length} of ${ST.pageEntries.length} entries`);
+    put('#pg-body', rows.map(e => `<tr>
+      <td class="mono"><button class="btn" type="button" data-act="history" data-key="${esc(e.key)}" title="Show every version of this entry">${esc(e.key)}</button></td>
+      <td class="num">${esc(e.version)}</td>
+      <td>${e.hidden || (e.value && e.value.sealed) ? '<span class="d-sealed">sealed</span>' : `<span class="d-val">${esc(preview(e.value))}</span>`}</td>
+      <td>${rungBadge(e.rung)}</td>
+      <td class="mono">${esc(e.author)}</td>
+      <td class="num">${esc(clock(e.created_at))}</td></tr>`).join('') || '<tr><td colspan="6" class="d-empty">No entries match.</td></tr>');
+  }
+
+  async function showHistory(key) {
+    const hist = $('#pg-hist');
+    hist.hidden = false;
+    put(hist, `<h3 class="v-h3">History of <span class="mono">${esc(key)}</span></h3><p class="d-empty">Loading…</p>`);
+    try {
+      const rows = await api('GET', base() + '/pages/' + enc(ST.page) + '/history?key=' + enc(key));
+      put(hist, `<div class="d-head"><h3 class="v-h3">History of <span class="mono">${esc(key)}</span></h3>
+        <div><button class="btn" type="button" data-act="close-history">Close history</button></div></div>
+        <ol class="d-list">${rows.map(r => `<li><b>Version ${esc(r.version)}</b> · by <span class="mono">${esc(r.author)}</span> · ${esc(clock(r.created_at))}<br><span class="d-val">${r.hidden ? 'sealed' : esc(preview(r.value))}</span></li>`).join('') || '<li>No history.</li>'}</ol>`);
+    } catch (e) { put(hist, `<p class="d-notice-inline">${esc(e.message)}</p>`); }
+  }
+
+  /* ---------- council ---------- */
+  function enterCouncil() {
+    if (!ST.orderId) { $('#main').innerHTML = noOrder(); return; }
+    const c = ST.bp.council || {};
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Council</p>
+          <h1 class="v-title">Decisions the council made</h1>
+          <p class="lede">${esc(c.who || '')} ${esc(c.how || '')}</p>
+        </div>
+        <div id="council-list" class="d-stack"></div>
+      </div>`;
+    loadCouncil();
+  }
+
+  async function loadCouncil() {
+    if (!ST.orderId) return;
+    try {
+      ST.council = await api('GET', base() + '/council');
+      const list = ST.council.map(c => {
+        const r = Object.assign({}, c, c.record || {});
+        const answers = (r.answers || []).map(a => `<tr><td class="mono">${esc(a.label)}</td><td class="mono">${esc(a.seat)}</td><td>${esc(a.choice)}</td><td>${esc(a.argument)}</td></tr>`).join('');
+        const rank = Object.keys(r.rankings || {}).map(seat => `<li><span class="mono">${esc(seat)}</span> ranked ${esc((r.rankings[seat] || []).join(', '))}</li>`).join('');
+        const votes = Object.keys(r.votes || {}).map(seat => `<li><span class="mono">${esc(seat)}</span> voted for <b>${esc(r.votes[seat])}</b></li>`).join('');
+        return `<article class="d-card" aria-labelledby="c-${esc(c.id)}">
+          <h3 id="c-${esc(c.id)}">${esc(r.task_id)}: ${esc(r.question || 'a question')}</h3>
+          <p class="d-muted">Options: ${esc((r.options || []).join(', '))}</p>
+          ${answers ? `<div class="d-scroll"><table class="d-table"><thead><tr><th scope="col">Label</th><th scope="col">Seat</th><th scope="col">Choice</th><th scope="col">Argument</th></tr></thead><tbody>${answers}</tbody></table></div>` : ''}
+          <div class="d-two"><section><h4 class="d-label">Blind rankings</h4><ul class="d-list">${rank || '<li>none</li>'}</ul></section>
+          <section><h4 class="d-label">Votes</h4><ul class="d-list">${votes || '<li>none</li>'}</ul></section></div>
+          <p><b>Decision: ${esc(r.choice || 'none')}.</b> ${esc(r.argument || '')}</p>
+          <p><b>Tripwire (watch for this):</b> ${esc(r.tripwire || 'none')}</p>
+          <p><b>Tasks reopened:</b> ${esc((r.reopen || []).join(', ') || 'none')}</p>
+        </article>`;
+      }).join('');
+      put('#council-list', list || '<p class="d-empty">The council has not met for this order.</p>');
+    } catch (e) { fail(e); }
+  }
+
+  /* ---------- settings ---------- */
+  function enterSettings() {
+    $('#main').innerHTML = `
+      <div class="d-view">
+        <div class="d-head">
+          <p class="eyebrow">Settings</p>
+          <h1 class="v-title">How the factory runs</h1>
+          <p class="lede">Dry run simulates every agent, so nothing is spent and no model is called. Live runs the agents through Claude Code. Changes apply to the next task, not the one in progress.</p>
+        </div>
+        <section class="d-card" aria-labelledby="s-mode"><h2 class="d-label" id="s-mode">Mode</h2>
+          <div class="d-actions">
+            <button class="btn" type="button" data-act="preset" data-mode="dryrun" title="Simulated agents. Nothing is spent.">Use dry run</button>
+            <button class="btn" type="button" data-act="preset" data-mode="live" title="Claude Code does the work. Money is spent.">Use live (Claude Code)</button>
+          </div></section>
+        <form id="settings-form" class="d-form" aria-label="Settings"><div id="settings-fields">Loading…</div>
+          <div class="d-actions"><button class="btn primary" type="button" data-act="save">Save settings</button><span class="d-saved" id="settings-saved" role="status"></span></div>
+        </form>
+        <section class="d-card" aria-labelledby="s-health"><h2 class="d-label" id="s-health">Health checklist</h2><div id="health"></div></section>
+      </div>`;
+    loadSettingsForm(true);
+  }
+
+  function opts(list, cur) {
+    return list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`).join('');
+  }
+
+  function agentFields(prefix, label, cfg) {
+    cfg = cfg || {};
+    return `<fieldset class="d-presets"><legend class="d-label">${esc(label)}</legend><div class="d-grid">
+      <label class="field"><span>Backend</span><select name="${prefix}-type">${opts(BACKENDS, cfg.type || 'dryrun')}</select></label>
+      <label class="field"><span>Model</span><input name="${prefix}-model" value="${esc(cfg.model || '')}" placeholder="e.g. opus, sonnet, haiku"></label>
+      <label class="field"><span>Model family (for the P5 check)</span><input name="${prefix}-family" value="${esc(cfg.family || '')}" title="The checker must come from another family than the maker."></label>
+    </div></fieldset>`;
+  }
+
+  async function loadSettingsForm(first) {
+    try {
+      ST.settings = await api('GET', '/api/settings');
+      const s = ST.settings;
+      if (first || !$('#settings-fields').dataset.ready) {
+        const seats = (s.council || []).map((c, i) => agentFields('council-' + i, 'Council seat ' + (i + 1), c)).join('');
+        $('#settings-fields').dataset.ready = '1';
+        put('#settings-fields', `<div class="d-grid">
+          <label class="field"><span>Loops (pool size)</span><input name="pool_size" type="number" min="1" max="10" value="${esc(s.pool_size)}" title="How many maker loops work at once (the blueprint has 10)."></label>
+          <label class="field"><span>Approaches per task</span><input name="approaches" type="number" min="1" max="4" value="${esc(s.approaches)}" title="Unlike approaches made at once; the first that passes is posted."></label>
+          <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."></label>
+          <label class="field"><span>Spend cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."></label>
+          <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>
+          <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>
+        </div>
+        ${agentFields('maker', 'Maker (writes the design)', s.maker)}
+        ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
+        ${seats}`);
+      }
+      put('#health', healthHTML(ST.health));
+    } catch (e) { fail(e); }
+  }
+
+  function healthHTML(h) {
+    if (!h) return '<p class="d-empty">The health check did not answer.</p>';
+    const rows = Object.keys(h).filter(k => k !== 'ok').map(k => {
+      const v = h[k];
+      const ok = v === true || (v && typeof v === 'object' && (v.found === true || v.ok === true));
+      const path = v && typeof v === 'object' ? (v.path || v.detail || '') : '';
+      return `<li><span>${esc(HEALTH_NAMES[k] || k)}</span><span>
+        <span class="d-st ${ok ? 'd-st-done' : 'd-st-blocked'}" title="${ok ? 'Found on this computer.' : 'Not found. Install it, or point the factory at it.'}">${ok ? 'found' : 'missing'}</span>
+        ${path ? `<span class="mono d-muted">${esc(path)}</span>` : ''}</span></li>`;
+    }).join('');
+    return `<ul class="d-health">${rows}</ul>`;
+  }
+
+  function readSettingsForm() {
+    const root = $('#settings-fields');
+    const val = n => (root.querySelector('[name="' + n + '"]') || {}).value;
+    const num = (n, label) => {
+      const x = Number(val(n));
+      if (!isFinite(x) || x <= 0) throw new Error(label + ' must be a number above zero.');
+      return x;
+    };
+    const agent = (prefix, base0) => Object.assign({}, base0 || {}, {
+      type: val(prefix + '-type'), model: val(prefix + '-model') || null, family: val(prefix + '-family') || ''
+    });
+    const s = ST.settings;
+    const seats = (s.council || []).map((c, i) => agent('council-' + i, c));
+    const cb = root.querySelector('[name="autostart"]');
+    return {
+      pool_size: Math.round(num('pool_size', 'Loops')), approaches: Math.round(num('approaches', 'Approaches')),
+      max_tries: Math.round(num('max_tries', 'Max tries')), cap_usd: num('cap_usd', 'Spend cap'),
+      foundry: val('foundry'), autostart: !!(cb && cb.checked),
+      maker: agent('maker', s.maker), checker: agent('checker', s.checker), council: seats
+    };
+  }
+
+  /* ---------- new order ---------- */
+  function fillPreset(name) {
+    const p = PRESETS[name];
+    const f = $('#order-form');
+    Object.keys(p).forEach(k => {
+      const el = f.elements[k];
+      if (!el) return;
+      if (el.type === 'checkbox') el.checked = !!p[k];
+      else el.value = p[k];
+    });
+    $('#order-error').hidden = true;
+  }
+
+  function openOrderDialog() {
+    const d = $('#order-dialog');
+    const checked = d.querySelector('input[name="preset"]:checked');
+    fillPreset(checked ? checked.value : 'order1');
+    d.showModal();
+    d.querySelector('input[name="name"]').focus();
+  }
+
+  async function submitOrder() {
+    const f = $('#order-form');
+    if (!f.reportValidity()) return;
+    const el = f.elements;
+    const preset = (f.querySelector('input[name="preset"]:checked') || {}).value || 'order1';
+    const num = n => (el[n].value === '' ? null : Number(el[n].value));
+    const body = {
+      name: el.name.value.trim(), preset, model: el.model.value.trim(), decoding: PRESETS[preset].decoding,
+      targets: {
+        tokens_per_s: num('tokens_per_s'), context_len: num('context_len'), users_per_chip: num('users_per_chip'),
+        tokens_per_j: num('tokens_per_j'), accuracy_floor: num('accuracy_floor')
+      },
+      budget_usd: num('budget_usd'), process_candidates: el.process_candidates.value.trim(),
+      adapters_allowed: el.adapters_allowed.value === 'yes', give_up_first: el.give_up_first.checked,
+      notes: el.notes.value.trim()
+    };
+    const err = $('#order-error');
+    try {
+      const made = await api('POST', '/api/orders', body);
+      $('#order-dialog').close();
+      err.hidden = true;
+      await loadOrders();
+      location.hash = '#overview';
+      await selectOrder(made.id);
+      notice('');
+    } catch (e) {
+      err.textContent = e.message;
+      err.hidden = false;
+    }
+  }
+
+  /* ---------- events (one delegated listener for the page) ---------- */
+  function onClick(e) {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const act = b.dataset.act;
+    if (act === 'open') { location.hash = '#tasks/' + enc(b.dataset.id); return; }
+    if (act === 'sign') { signTask(b.dataset.id); return; }
+    if (act === 'foundry') { foundryAnswer(b.dataset.ok === '1'); return; }
+    if (act === 'new') { openOrderDialog(); return; }
+    if (act === 'page') { location.hash = '#pages/' + b.dataset.page; return; }
+    if (act === 'history') { showHistory(b.dataset.key); return; }
+    if (act === 'close-history') { $('#pg-hist').hidden = true; return; }
+    if (act === 'transcript') { showTranscript(b); return; }
+    if (act === 'preset') { applyMode(b.dataset.mode); return; }
+    if (act === 'save') { saveSettings(); return; }
+  }
+
+  async function showTranscript(b) {
+    const box = $('#drawer-tr');
+    if (!box) return;
+    put(box, '<p class="d-empty">Loading the transcript…</p>');
+    try {
+      const text = await api('GET', base() + '/attempts/' + enc(b.dataset.aid) + '/transcript?tail=200');
+      put(box, `<h5 class="d-label">Transcript, last lines</h5><pre class="d-pre" tabindex="0">${esc(text || 'Nothing written yet.')}</pre>`);
+    } catch (e) { put(box, `<p class="d-notice-inline">${esc(e.message)}</p>`); }
+  }
+
+  async function applyMode(mode) {
+    try {
+      await api('POST', '/api/settings/preset/' + enc(mode));
+      ST.settings = await api('GET', '/api/settings');
+      notice('');
+      await loadSettingsForm(true);
+      renderTop();
+    } catch (e) { fail(e); }
+  }
+
+  async function saveSettings() {
+    try {
+      const body = readSettingsForm();
+      await api('PUT', '/api/settings', body);
+      notice('');
+      $('#settings-saved').textContent = 'Saved. The next task uses these settings.';
+      await loadSettingsForm(false);
+      renderTop();
+    } catch (e) { fail(e); }
+  }
+
+  function onInput(e) {
+    const f = e.target.dataset.filter;
+    if (!f) return;
+    if (f === 'q') { ST.filters.q = e.target.value.trim(); updateTaskRows(); }
+    if (f === 'pagesearch') { ST.pageSearch = e.target.value.trim(); renderPageRows(); }
+  }
+  function onChange(e) {
+    const f = e.target.dataset.filter;
+    if (f === 'status' || f === 'stage' || f === 'kind') { ST.filters[f] = e.target.value; updateTaskRows(); }
+    if (e.target.id === 'order-pick') selectOrder(e.target.value);
+  }
+
+  /* ---------- boot ---------- */
+  async function boot() {
+    $('#main').addEventListener('click', onClick);
+    document.addEventListener('click', e => { if (e.target.closest('#needs-you')) { location.hash = '#overview'; const c = $('#ov-people-card'); if (c) c.scrollIntoView({ block: 'start' }); } });
+    $('#main').addEventListener('input', onInput);
+    $('#main').addEventListener('change', onChange);
+    $('#order-pick').addEventListener('change', onChange);
+    $('#new-order').addEventListener('click', openOrderDialog);
+    $('#startpause').addEventListener('click', togglePlay);
+    $('#drawer-close').addEventListener('click', () => { location.hash = '#tasks'; });
+    $('#drawer').addEventListener('click', onClick);
+    $('#order-submit').addEventListener('click', submitOrder);
+    $('#order-dialog').addEventListener('change', e => { if (e.target.name === 'preset') fillPreset(e.target.value); });
+    window.addEventListener('message', e => {
+      const frame = $('#graph-frame');
+      if (frame && e.source === frame.contentWindow && e.data && e.data.type === 'open-task' && e.data.id) {
+        location.hash = '#tasks/' + enc(e.data.id);
+      }
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && ST.drawerId && !$('#confirm').open && !$('#order-dialog').open) { location.hash = '#tasks'; }
+    });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollOnce().catch(fail); });
+    window.addEventListener('hashchange', onRoute);
+
+    ST.bp = await api('GET', '/api/blueprint');
+    await loadSettingsAndHealthOnce();
+    await loadOrders();
+    let want = null;
+    try { want = localStorage.getItem('acf-order'); } catch (e) { want = null; }
+    const pick = ST.orders.find(o => o.id === want) || ST.orders[0];
+    if (pick) await selectOrder(pick.id);
+    else { renderTop(); onRoute(); }
+    loop();
+  }
+
+  boot().catch(fail);
+})();
