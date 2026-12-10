@@ -18,29 +18,32 @@
     done: 'Passed its test. Its numbers are on the pages.',
     person: 'Waits for a person to sign. Only two signatures hold anything up.'
   };
-  const HEALTH_NAMES = {
-    ngspice: 'ngspice (circuit simulator)',
-    klayout: 'KLayout (layout viewer and design-rule checks)',
-    magic: 'Magic (layout editor)',
-    netgen: 'Netgen (netlist comparison)',
-    claude: 'Claude Code (the local CLI that runs the agents)',
-    gemini: 'Gemini CLI (a second model family for checks)',
-    pdk_sky130a: 'Process kit: sky130A',
-    pdk_ihp_sg13g2: 'Process kit: IHP SG13G2'
-  };
+  // Health rows: the server's keys (programs and process kits), a plain name, and what it is for if missing.
+  const HEALTH_PROGRAMS = [
+    ['ngspice', 'ngspice', 'Simulates the transistors themselves (transistor-level simulation).'],
+    ['klayout', 'KLayout', 'Draws and checks the layout: design-rule checks (DRC) and XOR comparisons.'],
+    ['magic', 'Magic', 'Layout editor used for extraction, which pulls the circuit back out of the drawing (optional).'],
+    ['netgen', 'Netgen', 'Compares the extracted circuit with the intended one: LVS, the layout-versus-schematic check (optional).'],
+    ['claude', 'Claude Code', 'The local CLI that runs the live maker and checker agents. Needed only for live mode.'],
+    ['gemini', 'Gemini CLI', 'An optional second model family for checkers (rule P5).']
+  ];
+  const HEALTH_PDKS = [
+    ['sky130A', 'Process kit: SKY130', 'The open SKY130 process kit: the rules and devices for one chip process.'],
+    ['ihp-sg13g2', 'Process kit: IHP SG13G2', 'The open IHP SG13G2 process kit: the rules and devices the Pilot uses.']
+  ];
   const BACKENDS = [['dryrun', 'dry run (simulated, no model)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
   const FOUNDRY = [['dryrun', 'dry run (simulated)'], ['local-precheck', 'local checks only'], ['manual', 'a person records the answer']];
+  // The same values as factory/presets.py. give_up_first: the checkbox's preset state (null sends the preset's list).
   const PRESETS = {
     order1: {
-      name: 'Order 1', model: 'Llama 3.1 8B', tokens_per_s: 20000, context_len: 131072, users_per_chip: 1,
-      tokens_per_j: '', accuracy_floor: '', budget_usd: '', process_candidates: '', adapters_allowed: 'yes',
-      give_up_first: false, decoding: 'greedy',
-      notes: 'The blueprint example: Llama 3.1 8B at 20,000 tokens/s, greedy decoding, one user per chip.'
+      name: 'Order 1 — Llama 3.1 8B', model: 'meta-llama/Llama-3.1-8B', tokens_per_s: 20000, context_len: 131072, users_per_chip: 1,
+      tokens_per_j: '', accuracy_floor: 0.99, budget_usd: '', process_candidates: '', adapters_allowed: 'no',
+      give_up_first: true, decoding: 'greedy', notes: ''
     },
     pilot: {
-      name: 'Pilot', model: '2-layer MLP (tiny test model)', tokens_per_s: 1000, context_len: 512, users_per_chip: 1,
-      tokens_per_j: '', accuracy_floor: 0.95, budget_usd: 500, process_candidates: 'IHP SG13G2', adapters_allowed: 'no',
-      give_up_first: true, decoding: 'greedy', notes: 'A small first run on an open process kit.'
+      name: 'Pilot — tiny model on IHP SG13G2', model: 'roneneldan/TinyStories-1M', tokens_per_s: 1000, context_len: 256, users_per_chip: 1,
+      tokens_per_j: '', accuracy_floor: 0.99, budget_usd: '', process_candidates: 'IHP SG13G2 (open PDK)', adapters_allowed: 'no',
+      give_up_first: true, decoding: 'greedy', notes: ''
     }
   };
 
@@ -48,7 +51,7 @@
     bp: null, settings: null, health: null, orders: [], orderId: null, order: null, spec: null, snap: null,
     lastEvent: 0, events: [], tick: 0, pollErr: false, viewKey: '', page: 'orders', pageKey: '', pageEntries: [],
     pageSearch: '', council: [], filters: { q: '', status: '', stage: '', kind: '' }, drawerId: null, drawerSig: '',
-    lastPageTab: ''
+    lastPageTab: '', personErr: ''
   };
   const LAST = new WeakMap();
 
@@ -202,7 +205,7 @@
     sp.textContent = os === 'running' ? 'Pause' : (os === 'finished' ? 'Finished' : 'Start');
     sp.disabled = !ST.order || os === 'finished';
     sp.title = os === 'running' ? 'Pause: loops stop taking new tasks. Work in progress is kept.' : 'Start: loops take ready tasks from the top of the list.';
-    const s = ST.settings;
+    const s = ST.settings;   // the badges show the settings the factory will use next (Settings tab)
     const mb = $('#mode-badge');
     if (s) {
       const t = s.maker ? s.maker.type : 'dryrun';
@@ -213,7 +216,7 @@
         : 'Live: a model does the work through the local Claude Code CLI.';
     }
     const p5 = $('#p5-badge');
-    const p5Bad = (snap && snap.p5_ok === false) || (s && s.p5_ok === false);
+    const p5Bad = (!!s && s.p5_ok === false) || !!(ST.order && ST.order.settings && ST.order.settings.p5_ok === false);
     p5.hidden = !p5Bad;
     const rule = (ST.bp.rules || []).find(r => r.id === 'P5');
     p5.title = rule ? rule.text : 'The checker must come from another model family than the maker.';
@@ -270,6 +273,7 @@
     try { if (id) localStorage.setItem('acf-order', id); } catch (e) { /* private mode: fine */ }
     ST.snap = null; ST.spec = null; ST.order = null; ST.events = []; ST.lastEvent = 0; ST.drawerSig = '';
     closeDrawer();
+    renderPicker();   // the dropdown must show the order now chosen (a new order is picked right after it is placed)
     if (!id) { renderTop(); ST.viewKey = ''; onRoute(); return; }
     try {
       await Promise.all([loadOrderDetail(), loadSpec(), loadSnapshot()]);
@@ -312,7 +316,10 @@
     } else if (ST.tick % 5 === 0) {
       await loadOrderDetail();
     }
-    if (ST.tick % 10 === 0) { await loadOrders(); }
+    if (ST.tick % 10 === 0) {
+      await loadOrders();
+      try { ST.settings = await api('GET', '/api/settings'); } catch (e) { /* the next poll tries again */ }
+    }
     if (ST.pollErr) { ST.pollErr = false; notice(''); }
     renderTop();
     updateView();
@@ -416,8 +423,9 @@
 
   function peopleHTML() {
     const waiting = ST.snap.waiting || [];
-    if (!waiting.length) return '<p class="d-empty">Nobody needs to sign right now.</p>';
-    return waiting.map(w => {
+    const note = ST.personErr ? `<p class="d-notice-inline" role="alert">${esc(ST.personErr)}</p>` : '';
+    if (!waiting.length) return note + '<p class="d-empty">Nobody needs to sign right now.</p>';
+    return note + waiting.map(w => {
       if (w.kind === 'foundry') {
         return `<div class="d-person"><p><b>${esc(w.task)}</b>: ${esc(w.label)}</p>
           <div class="d-foundry"><label class="field"><span>Report from the foundry (plain words)</span><textarea id="fd-report" rows="3"></textarea></label>
@@ -445,9 +453,9 @@
     if (!ok) return;
     try {
       await api('POST', base() + '/sign/' + enc(id), { signer: 'dashboard user', note: '' });
-      notice('');
+      notice(''); ST.personErr = '';
       await pollOnce();
-    } catch (e) { fail(e); }
+    } catch (e) { ST.personErr = e.message; updateOverview(); }
   }
 
   async function foundryAnswer(accepted) {
@@ -457,9 +465,9 @@
     if (!ok) return;
     try {
       await api('POST', base() + '/foundry', { accepted, report });
-      notice('');
+      notice(''); ST.personErr = '';
       await pollOnce();
-    } catch (e) { fail(e); }
+    } catch (e) { ST.personErr = e.message; updateOverview(); }
   }
 
   /* ---------- work graph (an iframe of the live graph) ---------- */
@@ -469,7 +477,6 @@
       <div class="d-view">
         <div class="d-head">
           <p class="eyebrow">Work graph</p>
-          <h1 class="v-title">Every task, and what it waits for</h1>
           <p class="lede">Each pill is one task. A lock means it waits for another task’s result. Hover a task to see its links. Click it, then <b>Open details</b>, to open its record here.</p>
         </div>
         <iframe class="d-frame" id="graph-frame" title="Work graph for this order" src="/live/graph.html?order=${enc(ST.orderId)}"></iframe>
@@ -593,7 +600,9 @@
       : '<p class="d-muted">Nothing posted yet.</p>';
     const tests = (d.tests || []).map(x => {
       const hidden = x.hidden || (x.value && x.value.sealed);
-      const shown = hidden ? '<span class="d-sealed">sealed: the hidden part is never shown to the maker</span>' : esc((x.value && x.value.description) || preview(x.value));
+      const v = x.value || {};
+      const plain = v.description || (v.case ? `A case that broke try ${v.try || '?'}: ${v.case}` : preview(v));
+      const shown = hidden ? '<span class="d-sealed">sealed: the hidden part is never shown to the maker</span>' : esc(plain);
       return `<li><span class="mono">${esc(x.key)}</span><br>${shown}</li>`;
     }).join('');
     const journal = (d.journal || []).map(j => `<li>${esc((j.value && j.value.text) || preview(j.value))}</li>`).join('');
@@ -660,6 +669,19 @@
     } catch (e) { fail(e); }
   }
 
+  // The tools page: each tool is a ruler (the fixed check, never built by a maker) or a maker tool, and is ready or missing.
+  function valueCell(e) {
+    if (e.hidden || (e.value && e.value.sealed)) return '<span class="d-sealed">sealed</span>';
+    if (ST.page !== 'tools' || !e.value) return `<span class="d-val">${esc(preview(e.value))}</span>`;
+    const v = e.value;
+    const tag = v.ruler
+      ? '<span class="chip" title="A ruler: a fixed check the factory trusts. No maker may change it.">ruler</span>'
+      : '<span class="chip" title="A maker tool: a helper a maker task may build or change.">maker</span>';
+    const ok = v.status === 'ready';
+    const st = `<span class="d-st ${ok ? 'd-st-done' : 'd-st-blocked'}" title="${ok ? 'Found and checked on this computer.' : 'Not built or not found yet.'}">${ok ? 'ready' : 'missing'}</span>`;
+    return `${tag} ${st} <span class="d-val">${esc(v.description || '')}</span>`;
+  }
+
   function renderPageRows() {
     if (!$('#pg-body')) return;
     const q = ST.pageSearch.toLowerCase();
@@ -668,7 +690,7 @@
     put('#pg-body', rows.map(e => `<tr>
       <td class="mono"><button class="btn" type="button" data-act="history" data-key="${esc(e.key)}" title="Show every version of this entry">${esc(e.key)}</button></td>
       <td class="num">${esc(e.version)}</td>
-      <td>${e.hidden || (e.value && e.value.sealed) ? '<span class="d-sealed">sealed</span>' : `<span class="d-val">${esc(preview(e.value))}</span>`}</td>
+      <td>${valueCell(e)}</td>
       <td>${rungBadge(e.rung)}</td>
       <td class="mono">${esc(e.author)}</td>
       <td class="num">${esc(clock(e.created_at))}</td></tr>`).join('') || '<tr><td colspan="6" class="d-empty">No entries match.</td></tr>');
@@ -784,17 +806,19 @@
     } catch (e) { fail(e); }
   }
 
+  // GET /api/health gives {programs: {name: path|null}, pdks: {name: path|null}}. One row each.
   function healthHTML(h) {
-    if (!h) return '<p class="d-empty">The health check did not answer.</p>';
-    const rows = Object.keys(h).filter(k => k !== 'ok').map(k => {
-      const v = h[k];
-      const ok = v === true || (v && typeof v === 'object' && (v.found === true || v.ok === true));
-      const path = v && typeof v === 'object' ? (v.path || v.detail || '') : '';
-      return `<li><span>${esc(HEALTH_NAMES[k] || k)}</span><span>
-        <span class="d-st ${ok ? 'd-st-done' : 'd-st-blocked'}" title="${ok ? 'Found on this computer.' : 'Not found. Install it, or point the factory at it.'}">${ok ? 'found' : 'missing'}</span>
-        ${path ? `<span class="mono d-muted">${esc(path)}</span>` : ''}</span></li>`;
-    }).join('');
-    return `<ul class="d-health">${rows}</ul>`;
+    if (!h || !h.programs || !h.pdks) return '<p class="d-empty">The health check did not answer.</p>';
+    const row = (path, name, why) => {
+      const ok = !!path;
+      return `<li><span><b>${esc(name)}</b><br><span class="d-muted">${esc(why)}</span></span>
+        <span><span class="d-st ${ok ? 'd-st-done' : 'd-st-blocked'}" title="${ok ? 'Found on this computer.' : 'Not found on this computer.'}">${ok ? 'found' : 'missing'}</span>
+        ${ok ? `<br><span class="mono d-muted">${esc(path)}</span>` : ''}</span></li>`;
+    };
+    const progs = HEALTH_PROGRAMS.map(([k, name, why]) => row(h.programs[k], name, why)).join('');
+    const pdks = HEALTH_PDKS.map(([k, name, why]) => row(h.pdks[k], name, why)).join('');
+    return `<h3 class="d-label">Programs</h3><ul class="d-health">${progs}</ul>
+      <h3 class="d-label">Process kits</h3><ul class="d-health">${pdks}</ul>`;
   }
 
   function readSettingsForm() {
@@ -853,7 +877,8 @@
         tokens_per_j: num('tokens_per_j'), accuracy_floor: num('accuracy_floor')
       },
       budget_usd: num('budget_usd'), process_candidates: el.process_candidates.value.trim(),
-      adapters_allowed: el.adapters_allowed.value === 'yes', give_up_first: el.give_up_first.checked,
+      adapters_allowed: el.adapters_allowed.value === 'yes',
+      give_up_first: el.give_up_first.checked === PRESETS[preset].give_up_first ? null : el.give_up_first.checked,
       notes: el.notes.value.trim()
     };
     const err = $('#order-error');
