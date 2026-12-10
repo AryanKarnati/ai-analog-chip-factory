@@ -478,6 +478,10 @@ fallback". The task loop reads it from the state for the next try. It is cleared
 - `/api/health` and `doctor` report `sandbox: available | missing`. The dashboard shows "Agents run without a
   sandbox" next to the mode badge when the maker is live and the sandbox is missing.
 - None of this is a full guarantee without the sandbox. README says so.
+- Checked live on 2026-12-10, with Claude Code 2.1.341, Haiku and `--permission-mode bypassPermissions`, no
+  sandbox: a Read of a file in a denied folder failed with "File is in a directory that is denied by your permission
+  settings". A plain Bash `cat` of the same path was also refused. A disguised read (for example a script that
+  builds the path) is not covered without the sandbox.
 
 **Dry run.**
 - Dry-run makers post numbers only to pages in the task's writes (the loop passes `meta["writes"]`).
