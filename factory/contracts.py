@@ -122,6 +122,7 @@ class TaskState:
     spent_usd: float = 0.0              # spend of the current run; reset when a new run opens (cap_usd is per run)
     spent_total_usd: float = 0.0        # spend of every run of this task in this order
     errors: int = 0                     # consecutive runs that ended in an error (not a failed test); 3 parks the order
+    councils: int = 0                   # council decisions in this run; MAX_COUNCILS_PER_RUN parks the order
     cap_usd: float = 5.0
     max_tries: int = 3
     inputs: dict[str, int] = field(default_factory=dict)        # dep task id -> result_version the last post stood on
@@ -400,6 +401,7 @@ LIVE_PRESET: dict = {
 NAME_RE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"
 RESERVED_NAMES = frozenset({"summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools"})
 SANDBOX_MODES = ("auto", "required", "off")
+MAX_COUNCILS_PER_RUN = 3   # a task sent to the council this often in one run parks the order for a person
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUEPRINT_JSON = REPO_ROOT / "parallel" / "src" / "data.json"

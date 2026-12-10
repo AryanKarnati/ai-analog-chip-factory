@@ -406,6 +406,12 @@ posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.subm
   under other names.
 - A number with no `page` goes to `orders` if the task writes `orders`, else to the first page in its writes. The
   maker's prompt lists the pages it may write and the name rule.
+- That same page is the task's **home page** (`engine.home_page`). Its `<task>/summary` and `<task>/artifacts`
+  entries live there, so a task that does not write `orders` (run-reference, define-evals, seal-tests) still keeps
+  its files. `inputs_for` always gives a task its dependencies' summary and artifacts, from their home pages,
+  whatever pages it reads.
+- Dry-run council seats asked the spend-cap question lean like a sensible person: more budget 55%, another approach
+  25%, the fallback 15%, park 5%.
 - Artifacts are hashed and copied (`_stash`) before the engine lock is taken. The copy is content-addressed, so
   doing it twice is harmless.
 
@@ -424,6 +430,8 @@ posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.subm
   `cap_usd` is per run.
 - `state.spent_total_usd` adds up every run's spend. `engine.spent(order)` is the sum of all tasks'
   `spent_total_usd`.
+- Council calls count toward the totals but not toward the run's cap (`add_spend(..., counts_to_cap=False)`).
+  Otherwise a council that costs more than the budget it grants would send the task straight back to the council.
 
 **Restarts and shutdown.**
 - `engine.recover()` runs at server and CLI start. It releases every lease held by a loop (not the foundry lease),

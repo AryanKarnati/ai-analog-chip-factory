@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from factory.contracts import BLUEPRINT_JSON, TaskDef
+from factory.contracts import BLUEPRINT_JSON, RESERVED_NAMES, TaskDef
 
 _BLUEPRINT_CACHE: dict | None = None
 FORM_VALUE_MAX = 200
@@ -121,6 +121,21 @@ def _folder_lines() -> list[str]:
     ]
 
 
+def _writes_lines(task: TaskDef) -> list[str]:
+    """The pages this task may write, and the rules for number names and for numbers with no page (DESIGN §5.4)."""
+    if task.writes:
+        pages = ", ".join(task.writes)
+        lines = [f"PAGES YOU MAY WRITE: {pages}. Put each number on one of these pages (its \"page\" field)."]
+        first = "orders" if "orders" in task.writes else task.writes[0]
+        lines.append(f"A number with no page goes to {first}.")
+    else:
+        lines = ["PAGES YOU MAY WRITE: none. Post no numbers."]
+    reserved = ", ".join(sorted(RESERVED_NAMES))
+    lines.append("NUMBER NAMES: letters, digits, _ . - only (no slashes), at most 64 characters. "
+                 f"Not one of: {reserved}.")
+    return lines
+
+
 def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, cases: list[str], approach: int,
                  approach_hint: str | None, decision: dict | None = None,
                  blueprint_raw: dict | None = None) -> str:
@@ -136,6 +151,8 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
         "\n".join(_inputs_lines(task, info)),
         "",
         "\n".join(_folder_lines()),
+        "",
+        "\n".join(_writes_lines(task)),
     ]
     if cases:
         parts += ["", "EARLIER TRIES BROKE ON THESE CASES (each is also an open test in tests/open/; make them pass):"]

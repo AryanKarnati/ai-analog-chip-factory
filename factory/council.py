@@ -119,7 +119,7 @@ class Council:
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_answer_prompt(question, options, context), workdir=workdir,
                 schema=COUNCIL_ANSWER_SCHEMA, timeout_s=settings.agent_timeout_s,
-                meta={"council_step": "answer", "options": options, "seat": i + 1})
+                meta={"council_step": "answer", "options": options, "seat": i + 1, "round": n})
             res, cost = self._call(seats[i], settings, call)
             choice = None
             if res is not None:
@@ -178,7 +178,7 @@ class Council:
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_rank_prompt(question, others), workdir=workdir,
                 schema=COUNCIL_RANK_SCHEMA, timeout_s=settings.agent_timeout_s,
-                meta={"council_step": "rank", "labels": other_labels, "seat": s + 1})
+                meta={"council_step": "rank", "labels": other_labels, "seat": s + 1, "round": n})
             res, cost = self._call(seats[s], settings, call)
             if res is None:
                 return None, None, cost
@@ -217,7 +217,7 @@ class Council:
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_vote_prompt(question, options, shown, rankings), workdir=workdir,
                 schema=COUNCIL_VOTE_SCHEMA, timeout_s=settings.agent_timeout_s,
-                meta={"council_step": "vote", "options": options, "seat": s + 1})
+                meta={"council_step": "vote", "options": options, "seat": s + 1, "round": n})
             res, cost = self._call(seats[s], settings, call)
             if res is None:
                 return None, cost

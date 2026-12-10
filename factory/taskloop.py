@@ -1,13 +1,14 @@
-"""One task's loop (DESIGN.md §5, §5.0, §5.1, §5.3): claim, read, test first, make, test, post, and the branches.
+"""One task's loop (DESIGN.md §5, §5.0, §5.1, §5.3, §5.4): claim, read, test first, make, test, post, and the branches.
 
 TaskLoop.run(order_id, task_id, loop_id) works one claimed task. It never raises: a lost lease or a cancel stops the
-run quietly; any other error is logged and the lease is given back.
+run quietly; any other error is given to engine.give_up (lease released, error counted).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -19,7 +20,9 @@ from pathlib import Path
 from factory.backends import make_backend
 from factory.contracts import (
     COUNCIL_CAP_OPTIONS,
+    MAX_COUNCILS_PER_RUN,
     MAKER_SCHEMA,
+    RESERVED_NAMES,
     TESTWRITER_SCHEMA,
     VERDICT_SCHEMA,
     AgentCall,
@@ -41,7 +44,10 @@ SCAN_CHUNK = 1 << 20
 CHECKER_CASE = "The checker did not write a runnable test."
 CAP_CASE = "The spend cap is used up."
 BREACH = "P5 breach: a maker reached a hidden test."
-SPECIAL_NAMES = {"summary", "artifacts", "signature", "accepted", "open", "hidden"}
+P8_BREACH = "P8 breach: a maker reached the factory's controls."
+P8_NEEDLES = ("factory.sqlite", "/api/orders", "/api/settings", "-m factory")
+TRANSCRIPTS = ("transcript.jsonl", "transcript.txt")
+DB_FILE = "factory.sqlite"
 
 
 class _Stop(Exception):
@@ -49,11 +55,12 @@ class _Stop(Exception):
 
 
 class _TryFailed(Exception):
-    """A try failed before or during making; `case` says why."""
+    """A try failed before or during making; `case` says why. A finding is journaled but is not a case."""
 
-    def __init__(self, case: str):
+    def __init__(self, case: str, finding: bool = False):
         super().__init__(case)
         self.case = case
+        self.finding = finding
 
 
 def _usd(value) -> float:
@@ -111,7 +118,67 @@ def _file_has(path: Path, needles: list[bytes]) -> bool:
 
 
 def _is_number_name(name: str) -> bool:
-    return name not in SPECIAL_NAMES and not name.startswith("case/")
+    return name not in RESERVED_NAMES and not name.startswith("case/")
+
+
+def _answer_problem(answer) -> str | None:
+    """Why a maker's answer cannot be tested or posted, in plain words. None when it is well formed (§5.4)."""
+    if not isinstance(answer, dict):
+        return "the answer is not an object"
+    numbers = answer.get("numbers") or []
+    if not isinstance(numbers, list):
+        return "numbers must be a list"
+    for i, number in enumerate(numbers, 1):
+        if not isinstance(number, dict):
+            return f"number {i} is not an object"
+        name = number.get("name")
+        if not isinstance(name, str):
+            return f"number {i} has no name"
+        if "value" not in number:
+            return f"number {name!r} has no value"
+        page = number.get("page")
+        if page is not None and not isinstance(page, str):
+            return f"number {name!r} has a page that is not text"
+    artifacts = answer.get("artifacts") or []
+    if not isinstance(artifacts, list) or not all(isinstance(a, str) for a in artifacts):
+        return "artifacts must be a list of file names"
+    return None
+
+
+def _tool_names(transcript: Path) -> list[str]:
+    """The tool names in a Claude Code stream-json transcript, in order. Unknown or broken lines are skipped."""
+    if not transcript.is_file():
+        return []
+    names: list[str] = []
+    with transcript.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "assistant":
+                continue
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    names.append(_short(block.get("name") or "tool", 80))
+    return names
+
+
+def _scrub_transcript(workdir: Path, summary: list[str], redact: list[str]) -> None:
+    """A checker's transcript holds its hidden test, so it is replaced: the raw log is deleted and transcript.txt
+    keeps one line per tool call (name only) and the summary, with every canary removed."""
+    names = _tool_names(workdir / "transcript.jsonl")
+    (workdir / "transcript.jsonl").unlink(missing_ok=True)
+    lines = [f"tool call: {name}" for name in names] + summary
+    text = "\n".join(lines) + "\n"
+    for secret in redact:
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    (workdir / "transcript.txt").write_text(text, encoding="utf-8")
 
 
 @dataclass
@@ -123,7 +190,6 @@ class _Job:
     settings: Settings
     maker: object
     checker: object
-    hint: str | None = None
 
     @property
     def oid(self) -> str:
@@ -140,22 +206,24 @@ class _Job:
 
 @dataclass
 class _Outcome:
-    """How one try ended: post, fail (with a case), restart (inputs moved), or stop (the order was parked)."""
+    """How one try ended: post, fail (with a case, or a finding), restart (inputs moved), or stop (order parked)."""
     kind: str
     n: int
     case: str | None = None
     attempt_id: int | None = None
+    finding: bool = False
 
 
 @dataclass
 class _Inputs:
-    """What one try read: its number, its folder, the input provenance, the tools and the cases so far."""
+    """What one try read: its number, its folder, the input provenance, the tools, the cases and the approach hint."""
     n: int
     folder: Path
     info: dict
     tools_index: dict
     expected: dict
     cases: list[str]
+    hint: str | None = None
 
 
 @dataclass
@@ -268,8 +336,17 @@ class TaskLoop:
         self.backend_factory = backend_factory or make_backend
         self.council = council if council is not None else Council(engine.store, self.runs_dir, self.backend_factory)
         self.foundry_factory = foundry_factory or make_foundry
+        self._cancels_lock = threading.Lock()
+        self._cancels: set[threading.Event] = set()
 
     # ───────────────────────── entry point ─────────────────────────
+
+    def cancel_all(self) -> None:
+        """Set the cancel event of every run in flight (server or pool shutdown). Safe from any thread."""
+        with self._cancels_lock:
+            events = list(self._cancels)
+        for event in events:
+            event.set()
 
     def run(self, order_id: str, task_id: str, loop_id: str) -> None:
         """Work one claimed task. Never raises."""
@@ -281,6 +358,7 @@ class TaskLoop:
                 return
             order = self.engine.store.get_order(order_id)
             run = _Run(self.engine, order_id, task_id, loop_id, settings.heartbeat_s)
+            self._register(run.cancel)
             job = _Job(run=run, order=order, task=task, settings=settings,
                        maker=self.backend_factory(settings.maker, settings),
                        checker=self.backend_factory(settings.checker, settings))
@@ -295,18 +373,24 @@ class TaskLoop:
             self._give_up(order_id, task_id, loop_id, exc)
         finally:
             if run is not None:
+                self._unregister(run.cancel)
                 run.stop()
 
+    def _register(self, event: threading.Event) -> None:
+        with self._cancels_lock:
+            self._cancels.add(event)
+
+    def _unregister(self, event: threading.Event) -> None:
+        with self._cancels_lock:
+            self._cancels.discard(event)
+
     def _give_up(self, order_id: str, task_id: str, loop_id: str, exc: BaseException) -> None:
-        """An unexpected error: log it in one line and give the lease back. Never raises."""
-        text = _short(str(exc)) or exc.__class__.__name__
+        """An unexpected error: the engine gives the lease back and counts the error. Never raises."""
+        text = _short(str(exc), 160)
+        reason = f"{exc.__class__.__name__}: {text}" if text else exc.__class__.__name__
         try:
-            self.engine.log(order_id, "error", f"{task_id} stopped on an error: {text}", task_id=task_id, loop=loop_id)
-        except Exception:
-            pass
-        try:
-            self.engine.release(order_id, task_id, loop_id, "The run stopped on an error.")
-        except Exception:
+            self.engine.give_up(order_id, task_id, loop_id, reason)
+        except Exception:  # the lease may already be gone, which is fine
             pass
 
     # ───────────────────────── the tries ─────────────────────────
@@ -319,7 +403,8 @@ class TaskLoop:
                 return
             if out.kind == "restart":
                 continue
-            verdict = self.engine.fail_try(job.oid, job.tid, job.loop, out.case or "", out.attempt_id)
+            verdict = self.engine.fail_try(job.oid, job.tid, job.loop, out.case or "", out.attempt_id,
+                                           kind="finding" if out.finding else "case")
             if verdict == "retry":
                 continue
             if not self._council_cap(job, out):
@@ -327,14 +412,15 @@ class TaskLoop:
 
     def _attempt(self, job: _Job) -> _Outcome:
         """One try: read, test first, make, and judge. A restart is not a failed try."""
-        n = self.engine.state(job.oid, job.tid).tries
+        state = self.engine.state(job.oid, job.tid)
+        n = state.tries
         job.run.beat(Step.READ, 0.05)
-        inp = self._read(job, n)
+        inp = self._read(job, n, state.approach_hint)
         try:
             tests = self._testfirst(job, inp)
             approaches = self._make(job, inp, tests)
         except _TryFailed as exc:
-            return _Outcome("fail", n, case=exc.case)
+            return _Outcome("fail", n, case=exc.case, finding=exc.finding)
         if self.engine.restart_requested(job.oid, job.tid):
             self._finish_attempts(job, approaches, expired=True)
             self.engine.begin_rerun(job.oid, job.tid)
@@ -343,14 +429,20 @@ class TaskLoop:
 
     def _council_cap(self, job: _Job, out: _Outcome) -> bool:
         """The council decides after the retries or the spend cap. False when the order is parked."""
+        state = self.engine.state(job.oid, job.tid)
+        if state.councils >= MAX_COUNCILS_PER_RUN:
+            note = (f"{job.tid} went to the council {state.councils} times in one run. "
+                    "The order is parked until a person looks at it.")
+            self.engine.set_order_status(job.oid, "parked", note)
+            self._let_go(job, "The order is parked.")
+            return False
         question = f"{job.tid} failed its test {out.n} times or reached its spend cap. What now?"
         job.run.beat(Step.COUNCIL)
         decision = self.council.decide(order_id=job.oid, task_id=job.tid, question=question,
                                        options=list(COUNCIL_CAP_OPTIONS), context=out.case or "",
                                        seats=job.settings.council, settings=job.settings)
-        self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")))
+        self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")), counts_to_cap=False)
         self.engine.apply_council(job.oid, job.tid, decision)
-        job.hint = str(decision.get("argument") or "").strip() or None
         if self._parked(job):
             self._let_go(job, "The order is parked.")
             return False
@@ -368,15 +460,15 @@ class TaskLoop:
 
     # ───────────────────────── READ ─────────────────────────
 
-    def _read(self, job: _Job, n: int) -> _Inputs:
-        """Write the try's inputs/ and tools/ folders (DESIGN §5.1). Returns what the try read."""
-        folder = self.runs_dir / job.oid / "tasks" / job.tid / f"try-{n}"
+    def _read(self, job: _Job, n: int, hint: str | None) -> _Inputs:
+        """Write the try's inputs/ and tools/ folders (DESIGN §5.1). The folder name is unique to this claim (§5.4)."""
+        folder = self.runs_dir / job.oid / "tasks" / job.tid / f"try-{n}-{secrets.token_hex(3)}"
         _reset(folder)
         info = self.engine.inputs_for(job.oid, job.tid)
         _write_inputs(folder / "inputs", job.order, info, self.runs_dir / job.oid)
         mat = self.tools.materialize(job.oid, self.engine.store, folder / "tools", list(job.task.tools))
         return _Inputs(n=n, folder=folder, info=info, tools_index=mat["index"], expected=mat["expected"],
-                       cases=self._cases(job))
+                       cases=self._cases(job), hint=hint)
 
     def _cases(self, job: _Job) -> list[str]:
         """Every case that broke an earlier try, in try order."""
@@ -403,25 +495,29 @@ class TaskLoop:
         return tests
 
     def _write_tests(self, job: _Job, inp: _Inputs) -> _Tests:
-        """Call the checker (up to CHECKER_TRIES times), store the open and hidden parts. Raises _TryFailed."""
+        """Call the checker (up to CHECKER_TRIES times) and store the open and hidden parts.
+
+        A checker that writes no runnable test twice is a finding, not a case: raises _TryFailed(finding=True)."""
+        workdir = self.runs_dir / job.oid / "checker" / job.tid / inp.folder.name
         for _ in range(CHECKER_TRIES):
-            got = self._checker_once(job, inp)
-            if got is not None:
-                tests, meta = got
-                break
-        else:
-            raise _TryFailed(CHECKER_CASE)
+            tests, meta = self._checker_once(job, inp, workdir)
+            if tests is not None:
+                self._store_tests(job, inp, tests, meta)
+                _scrub_transcript(workdir, _summary_lines(meta), [meta["canary"]])
+                return tests
+            _scrub_transcript(workdir, _summary_lines(meta), [meta["canary"]])
+        raise _TryFailed(CHECKER_CASE, finding=True)
+
+    def _store_tests(self, job: _Job, inp: _Inputs, tests: _Tests, meta: dict) -> None:
         self.engine.store.put_entry(job.oid, "tests", f"{job.tid}/open", {
             "description": meta["open_description"], "files": tests.open_files,
             "versions": inp.info["versions"], "cases_covered": len(inp.cases)}, author=job.tid)
         self.engine.store.put_entry(job.oid, "tests", f"{job.tid}/hidden", {
             "description": meta["hidden_description"], "files": tests.hidden_files, "canary": meta["canary"]},
             author=job.tid, hidden=True)
-        return tests
 
-    def _checker_once(self, job: _Job, inp: _Inputs):
-        """One checker call in its own folder. Returns (tests, meta), or None if it wrote no runnable test."""
-        workdir = self.runs_dir / job.oid / "checker" / job.tid / f"try-{inp.n}"
+    def _checker_once(self, job: _Job, inp: _Inputs, workdir: Path) -> tuple[_Tests | None, dict]:
+        """One checker call in its own folder. Returns (tests or None, meta). The hidden folder is deleted here."""
         _reset(workdir)
         shutil.copytree(inp.folder / "inputs", workdir / "inputs")
         shutil.copytree(inp.folder / "tools", workdir / "tools")
@@ -432,7 +528,8 @@ class TaskLoop:
                                   blueprint_raw=self.engine.blueprint.raw),
             workdir=workdir, schema=TESTWRITER_SCHEMA, timeout_s=job.settings.agent_timeout_s,
             max_budget_usd=self._budget(job), cancel=job.run.cancel,
-            meta={"try": inp.n, "canary": canary, "kind": job.task.kind, "rung": job.task.rung})
+            meta={"try": inp.n, "canary": canary, "kind": job.task.kind, "rung": job.task.rung},
+            deny_paths=self._checker_deny(job, workdir))
         attempt = self.engine.store.start_attempt(Attempt(job.oid, job.tid, inp.n, 0, "checker", str(workdir)))
         result = job.checker.run(call)
         cost = _usd(result.cost_usd)
@@ -445,10 +542,10 @@ class TaskLoop:
         self.engine.store.finish_attempt(attempt, "pass" if open_files and hidden_files else "error", cost,
                                          _short(str(data.get("open_description", "")), 500))
         job.run.beat()
-        if not open_files or not hidden_files:
-            return None
         meta = {"open_description": str(data.get("open_description") or ""),
                 "hidden_description": str(data.get("hidden_description") or ""), "canary": canary}
+        if not open_files or not hidden_files:
+            return None, meta
         return _Tests(open_files, hidden_files), meta
 
     def _file_requests(self, job: _Job, data: dict) -> None:
@@ -490,9 +587,10 @@ class TaskLoop:
         (ap.folder / "outputs").mkdir(exist_ok=True)
 
     def _make_one(self, job: _Job, inp: _Inputs, ap: _Approach, budget: float, decision: dict | None = None) -> None:
-        """One maker call. Sets the approach's answer or its failure. A breach of P5 voids it."""
+        """One maker call. Sets the approach's answer or its failure. A breach of P5 or P8 voids it; an invalid
+        answer fails it with a case that names the problem."""
         ap.answer, ap.case, ap.result, ap.cost, ap.summary = None, None, "running", 0.0, ""
-        prompt = maker_prompt(job.task, job.order, inp.info, inp.tools_index, inp.cases, ap.index, job.hint,
+        prompt = maker_prompt(job.task, job.order, inp.info, inp.tools_index, inp.cases, ap.index, inp.hint,
                               decision=decision, blueprint_raw=self.engine.blueprint.raw)
         (ap.folder / "TASK.md").write_text(prompt, encoding="utf-8")
         ap.attempt_id = self.engine.store.start_attempt(
@@ -500,7 +598,8 @@ class TaskLoop:
         call = AgentCall(
             role="maker", order_id=job.oid, task_id=job.tid, prompt=prompt, workdir=ap.folder,
             schema=MAKER_SCHEMA, timeout_s=job.settings.agent_timeout_s, max_budget_usd=budget,
-            cancel=job.run.cancel, meta=self._maker_meta(job, inp, ap.index, decision))
+            cancel=job.run.cancel, meta=self._maker_meta(job, inp, ap.index, decision),
+            deny_paths=self._maker_deny(job, inp))
         result = job.maker.run(call, on_event=_Emitter(self, job, ap.index))
         ap.cost = _usd(result.cost_usd)
         self.engine.add_spend(job.oid, job.tid, ap.cost)
@@ -512,11 +611,19 @@ class TaskLoop:
         ap.summary = str(result.data.get("summary") or "")
         if self._breached(job, ap.folder):
             self._breach(job, ap)
+            return
+        if self._p8_hit(job, [ap.folder]):
+            self._p8_breach(job, ap)
+            return
+        problem = _answer_problem(result.data)
+        if problem:
+            ap.answer = None
+            ap.fail(f"The maker's answer is not valid: {problem}.", "fail")
 
     def _maker_meta(self, job: _Job, inp: _Inputs, index: int, decision: dict | None) -> dict:
         return {"kind": job.task.kind, "rung": job.task.rung, "try": inp.n, "approach": index,
                 "council_rule": job.task.council, "decision": decision,
-                "guessed": list(inp.info.get("guessed") or [])}
+                "guessed": list(inp.info.get("guessed") or []), "writes": list(job.task.writes)}
 
     def _remaining(self, job: _Job) -> float:
         st = self.engine.state(job.oid, job.tid)
@@ -525,7 +632,42 @@ class TaskLoop:
     def _budget(self, job: _Job) -> float:
         return max(0.01, self._remaining(job))
 
-    # ───────────────────────── P5: the canary scan ─────────────────────────
+    # ───────────────────────── deny paths (§5.4) ─────────────────────────
+
+    def _db_paths(self) -> list[str]:
+        db = self.runs_dir / DB_FILE
+        return [str(db), str(db) + "-wal", str(db) + "-shm"]
+
+    def _maker_deny(self, job: _Job, inp: _Inputs) -> list[str]:
+        """The database, the order's checker folder, and the task's other try folders."""
+        deny = self._db_paths() + [str(self.runs_dir / job.oid / "checker")]
+        own = inp.folder.resolve()
+        for other in sorted(inp.folder.parent.glob("try-*")):
+            if other.is_dir() and other.resolve() != own:
+                deny.append(str(other))
+        return deny
+
+    def _checker_deny(self, job: _Job, workdir: Path) -> list[str]:
+        """The database and every other checker folder of the order (its own folder is not denied)."""
+        deny = self._db_paths()
+        root = self.runs_dir / job.oid / "checker"
+        if not root.is_dir():
+            return deny
+        own = workdir.resolve()
+        for entry in sorted(root.iterdir()):
+            if entry.name != job.tid:
+                deny.append(str(entry))
+                continue
+            for other in sorted(entry.glob("try-*")):
+                if other.is_dir() and other.resolve() != own:
+                    deny.append(str(other))
+        return deny
+
+    def _redteam_deny(self, job: _Job) -> list[str]:
+        """The database and the checker tries of this task (the red team's own folder is under checker/<task>/)."""
+        return self._db_paths() + [str(self.runs_dir / job.oid / "checker" / job.tid / "try-*")]
+
+    # ───────────────────────── P5 and P8: the scans ─────────────────────────
 
     def _canaries(self, order_id: str) -> list[bytes]:
         """Every hidden canary of the order, including older versions of each hidden part."""
@@ -549,6 +691,21 @@ class TaskLoop:
         self.engine.journal(job.oid, job.tid, BREACH)
         ap.fail(BREACH, "void")
 
+    def _p8_hit(self, job: _Job, folders: list[Path]) -> bool:
+        """True if a transcript in any of the folders names the factory's database, its controls or its checker folder."""
+        checker_root = str((self.runs_dir / job.oid / "checker").resolve())
+        needles = [n.encode("utf-8") for n in P8_NEEDLES] + [checker_root.encode("utf-8")]
+        for folder in folders:
+            for name in TRANSCRIPTS:
+                path = Path(folder) / name
+                if path.is_file() and not path.is_symlink() and _file_has(path, needles):
+                    return True
+        return False
+
+    def _p8_breach(self, job: _Job, ap: _Approach) -> None:
+        self.engine.journal(job.oid, job.tid, P8_BREACH, kind="finding")
+        ap.fail(P8_BREACH, "void")
+
     # ───────────────────────── TEST, decisions, red team ─────────────────────────
 
     def _judge(self, job: _Job, inp: _Inputs, tests: _Tests, approaches: list[_Approach]) -> _Outcome:
@@ -564,8 +721,9 @@ class TaskLoop:
         if winners:
             return self._post(job, inp, approaches, winners[0])
         failing = next(ap for ap in approaches if ap.result != "pass")
+        attempt_id = failing.attempt_id
         self._finish_attempts(job, approaches)
-        return _Outcome("fail", inp.n, case=failing.case, attempt_id=failing.attempt_id)
+        return _Outcome("fail", inp.n, case=failing.case, attempt_id=attempt_id)
 
     def _decide_first(self, job: _Job, inp: _Inputs, ap: _Approach) -> bool:
         """A maker asked for a decision: the council decides, then the approach is made again. True if parked."""
@@ -579,7 +737,7 @@ class TaskLoop:
         decision = self.council.decide(
             order_id=job.oid, task_id=job.tid, question=str(question.get("question") or "What should be done?"),
             options=options, context=ap.summary, seats=job.settings.council, settings=job.settings)
-        self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")))
+        self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")), counts_to_cap=False)
         if decision.get("choice") is None:
             self.engine.apply_council(job.oid, job.tid, decision)
             if self._parked(job):
@@ -620,12 +778,17 @@ class TaskLoop:
             prompt=redteam_prompt(job.task, job.order, ap.answer, blueprint_raw=self.engine.blueprint.raw),
             workdir=workdir, schema=VERDICT_SCHEMA, timeout_s=job.settings.agent_timeout_s,
             max_budget_usd=self._budget(job), cancel=job.run.cancel,
-            meta={"try": inp.n, "approach": ap.index, "kind": job.task.kind, "rung": job.task.rung})
+            meta={"try": inp.n, "approach": ap.index, "kind": job.task.kind, "rung": job.task.rung},
+            deny_paths=self._redteam_deny(job))
         attempt = self.engine.store.start_attempt(Attempt(job.oid, job.tid, inp.n, ap.index, "redteam", str(workdir)))
         result = job.checker.run(call)
         cost = _usd(result.cost_usd)
         self.engine.add_spend(job.oid, job.tid, cost)
         job.run.beat()
+        if self._p8_hit(job, [ap.folder, workdir]):
+            self.engine.store.finish_attempt(attempt, "void", cost, P8_BREACH)
+            self._p8_breach(job, ap)
+            return
         verdict = result.data if result.ok and isinstance(result.data, dict) else None
         if verdict is None:
             self.engine.store.finish_attempt(attempt, "error", cost, "The red team gave no verdict.")
@@ -639,8 +802,14 @@ class TaskLoop:
 
     def _post(self, job: _Job, inp: _Inputs, approaches: list[_Approach], winner: _Approach) -> _Outcome:
         job.run.beat(Step.POST, 1.0)
-        self.engine.post(job.oid, job.tid, job.loop, winner.attempt_id, winner.answer,
-                         dict(inp.info["versions"]), winner.folder)
+        try:
+            self.engine.post(job.oid, job.tid, job.loop, winner.attempt_id, winner.answer,
+                             dict(inp.info["versions"]), winner.folder)
+        except ValueError as exc:
+            winner.fail(str(exc).strip() or "The post was refused.", "fail")
+            attempt_id = winner.attempt_id
+            self._finish_attempts(job, approaches)
+            return _Outcome("fail", inp.n, case=winner.case, attempt_id=attempt_id)
         self._finish_attempts(job, approaches)
         return _Outcome("post", inp.n)
 
@@ -677,13 +846,20 @@ class TaskLoop:
         self.engine.foundry_result(job.oid, job.tid, accepted, report)
 
     def _build_bundle(self, job: _Job, bundle: Path) -> None:
-        """Copy the artifacts, add signature.json and manifest.json (sha256 of every file)."""
+        """Copy the artifacts, add signature.json and manifest.json (sha256 of every file).
+
+        Each artifact keeps its path relative to its producing task: <task>/<file>. Two tasks' files with the same
+        name therefore never collide in the bundle."""
         _reset(bundle)
         order_dir = self.runs_dir / job.oid
-        for f in self._bundle_files(job):
+        for producer, f in self._bundle_files(job):
             src = order_dir / str(f.get("path", ""))
-            if src.is_file():
-                shutil.copyfile(src, bundle / Path(str(f.get("name") or src.name)).name)
+            rel = _bundle_rel(producer, f)
+            if rel is None or not src.is_file():
+                continue
+            target = bundle / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, target)
         signatures = {}
         for need in job.task.needs:
             e = self.engine.store.latest(job.oid, "orders", f"{need}/signature")
@@ -694,20 +870,40 @@ class TaskLoop:
                     for p in sorted(bundle.rglob("*")) if p.is_file()}
         _dump(bundle / "manifest.json", manifest)
 
-    def _bundle_files(self, job: _Job) -> list[dict]:
-        """The files of finish-gdsii's artifacts, or of the needs' artifacts when finish-gdsii is not in the order."""
-        if "finish-gdsii" in self.engine.task_defs(job.oid):
-            entries = [self.engine.store.latest(job.oid, "orders", "finish-gdsii/artifacts")]
-        else:
-            entries = [self.engine.store.latest(job.oid, "orders", f"{need}/artifacts") for need in job.task.needs]
-        files: list[dict] = []
+    def _bundle_files(self, job: _Job) -> list[tuple[str, dict]]:
+        """(producing task, file) for finish-gdsii's artifacts, or the needs' artifacts when finish-gdsii is not in the order."""
+        producers = ["finish-gdsii"] if "finish-gdsii" in self.engine.task_defs(job.oid) else list(job.task.needs)
+        entries = []
+        for p in producers:
+            home = self.engine.home_page(job.oid, p)
+            entries.append(self.engine.store.latest(job.oid, home, f"{p}/artifacts") if home else None)
+        files: list[tuple[str, dict]] = []
         for e in entries:
             if e is not None and isinstance(e.value, dict):
-                files.extend(f for f in e.value.get("files") or [] if isinstance(f, dict))
+                producer = e.key.rsplit("/", 1)[0]
+                files.extend((producer, f) for f in e.value.get("files") or [] if isinstance(f, dict))
         return files
 
 
 # ───────────────────────── module helpers (used by the methods above) ─────────────────────────
+
+def _summary_lines(meta: dict) -> list[str]:
+    """The last lines of a checker transcript: what the tests check, in the checker's own words."""
+    return [f"summary (open): {_short(meta.get('open_description', ''), 300)}",
+            f"summary (hidden): {_short(meta.get('hidden_description', ''), 300)}"]
+
+
+def _bundle_rel(producer: str, f: dict) -> str | None:
+    """<producer>/<file name>, where the file name is the stored path after pages/<task>/<sha16>/."""
+    parts = Path(str(f.get("path", ""))).parts
+    if len(parts) >= 4 and parts[0] == "pages":
+        tail = "/".join(parts[3:])
+    else:
+        tail = Path(str(f.get("name") or "")).name
+    if not tail or tail in (".", "..") or ".." in tail.split("/"):
+        return None
+    return f"{producer}/{tail}"
+
 
 def _reusable(open_e, hid_e, inp: _Inputs) -> bool:
     """The stored test is reused only if it was written for the same versions and the same number of cases."""
@@ -741,9 +937,9 @@ def _dep_doc(dep: str, version: int, entries, inputs: Path, order_dir: Path) -> 
         if e.author != dep or not e.key.startswith(dep + "/"):
             continue
         name = e.key[len(dep) + 1:]
-        if e.page == "orders" and name == "summary":
+        if name == "summary":            # reserved names: only the engine writes them, on the task's home page
             summary = str(e.value or "")
-        elif e.page == "orders" and name == "artifacts":
+        elif name == "artifacts":
             artifacts += _copy_artifacts(e.value, dep, inputs, order_dir)
         elif _is_number_name(name):
             numbers[name] = {"value": e.value, "unit": e.unit, "rung": e.rung, "page": e.page}
@@ -787,4 +983,3 @@ def _foundry_answer(result) -> tuple[str, str]:
         status = "rejected"
     report = str(data.get("report") or "").strip() or "The foundry gave no report."
     return status, report
-

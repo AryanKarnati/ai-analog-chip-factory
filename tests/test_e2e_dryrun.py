@@ -79,3 +79,43 @@ def test_whole_order_finishes_with_dryrun_backends(tmp_path):
                     f"no hidden test for {tid}"
     finally:
         store.close()
+
+
+CAP_BUDGET_S = 180
+PARK_RESUMES = 10          # a starved budget parks the order now and then; a person resumes it
+
+
+def test_whole_order_with_a_dry_run_cost_reaches_the_cap_and_finishes(tmp_path):
+    """Each dry-run call costs 0.5 against a cap of 1.0: one try uses the whole cap, so every failed first try reaches
+    the council. A parked order is resumed, as a person would (at most PARK_RESUMES times)."""
+    bp = Blueprint.load()
+    settings = Settings(dryrun_speed=0.001, approaches=1, dryrun_request_rate=0.0, pool_size=POOL,
+                        heartbeat_s=0.5, dryrun_cost_usd=0.5, cap_usd=1.0)
+    store = Store(tmp_path / "factory.sqlite")
+    runs = tmp_path / "runs"
+    try:
+        tools = ToolRegistry(bp)
+        eng = Engine(store, bp, runs, settings, tools=tools)
+        loop = TaskLoop(eng, tools, runs)
+        oid = eng.place_order({"model": "tiny test model", "name": "Cap test"})
+
+        deadline = time.monotonic() + CAP_BUDGET_S
+        threads = [threading.Thread(target=_loop, args=(eng, loop, oid, f"loop-{i:02d}", deadline), daemon=True)
+                   for i in range(POOL)]
+        for t in threads:
+            t.start()
+        resumes = 0
+        while time.monotonic() < deadline and not eng.snapshot(oid)["finished"]:
+            if store.get_order(oid)["status"] == "parked" and resumes < PARK_RESUMES:
+                eng.set_order_status(oid, "running", "Resumed by the test.")
+                resumes += 1
+            time.sleep(0.05)
+        for t in threads:
+            t.join(timeout=max(0.0, deadline - time.monotonic()) + 5)
+
+        snap = eng.snapshot(oid)
+        assert snap["finished"], f"not finished after {CAP_BUDGET_S} s: {snap['counts']} resumes={resumes}"
+        council_records = [rec for tid in eng.graph(oid).tasks for rec in store.council(oid, tid)]
+        assert council_records, "the spend cap should reach the council"
+    finally:
+        store.close()

@@ -125,6 +125,10 @@ class Engine:
         """A state of this order changed in a way refresh must see: the next refresh does a full pass."""
         self._dirty.add(order_id)
 
+    def home_page(self, order_id: str, task_id: str) -> str | None:
+        """The page that holds a task's summary and artifacts (orders if it writes orders, else its first page)."""
+        return self._default_page(self.task_def(order_id, task_id))
+
     @staticmethod
     def _default_page(d: TaskDef) -> str | None:
         """Where an unnamed number goes: orders if the task writes it, else its first page (None: no pages)."""
@@ -229,6 +233,11 @@ class Engine:
             fields = {"status": new}
             if note:
                 fields["note"] = note
+            if order["status"] == OrderStatus.PARKED.value and new is OrderStatus.RUNNING:
+                for st in self.store.list_states(order_id):  # a person looked at it: the council gets fresh rounds
+                    if st.councils:
+                        st.councils = 0
+                        self.store.save_state(st)
             self.store.update_order(order_id, **fields)
             self._mark(order_id)
             msg = f"The order is now {new.value}."
@@ -388,6 +397,7 @@ class Engine:
                     st.run_open = True
                     st.last_outcome = None
                     st.spent_usd = 0.0      # cap_usd is per run: a new run starts its spend again
+                    st.councils = 0
                 st.status = Status.ACTIVE
                 st.lease = loop_id
                 st.lease_expires = time.time() + ttl
@@ -500,6 +510,12 @@ class Engine:
             for page in dict.fromkeys(["orders", *d.reads]):
                 for dep in deps:
                     add(self.store.entries(order_id, page, author=dep))
+            for dep in deps:                    # a dependency's result: its summary and files, from its home page
+                home = self._default_page(graph.tasks[dep])
+                for name in ("summary", "artifacts"):
+                    e = self.store.latest(order_id, home, f"{dep}/{name}") if home else None
+                    if e is not None:
+                        add([e])
             if "library" in d.reads:
                 add(self.store.entries(order_id, "library"))
             if "requests" in d.reads:
@@ -542,7 +558,7 @@ class Engine:
         when the file is missing or lies outside the approach folder. Only what the task may write is copied.
         """
         out: dict = {}
-        if "orders" in d.writes:
+        if self._default_page(d) is not None:
             for name in answer.get("artifacts") or []:
                 src = self._inside(approach_dir, name)
                 out[("artifact", name)] = self._stash(order_id, d.id, src) if src is not None else None
@@ -586,13 +602,14 @@ class Engine:
                                             rung=n.get("rung") or d.rung, unit=n.get("unit"),
                                             attempt_id=attempt_id, inputs=prov)
             changed = changed or wrote
-        if "orders" in writes:
-            _, wrote = self.store.put_entry(order_id, "orders", f"{tid}/summary", answer.get("summary", ""),
+        home = self._default_page(d)      # summary and artifacts live on the task's home page (DESIGN §5.4)
+        if home is not None:
+            _, wrote = self.store.put_entry(order_id, home, f"{tid}/summary", answer.get("summary", ""),
                                             author=tid, attempt_id=attempt_id, inputs=prov)
             changed = changed or wrote
         arts = answer.get("artifacts") or []
-        if arts and "orders" not in writes:
-            self._refuse_page(order_id, tid, "orders")
+        if arts and home is None:
+            self._log(order_id, "error", f"{tid} writes no page, so its files were not kept.", task_id=tid)
         elif arts:
             files = []
             for name in arts:
@@ -605,7 +622,7 @@ class Engine:
                 rel, sha, size = info
                 files.append({"name": name, "path": rel, "sha256": sha, "bytes": size})
             if files:
-                _, wrote = self.store.put_entry(order_id, "orders", f"{tid}/artifacts", {"files": files},
+                _, wrote = self.store.put_entry(order_id, home, f"{tid}/artifacts", {"files": files},
                                                 author=tid, attempt_id=attempt_id, inputs=prov)
                 changed = changed or wrote
         for lib in answer.get("library") or []:
@@ -701,11 +718,16 @@ class Engine:
 
     # ───────────────────────── failures, spend, council ─────────────────────────
 
-    def add_spend(self, order_id: str, task_id: str, usd: float) -> None:
-        """Add a call's cost to the task's spend. Needs no lease: council and checker calls can finish after a release."""
+    def add_spend(self, order_id: str, task_id: str, usd: float, counts_to_cap: bool = True) -> None:
+        """Add a call's cost to the task's spend. Needs no lease: council and checker calls can finish after a release.
+
+        counts_to_cap False (council calls): the cost goes into the task's and the order's totals but not into this
+        run's spend, so a council can never use up the budget it just granted (DESIGN §5.4).
+        """
         with self._lock, self.store.transaction():
             st = self.store.get_state(order_id, task_id)
-            st.spent_usd += float(usd or 0.0)
+            if counts_to_cap:
+                st.spent_usd += float(usd or 0.0)
             st.spent_total_usd += float(usd or 0.0)
             self.store.save_state(st)
 
@@ -769,6 +791,7 @@ class Engine:
                                   f"The council asked to reopen {r}, which is not a task of this order.", "finding")
             reopen = known
             st = self.store.get_state(order_id, task_id)
+            st.councils += 1
             if choice == "more budget":
                 st.cap_usd *= 2
                 st.max_tries += 2

@@ -615,7 +615,8 @@ def test_tests_page_names_are_refused_and_the_hidden_entry_is_unchanged(eng):
     after = eng.store.latest(oid, "tests", "define-evals/hidden", include_hidden=True)
     assert after.version == before.version and after.value == before.value and after.hidden
     assert eng.store.latest(oid, "tests", "define-evals/open", include_hidden=True) is None
-    assert eng.store.latest(oid, "tests", "define-evals/summary", include_hidden=True) is None
+    summary = eng.store.latest(oid, "tests", "define-evals/summary", include_hidden=True)
+    assert summary is not None and summary.author == "define-evals" and summary.value != 1   # the engine's, not the number
     msgs = messages(eng, oid)
     assert "define-evals used a number name the factory keeps for itself: open." in msgs
     assert "define-evals used a number name that is not allowed: x/../y." in msgs
@@ -875,3 +876,23 @@ def test_plain_refresh_still_expires_a_lease_when_its_time_is_up(eng):
     eng.refresh(oid)
     assert eng.state(oid, tid).status is Status.READY
     assert f"The lease on {tid} ran out. Another loop will take it." in messages(eng, oid)
+
+
+def test_council_spend_counts_to_the_total_but_not_the_run_cap(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    eng.add_spend(oid, "trace-ops", 0.5)
+    eng.add_spend(oid, "trace-ops", 4.0, counts_to_cap=False)
+    st = eng.state(oid, "trace-ops")
+    assert st.spent_usd == 0.5 and st.spent_total_usd == 4.5
+    assert eng.spent(oid) == 4.5
+
+
+def test_council_count_resets_when_a_person_resumes_a_parked_order(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "x", "reopen": []})
+    assert eng.state(oid, "trace-ops").councils == 1
+    eng.set_order_status(oid, "parked", "Parked by the test.")
+    eng.set_order_status(oid, "running")
+    assert eng.state(oid, "trace-ops").councils == 0

@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Callable
 
 from factory.contracts import (
+    COUNCIL_CAP_OPTIONS,
     BLUEPRINT_JSON,
     AgentCall,
     AgentConfig,
@@ -108,7 +109,36 @@ class DryRunBackend:
         except Exception as e:  # a dry run should never take the loop down silently
             result = AgentResult(ok=False, error=f"dryrun error: {e}")
         result.duration_s = time.monotonic() - started
+        result.cost_usd = float(self.settings.dryrun_cost_usd)   # every call costs the same simulated amount
+        self._transcript(call, result)
         return result
+
+    def _transcript(self, call: AgentCall, result: AgentResult) -> None:
+        """A short plain transcript.txt in the workdir: what the dry run did. No tool calls, no hidden content."""
+        lines = [
+            f"dry run: {call.role} for {call.task_id}, try {call.meta.get('try', 1)}"
+            + (f", approach {call.meta['approach']}" if "approach" in call.meta else ""),
+            "result: " + ("ok" if result.ok else "failed: " + str(result.error or "no answer")),
+        ]
+        if result.ok and isinstance(result.data, dict) and call.role == "maker":
+            pages = sorted({str(n.get("page") or "orders") for n in result.data.get("numbers") or []
+                            if isinstance(n, dict)})
+            lines.append("posted numbers to: " + (", ".join(pages) if pages else "no page"))
+        lines.append(f"cost: {float(result.cost_usd):.2f} usd (simulated)")
+        (call.workdir / "transcript.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def _number_page(writes) -> str | None:
+        """Where the dry run posts its numbers: orders if the task writes it, else the first writable page.
+
+        No "writes" key at all (a direct call without a task) keeps the old behaviour: orders. An explicit empty
+        list means the task may write no page, so no numbers."""
+        if writes is None:
+            return "orders"
+        pages = [str(w) for w in writes]
+        if not pages:
+            return None
+        return "orders" if "orders" in pages else pages[0]
 
     def _rng(self, call: AgentCall) -> random.Random:
         m = call.meta
@@ -125,6 +155,8 @@ class DryRunBackend:
                 m.get("seat", ""),
             )
         )
+        if m.get("round"):                 # each council round draws afresh (older keys stay as they were)
+            key += f"|round{m['round']}"
         return random.Random(key)
 
     # ------------------------------------------------------------------ maker
@@ -161,10 +193,13 @@ class DryRunBackend:
         )
 
         estimate = round(rng.uniform(0.5, 2.0), 4)
+        page = self._number_page(m.get("writes"))
         numbers = [
             {"name": "dryrun_ok", "value": 0 if fail else 1},
             {"name": "estimate", "value": estimate, "unit": "a.u.", "rung": rung},
-        ]
+        ] if page is not None else []
+        for number in numbers:
+            number["page"] = page
         library = []
         if kind == "lab":
             library.append({"name": f"{call.task_id}-block", "description": "Dry-run block"})
@@ -226,20 +261,28 @@ class DryRunBackend:
 
     # ------------------------------------------------------------------ council
 
+    @staticmethod
+    def _council_pick(rng, options: list) -> str:
+        """A dry-run seat's pick. At the spend cap it leans like a sensible person: mostly more budget, sometimes
+        another approach or the fallback, rarely parking the order. Other questions: any option, evenly."""
+        if list(options) == list(COUNCIL_CAP_OPTIONS):
+            return rng.choices(options, weights=[0.55, 0.25, 0.15, 0.05])[0]
+        return rng.choice(options)
+
     def _council(self, call: AgentCall) -> AgentResult:
         m = call.meta
         rng = self._rng(call)
         step = m.get("council_step") or "answer"
         options = list(m.get("options") or []) or ["none"]
         if step == "answer":
-            choice = rng.choice(options)
+            choice = self._council_pick(rng, options)
             data = {"choice": choice, "argument": f"Dry run: {choice} is the sensible pick."}
         elif step == "rank":
             labels = list(m.get("labels") or [])
             rng.shuffle(labels)
             data = {"ranking": labels}
         elif step == "vote":
-            data = {"choice": rng.choice(options), "reopen": []}
+            data = {"choice": self._council_pick(rng, options), "reopen": []}
         else:
             return AgentResult(ok=False, error=f"dryrun council has no step {step!r}")
         return AgentResult(ok=True, data=data, text=json.dumps(data))

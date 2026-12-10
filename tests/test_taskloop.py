@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +14,7 @@ from factory.blueprint import Blueprint
 from factory.contracts import AgentResult, Settings, Status
 from factory.engine import Engine
 from factory.store import Store
-from factory.taskloop import CAP_CASE, CHECKER_CASE, TaskLoop
+from factory.taskloop import BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, TaskLoop
 from factory.tools import ToolRegistry
 
 LOOP = "loop-01"
@@ -91,6 +94,12 @@ def loop_for(env, backend, council=None, foundry_factory=None):
                     foundry_factory=foundry_factory)
 
 
+def try_dir(env, oid, tid, n, where="tasks"):
+    """The folder of try n (its name carries a per-claim token, DESIGN §5.4)."""
+    (folder,) = (env.runs / oid / where / tid).glob(f"try-{n}-*")
+    return folder
+
+
 def claim_and_run(env, oid, loop) -> str:
     tid = env.eng.claim(oid, LOOP)
     assert tid is not None
@@ -157,7 +166,7 @@ def test_tests_page_gets_open_and_hidden_and_the_checker_keeps_no_hidden_file(tm
     assert hidden_e.value["canary"].startswith("FACTORY-CANARY-")
     assert env.store.latest(oid, "tests", f"{tid}/hidden") is None, "hidden entries are not read by default"
 
-    checker = env.runs / oid / "checker" / tid / "try-1"
+    checker = try_dir(env, oid, tid, 1, where="checker")
     assert (checker / "tests" / "open").is_dir()
     assert not (checker / "tests" / "hidden").exists()
 
@@ -168,9 +177,9 @@ def test_maker_folders_never_hold_a_hidden_file_or_canary(tmp_path):
     tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
     canary = env.store.latest(oid, "tests", f"{tid}/hidden", include_hidden=True).value["canary"]
 
-    try_dir = env.runs / oid / "tasks" / tid / "try-1"
-    assert (try_dir / "approach-0").is_dir() and (try_dir / "approach-1").is_dir()
-    for path in try_dir.rglob("*"):
+    try_dir_1 = try_dir(env, oid, tid, 1)
+    assert (try_dir_1 / "approach-0").is_dir() and (try_dir_1 / "approach-1").is_dir()
+    for path in try_dir_1.rglob("*"):
         assert "hidden" not in path.name, f"a hidden file reached {path}"
         if path.is_file():
             assert canary not in path.read_text(encoding="utf-8", errors="ignore"), f"canary in {path}"
@@ -190,7 +199,7 @@ def test_a_failed_try_writes_cases_that_the_next_checker_receives(tmp_path):
     assert "dryrun_ok was 0" in case1
     assert case1 in checkers[1].prompt
     assert case1 in checkers[2].prompt and case2 in checkers[2].prompt
-    cases_file = env.runs / oid / "tasks" / tid / "try-3" / "approach-0" / "cases" / "cases.json"
+    cases_file = try_dir(env, oid, tid, 3) / "approach-0" / "cases" / "cases.json"
     assert json.loads(cases_file.read_text(encoding="utf-8")) == [case1, case2]
 
 
@@ -230,7 +239,10 @@ def test_checker_without_a_hidden_part_fails_the_try(tmp_path):
 
     assert len(backend.role_calls("checker")) == 2
     assert backend.role_calls("maker") == []
-    assert env.store.latest(oid, "tests", f"{tid}/case/1").value["case"] == CHECKER_CASE
+    assert env.store.entries(oid, "tests", prefix=f"{tid}/case/") == [], "a checker failure is not a case"
+    finding = [e.value for e in env.store.entries(oid, "journal", prefix=f"{tid}/")
+               if e.value.get("text") == CHECKER_CASE]
+    assert finding and finding[0]["kind"] == "finding"
     assert env.store.get_order(oid)["status"] == "parked"
 
 
@@ -375,7 +387,7 @@ def test_rejected_bundle_reopens_finish_gdsii_with_the_report(tmp_path):
 
 # ───────────────────────── errors never escape ─────────────────────────
 
-def test_an_unexpected_error_is_logged_and_the_lease_is_given_back(tmp_path):
+def test_an_unexpected_error_gives_up_the_lease_and_counts_one_error(tmp_path):
     env = make_env(tmp_path)
     oid = new_order(env)
     tid = env.eng.claim(oid, LOOP)
@@ -386,6 +398,200 @@ def test_an_unexpected_error_is_logged_and_the_lease_is_given_back(tmp_path):
 
     loop_for(env, Broken(env.settings)).run(oid, tid, LOOP)
 
-    errors = [e for e in events_of(env, oid) if e.kind == "error"]
-    assert errors and "fell over" in errors[-1].message
-    assert env.eng.state(oid, tid).lease is None
+    st = env.eng.state(oid, tid)
+    assert st.lease is None
+    assert st.tries == 1, "an error is not a failed try"
+    assert st.errors == 1
+
+
+# ───────────────────────── review round 2 (DESIGN §5.4) ─────────────────────────
+
+def _bad_answer(**changes) -> dict:
+    base = answer(1)
+    base.update(changes)
+    return base
+
+
+@pytest.mark.parametrize("bad, problem", [
+    (_bad_answer(numbers="oops"), "numbers must be a list"),
+    (_bad_answer(numbers=[{"value": 1}]), "has no name"),
+    (_bad_answer(numbers=[{"name": "dryrun_ok"}]), "has no value"),
+    (_bad_answer(numbers=[{"name": "dryrun_ok", "value": 1, "page": 3}]), "page that is not text"),
+    (_bad_answer(artifacts="outputs/x.txt"), "artifacts must be a list"),
+])
+def test_invalid_maker_answer_fails_the_try_with_its_case(tmp_path, bad, problem):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings, maker=lambda call: AgentResult(ok=True, data=bad, cost_usd=0.0)
+                       if call.meta["try"] == 1 else None)
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    case1 = env.store.latest(oid, "tests", f"{tid}/case/1").value["case"]
+    assert problem in case1 and "not valid" in case1
+    assert len(backend.role_calls("maker")) == 2, "the invalid try is failed, not retried in a hot loop"
+    assert env.eng.state(oid, tid).status is Status.DONE
+    assert env.eng.state(oid, tid).errors == 0
+
+
+def test_post_value_error_is_a_failed_try_with_the_error_as_its_case(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    real_post = env.eng.post
+    refused = {"n": 0}
+
+    def refuse_once(*args, **kwargs):
+        refused["n"] += 1
+        if refused["n"] == 1:
+            raise ValueError("The seal ring cannot be posted yet.")
+        return real_post(*args, **kwargs)
+
+    env.eng.post = refuse_once
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
+
+    assert refused["n"] == 2
+    assert env.store.latest(oid, "tests", f"{tid}/case/1").value["case"] == "The seal ring cannot be posted yet."
+    assert env.eng.state(oid, tid).status is Status.DONE
+    assert env.eng.state(oid, tid).tries == 2
+
+
+def test_cancel_all_stops_a_slow_dryrun_maker(tmp_path):
+    env = make_env(tmp_path)
+    env.settings.dryrun_speed = 2.0                     # a make that takes about 12 s
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    loop = loop_for(env, backend)
+    tid = env.eng.claim(oid, LOOP)
+    worker = threading.Thread(target=loop.run, args=(oid, tid, LOOP), daemon=True)
+    worker.start()
+
+    deadline = time.monotonic() + 5
+    while not backend.role_calls("maker") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert backend.role_calls("maker"), "the maker never started"
+    loop.cancel_all()
+    worker.join(timeout=10)
+
+    assert not worker.is_alive(), "cancel_all did not stop the maker"
+    assert backend.role_calls("maker")[0].cancel.is_set()
+
+
+def test_try_folders_are_unique_and_carry_a_token(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings, maker=lambda call: wrong(call) if call.meta["try"] <= 2 else None)
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    names = sorted(p.name for p in (env.runs / oid / "tasks" / tid).glob("try-*"))
+    assert len(names) == 3 and len(set(names)) == 3
+    assert all(re.fullmatch(r"try-\d+-[0-9a-f]{6}", name) for name in names)
+    assert [int(n.split("-")[1]) for n in names] == [1, 2, 3]
+
+
+def test_checker_transcript_is_replaced_by_a_summary_without_hidden_content(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    sentinel = "HIDDEN-LEAK-SENTINEL"
+
+    def leaky_checker(call):
+        lines = [
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Write", "input": {"content": sentinel}}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": sentinel}]}},
+        ]
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        text = "\n".join(json.dumps(x) for x in lines) + "\nnot json at all\n"
+        (call.workdir / "transcript.jsonl").write_text(text, encoding="utf-8")
+        return None
+
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, checker=leaky_checker)))
+
+    (folder,) = (env.runs / oid / "checker" / tid).glob("try-1-*")
+    assert not (folder / "transcript.jsonl").exists()
+    text = (folder / "transcript.txt").read_text(encoding="utf-8")
+    assert "tool call: Write" in text
+    assert "summary (open)" in text and "summary (hidden)" in text
+    assert sentinel not in text
+    assert env.store.latest(oid, "tests", f"{tid}/hidden", include_hidden=True) is not None
+
+
+def test_maker_and_checker_calls_carry_deny_paths(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings, maker=lambda call: wrong(call) if call.meta["try"] == 1 else None)
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    db = str(env.runs / "factory.sqlite")
+    checker_root = str(env.runs / oid / "checker")
+    first, second = backend.role_calls("maker")[0], backend.role_calls("maker")[1]
+    for call in (first, second):
+        assert db in call.deny_paths and db + "-wal" in call.deny_paths and db + "-shm" in call.deny_paths
+        assert checker_root in call.deny_paths
+        assert call.meta["writes"] == list(env.eng.task_def(oid, tid).writes)
+    own_try = str(second.workdir.parent)
+    assert own_try not in second.deny_paths, "a maker may read its own try"
+    assert any(p.split("/")[-1].startswith("try-1-") for p in second.deny_paths), "the first try is denied"
+    checker = backend.role_calls("checker")[0]
+    assert db in checker.deny_paths and str(checker.workdir) not in checker.deny_paths
+
+
+@pytest.mark.parametrize("needle", ["factory.sqlite", "curl http://localhost/api/orders"])
+def test_maker_that_reaches_the_controls_is_voided(tmp_path, needle):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+
+    def reach_the_controls(call):
+        if call.meta["try"] != 1:
+            return None
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        (call.workdir / "transcript.txt").write_text(f"ran: {needle}\n", encoding="utf-8")
+        return AgentResult(ok=True, data=answer(1), text="scripted", cost_usd=0.0)
+
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=reach_the_controls)))
+
+    assert env.eng.state(oid, tid).status is Status.DONE
+    assert "void" in [a.outcome for a in env.store.attempts(oid, tid) if a.role == "maker"]
+    journal = [e.value for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    p8 = [j for j in journal if j["text"] == P8_BREACH]
+    assert p8 and p8[0]["kind"] == "finding"
+    assert not [j for j in journal if j["text"] == BREACH], "a P8 breach is not a P5 breach"
+
+
+def test_bundle_keeps_each_artifact_under_its_producer(tmp_path):
+    from factory.taskloop import _Job
+    env = make_env(tmp_path, foundry_fail=0.0)
+    oid = new_order(env)
+    src = env.runs / oid / "pages" / "finish-gdsii" / "abcdef0123456789"
+    src.mkdir(parents=True)
+    (src / "chip.gds").write_bytes(b"GDS")
+    env.store.put_entry(oid, "orders", "finish-gdsii/artifacts", {"files": [
+        {"name": "chip.gds", "path": "pages/finish-gdsii/abcdef0123456789/chip.gds", "sha256": "x", "bytes": 3}]},
+        author="finish-gdsii")
+    job = _Job(run=None, order={"id": oid}, task=env.eng.task_def(oid, "foundry-accept"),
+               settings=env.settings, maker=None, checker=None)
+    bundle = env.runs / oid / "tasks" / "foundry-accept" / "bundle-test"
+    TaskLoop(env.eng, env.tools, env.runs)._build_bundle(job, bundle)
+
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert "finish-gdsii/chip.gds" in manifest
+    assert (bundle / "finish-gdsii" / "chip.gds").read_bytes() == b"GDS"
+    assert "signature.json" in manifest and "chip.gds" not in manifest
+
+
+def test_too_many_councils_in_one_run_parks_the_order(tmp_path):
+    """A task whose budget is gone and whose council keeps choosing the fallback must not loop forever."""
+    from factory.contracts import MAX_COUNCILS_PER_RUN
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    tid = env.eng.claim(oid, LOOP)
+    st = env.store.get_state(oid, tid)
+    st.cap_usd = 0.0                       # the budget is used up: every try fails at once
+    env.store.save_state(st)
+    backend = Scripted(env.settings)
+    council = FakeCouncil("the fallback")  # never adds money
+    loop_for(env, backend, council).run(oid, tid, LOOP)
+
+    order = env.store.get_order(oid)
+    assert order["status"] == "parked"
+    assert "went to the council" in (order.get("note") or "")
+    assert len(council.asked) == MAX_COUNCILS_PER_RUN
+    assert backend.role_calls("maker") == []

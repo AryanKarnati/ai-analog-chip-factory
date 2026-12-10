@@ -162,3 +162,16 @@ def test_council_vote_prompt_has_options_answers_and_rankings():
     assert "argument one" in text
     assert "Ranking 1: B" in text or "Ranking 1: A" in text
     assert "reopen" in text
+
+
+def test_maker_prompt_lists_writable_pages_and_the_number_rules():
+    text = _maker(task=_task(writes=("library", "orders")))
+    assert "PAGES YOU MAY WRITE: library, orders." in text
+    assert "A number with no page goes to orders." in text
+    assert "letters, digits, _ . - only (no slashes)" in text
+    for reserved in ("summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools"):
+        assert reserved in text.split("NUMBER NAMES")[1]
+
+
+def test_maker_prompt_without_writes_posts_no_numbers():
+    assert "PAGES YOU MAY WRITE: none. Post no numbers." in _maker(task=_task(writes=()))
