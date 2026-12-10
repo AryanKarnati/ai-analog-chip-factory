@@ -1,0 +1,132 @@
+/* Diagrams for the Factory, Task loop and Pages views. Each rule is scoped to those three views. */
+:is(#view-factory,#view-loop,#view-pages) .d-sec{display:grid;gap:14px;margin-top:36px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-fig{margin:0;min-width:0;display:grid;gap:10px}
+:is(#view-factory,#view-loop,#view-pages) .d-scroll{overflow-x:auto;overflow-y:hidden;border:1px solid var(--hair);background:var(--paper)}
+:is(#view-factory,#view-loop,#view-pages) .d-svg{display:block;width:100%;min-width:880px;height:auto}
+:is(#view-factory,#view-loop,#view-pages) .d-cap{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 14px;margin:0;font-size:13px;line-height:1.5;color:var(--ink3)}
+:is(#view-factory,#view-loop,#view-pages) .d-cap-text{flex:1 1 260px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-play{flex:none}
+:is(#view-factory,#view-loop,#view-pages) .d-note{margin:0;font-size:14px;line-height:1.5;color:var(--ink2);min-height:1.5em;max-width:90ch}
+:is(#view-factory,#view-loop,#view-pages) .d-body{font-size:14px;line-height:1.5;color:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-q{font-style:italic;font-size:14px;line-height:1.5;color:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:12px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-cards-pages{grid-template-columns:repeat(3,minmax(0,1fr))}
+@media (max-width: 1100px){ :is(#view-factory,#view-loop,#view-pages) .d-cards-pages{grid-template-columns:repeat(2,minmax(0,1fr))} }
+@media (max-width: 720px){ :is(#view-factory,#view-loop,#view-pages) .d-cards-pages{grid-template-columns:minmax(0,1fr)} }
+:is(#view-factory,#view-loop,#view-pages) .d-card{display:grid;gap:8px;align-content:start;min-width:0;padding:16px;border:1px solid var(--hair);background:var(--card)}
+:is(#view-factory,#view-loop,#view-pages) .d-card > .fine{margin:0}
+:is(#view-factory,#view-loop,#view-pages) .d-count{margin:0;font-size:12px;color:var(--ink2);font-family:var(--f-mono)}
+:is(#view-factory,#view-loop,#view-pages) .d-chips{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-doc{display:block;width:14px;height:18px}
+:is(#view-factory,#view-loop,#view-pages) .d-doc-fill{fill:var(--diff);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-rules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0 18px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-rule{display:grid;gap:4px;align-content:start;min-width:0;padding:12px 0;border-top:1px solid var(--hair)}
+:is(#view-factory,#view-loop,#view-pages) .d-rule .v-h3{margin:0}
+:is(#view-factory,#view-loop,#view-pages) .d-2col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;min-width:0}
+:is(#view-factory,#view-loop,#view-pages) .d-panel{display:grid;gap:8px;align-content:start;min-width:0;padding:16px;border:1px solid var(--hair);background:var(--card)}
+:is(#view-factory,#view-loop,#view-pages) .d-list{display:grid;gap:8px;margin:0;padding:0;font-size:14px;line-height:1.5;color:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-list strong,:is(#view-factory,#view-loop,#view-pages) .d-ladder strong,:is(#view-factory,#view-loop,#view-pages) .d-coord strong{color:var(--ink);font-weight:600}
+:is(#view-factory,#view-loop,#view-pages) .d-ladder{display:flex;flex-direction:column-reverse;gap:10px;margin:0;padding:0}
+:is(#view-factory,#view-loop,#view-pages) .d-ladder li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;font-size:14px;line-height:1.5;color:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-ladder .rung{margin-top:2px}
+:is(#view-factory,#view-loop,#view-pages) .d-coord{display:grid;gap:10px;margin:0;padding:0;font-size:14px;line-height:1.5;color:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-table-wrap{overflow-x:auto;border:1px solid var(--hair);background:var(--card)}
+:is(#view-factory,#view-loop,#view-pages) .d-table{border-collapse:collapse;min-width:720px;width:100%;font:12px var(--f-mono)}
+:is(#view-factory,#view-loop,#view-pages) .d-table th,:is(#view-factory,#view-loop,#view-pages) .d-table td{padding:9px 10px;border-bottom:1px solid var(--hair);text-align:left;vertical-align:top;font-variant-numeric:tabular-nums}
+:is(#view-factory,#view-loop,#view-pages) .d-table thead th{font:500 11px var(--f-mono);color:var(--ink3)}
+:is(#view-factory,#view-loop,#view-pages) .d-table tbody th{font:600 13px var(--f-ui);color:var(--ink)}
+:is(#view-factory,#view-loop,#view-pages) .d-w{color:var(--metal);font-weight:600}
+:is(#view-factory,#view-loop,#view-pages) .d-r{color:var(--diff);font-weight:600}
+
+/* SVG text: sizes match the measuring in diagrams.js */
+:is(#view-factory,#view-loop,#view-pages) .d-t{font-family:var(--f-ui);font-size:11px;fill:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-title{font:600 14px var(--f-ui);fill:var(--ink)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-bold{font:600 12px var(--f-ui);fill:var(--ink)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-body{font:400 11px var(--f-ui);fill:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-mono{font:400 11px var(--f-mono);fill:var(--ink3)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-num{font:500 11px var(--f-mono);fill:var(--ink)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-implant{font:500 11px var(--f-ui);fill:var(--implant)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-poly{font:500 11px var(--f-ui);fill:var(--poly)}
+:is(#view-factory,#view-loop,#view-pages) .d-t-gold{font:500 11px var(--f-mono);fill:var(--implant)}
+
+/* boxes, bands and plates: every rect has a fill */
+:is(#view-factory,#view-loop,#view-pages) .d-box{fill:var(--card);stroke:var(--ink2);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-box-stage{fill:var(--card);stroke:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-graph{fill:var(--card);stroke:var(--ink)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-metal{fill:var(--metal-t);stroke:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-poly{fill:var(--poly-t);stroke:var(--poly)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-order{fill:var(--implant-t);stroke:var(--implant);stroke-dasharray:5 4}
+:is(#view-factory,#view-loop,#view-pages) .d-box-diff{fill:var(--diff-t);stroke:var(--diff)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-ghost{fill:var(--card);stroke:var(--ink3)}
+:is(#view-factory,#view-loop,#view-pages) .d-box-dashpoly{fill:var(--card);stroke:var(--poly);stroke-dasharray:5 4}
+:is(#view-factory,#view-loop,#view-pages) .d-box-row{fill:var(--card);stroke:var(--hair)}
+:is(#view-factory,#view-loop,#view-pages) .d-band-loop{fill:var(--panel);stroke:var(--hair)}
+:is(#view-factory,#view-loop,#view-pages) .d-band-pages{fill:var(--diff-t);stroke:var(--diff)}
+:is(#view-factory,#view-loop,#view-pages) .d-plate-paper{fill:var(--paper);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-plate-panel{fill:var(--panel);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-phase-bar{fill:var(--ink3);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-lock-body{fill:var(--implant);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-lock-shackle{fill:none;stroke:var(--implant);stroke-width:1.6}
+:is(#view-factory,#view-loop,#view-pages) .d-lock-leader{fill:none;stroke:var(--implant);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-divider{fill:none;stroke:var(--hair);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-chip-box{fill:var(--card);stroke:var(--hair);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-chip-box-diff{fill:var(--card);stroke:var(--diff);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-chip-busy .d-chip-box{fill:var(--metal-t);stroke:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-spin{fill:none;stroke:var(--metal);stroke-width:1.5;stroke-dasharray:6 4;transform-box:fill-box;transform-origin:center;animation:d-spin 1.1s linear infinite}
+:is(#view-factory,#view-loop,#view-pages) .d-worktree{fill:none;stroke:var(--metal);stroke-width:1.4}
+:is(#view-factory,#view-loop,#view-pages) .d-doc-icon{fill:var(--diff);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-sq{fill:var(--card);stroke:var(--hair);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-sq-ghost{fill:var(--card);stroke:var(--ink3);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-s-done{fill:var(--diff);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-s-active{fill:var(--metal);stroke:none;animation:d-pulse 1.6s ease-in-out infinite}
+:is(#view-factory,#view-loop,#view-pages) .d-s-ready{fill:var(--card);stroke:var(--metal);stroke-width:1.5}
+:is(#view-factory,#view-loop,#view-pages) .d-s-blocked{fill:var(--card);stroke:var(--hair);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-s-person{fill:var(--implant);stroke:none}
+
+/* lines and arrows: a path gets fill none from its attribute */
+:is(#view-factory,#view-loop,#view-pages) .d-ln{fill:none;stroke:var(--ink2);stroke-width:1.2}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-ink3{fill:none;stroke:var(--ink3);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-dash{stroke-dasharray:5 4}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-metal{stroke:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-diff{stroke:var(--diff)}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-poly{stroke:var(--poly)}
+:is(#view-factory,#view-loop,#view-pages) .d-ln-gold{stroke:var(--gold)}
+:is(#view-factory,#view-loop,#view-pages) .d-curve{fill:none}
+:is(#view-factory,#view-loop,#view-pages) .d-curve-read{stroke-width:1;opacity:.35}
+:is(#view-factory,#view-loop,#view-pages) .d-ring{fill:none;stroke:var(--ink2);stroke-width:1.5}
+:is(#view-factory,#view-loop,#view-pages) .d-ah{fill:var(--ink2);stroke:none}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-ink{fill:var(--ink2)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-ink3{fill:var(--ink3)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-metal{fill:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-diff{fill:var(--diff)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-poly{fill:var(--poly)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-gold{fill:var(--gold)}
+:is(#view-factory,#view-loop,#view-pages) .d-ah-implant{fill:var(--implant)}
+
+/* dots: created only while the figure moves */
+:is(#view-factory,#view-loop,#view-pages) .d-dot{fill:var(--metal);stroke:var(--card);stroke-width:1}
+:is(#view-factory,#view-loop,#view-pages) .d-dot-metal{fill:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-dot-diff{fill:var(--diff)}
+:is(#view-factory,#view-loop,#view-pages) .d-dot-poly{fill:var(--poly)}
+:is(#view-factory,#view-loop,#view-pages) .d-dot-gold{fill:var(--gold)}
+:is(#view-factory,#view-loop,#view-pages) .d-dot-small{stroke-width:.5}
+:is(#view-factory,#view-loop,#view-pages) .d-token{fill:var(--metal);stroke:var(--card);stroke-width:2}
+:is(#view-factory,#view-loop,#view-pages) .d-off{display:none}
+
+/* interaction */
+:is(#view-factory,#view-loop,#view-pages) .d-stage{cursor:pointer;outline:none}
+:is(#view-factory,#view-loop,#view-pages) .d-stage:hover .d-frame,:is(#view-factory,#view-loop,#view-pages) .d-stage:focus-visible .d-frame,:is(#view-factory,#view-loop,#view-pages) .d-stage-merge:hover .d-frame,:is(#view-factory,#view-loop,#view-pages) .d-stage-merge:focus-visible .d-frame{stroke:var(--ink);stroke-width:1.6}
+:is(#view-factory,#view-loop,#view-pages) .d-stage:focus-visible .d-frame{stroke:var(--metal)}
+:is(#view-factory,#view-loop,#view-pages) .d-row{cursor:pointer;outline:none}
+:is(#view-factory,#view-loop,#view-pages) .d-row:focus-visible .d-box-row{stroke:var(--metal);stroke-width:2}
+:is(#view-factory,#view-loop,#view-pages) .d-hl .d-frame{stroke-width:2.8}
+:is(#view-factory,#view-loop,#view-pages) .d-flash .d-frame{fill:var(--poly-t);stroke:var(--poly);stroke-width:2.4}
+:is(#view-factory,#view-loop,#view-pages) .d-fig[data-focus] [data-keys]:not(.d-hot){opacity:.1}
+:is(#view-factory,#view-loop,#view-pages) .d-fig[data-focus] [data-keys]{transition:opacity .15s}
+:is(#view-factory,#view-loop,#view-pages) .d-hot{opacity:1}
+
+@keyframes d-pulse{0%,100%{opacity:1}50%{opacity:.35}}
+@keyframes d-spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){ :is(#view-factory,#view-loop,#view-pages) .d-s-active,:is(#view-factory,#view-loop,#view-pages) .d-spin{animation:none} :is(#view-factory,#view-loop,#view-pages) .d-fig[data-focus] [data-keys]{transition:none} }
+@media (max-width: 900px){ :is(#view-factory,#view-loop,#view-pages) .d-rules{grid-template-columns:repeat(2,minmax(0,1fr))} }
+@media (max-width: 720px){ :is(#view-factory,#view-loop,#view-pages) .d-rules,:is(#view-factory,#view-loop,#view-pages) .d-2col{grid-template-columns:minmax(0,1fr)} :is(#view-factory,#view-loop,#view-pages) .d-svg{min-width:880px} }

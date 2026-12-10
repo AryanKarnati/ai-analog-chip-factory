@@ -1,0 +1,577 @@
+# Analog Chip Factory — build design
+
+This is the build plan for the software that **runs** the factory the blueprint website describes
+(`parallel/index.html`, source of truth `parallel/src/make_data.py` → `parallel/src/data.json`).
+Every rule below traces to the blueprint. When this file and the blueprint disagree, the blueprint wins: say so in your report.
+
+Shared types live in `factory/contracts.py`. Import them; never redefine them; never edit that file
+(report a needed change instead).
+
+---------------------------------------------------------------------------------------------------
+
+## 1. What the blueprint asks for, and where it lives in code
+
+| Blueprint idea | What the software does | Module |
+|---|---|---|
+| 65 tasks, needs (locks) and uses (dashed, "start on a guess") | Loaded from `data.json`; per-order copy; dynamic lab tasks added at run time | `blueprint.py`, `engine.py` |
+| Statuses: blocked, ready, active, done, needs a person | Derived exactly as §4.1 | `engine.py` |
+| Ready list "ranked by how long a chain still hangs on it" | Same order as `graph.js` RANK (§4.2) | `blueprint.py` (`Graph`) |
+| Pool of 10 maker loops, leases that run out | Worker threads, leases with TTL + heartbeat, expiry → back to ready | `loops.py`, `engine.py` |
+| Task loop: claim → read → write the test → make → test → post → unlock | One task run = §5 | `taskloop.py` |
+| P1 one task, one loop; test inside the loop | A task posts only after its own test passes | `taskloop.py` |
+| P4 pages are the only wires | Six pages = versioned entries in SQLite; tasks read inputs from pages, never from each other | `store.py`, `engine.py` |
+| P5 the maker never holds the ruler | Checker (another backend/family) writes the test first, with a hidden part the maker never sees; ruler tools are checksum-locked | `taskloop.py`, `testrun.py`, `tools/` |
+| P6 when a number moves, what stands on it reruns | Provenance per post; version bumps mark dependents stale | `engine.py` |
+| P7 a number decides, then the council | `decision_needed` in a maker answer, and spend caps, go to the council | `council.py` |
+| P8 two signatures | Only sign-access and sign-tapeout (kind `person`) wait for a person; the order form is the person's first act | `engine.py`, UI |
+| Journal branch | A failed try writes the case that broke it; the case becomes a test; retry with a fresh context | `engine.py`, `taskloop.py` |
+| Council branch (spend cap) | more budget / another approach / the fallback / park the order | `council.py`, `engine.py` |
+| Request branch | A missing block/tool/answer/test becomes a dynamic **lab** task; never goes to a person | `engine.py` |
+| Stale branch | An input moved → back on the ready list | `engine.py` |
+| Rungs R G M S L | Every number carries a rung; library entries carry the rung proven | `engine.py` (post) |
+| Outside: the foundry | `foundry-accept` uploads the signed bundle to a foundry adapter; rejection reopens `finish-gdsii` with the report as a new test | `foundry.py`, `taskloop.py` |
+| Finish line | When every task is done, the order is finished and the log says `meta.finished` | `engine.py` |
+
+Out of scope (the blueprint's own scope): fabrication and anything after the foundry accepts the files.
+
+---------------------------------------------------------------------------------------------------
+
+## 2. Repository layout and who owns which file
+
+```
+DESIGN.md                    orchestrator
+README.md                    orchestrator (final)
+pyproject.toml, run.sh       orchestrator
+parallel/                    the blueprint website (source of truth). Only the graph.js live-mode patch (§9.3) may touch it.
+factory/
+  __init__.py                orchestrator
+  contracts.py               orchestrator (shared types)
+  blueprint.py               loads data.json; Blueprint + Graph
+  store.py                   SQLite persistence
+  engine.py                  the work graph: statuses, leases, posts, staleness, signatures, requests
+  loops.py                   LoopPool (maker loop threads) + Supervisor
+  taskloop.py                one task's loop (§5)
+  testrun.py                 runs test files against a maker's outputs
+  prompts.py                 maker / checker / red-team / council prompts
+  council.py                 the council protocol
+  foundry.py                 outside adapters
+  backends/__init__.py       make_backend(cfg) registry
+  backends/dryrun.py         deterministic simulated agents (no model calls)
+  backends/claude_code.py    agents through the local Claude Code CLI (`claude -p`)
+  backends/command.py        agents through any other CLI (another model family, e.g. `gemini`)
+  tools/__init__.py          ToolRegistry: the Tools page, ruler locks, health checks
+  tools/builtin/*.py         real tool wrappers (ngspice, KLayout, checksums, ...)
+  server.py                  FastAPI app: REST API + static files
+  __main__.py                CLI: serve, run, order, status, sign, doctor
+web/                         the dashboard (static HTML/CSS/JS, no build step)
+tests/                       pytest suites, one file per module
+runs/                        (git-ignored) factory.sqlite and every order's folders
+```
+
+Python 3.12, standard library first. Allowed third-party packages: `fastapi`, `uvicorn`, `pytest`, `httpx`
+(already in `.venv`). Run everything with `.venv/bin/python`. No other dependency without the orchestrator.
+
+---------------------------------------------------------------------------------------------------
+
+## 3. Data: the six pages and the database
+
+### 3.1 Pages (blueprint `pages`)
+
+Every page item is an `Entry` (contracts.py): `(order_id, page, key, version)` is unique. A write whose value
+equals the latest version's value (canonical JSON: `json.dumps(v, sort_keys=True)`) does **not** create a new
+version. Keys:
+
+| Page | Keys | Written by | Rule enforced |
+|---|---|---|---|
+| orders | `order/form` (the person's order form); `<task>/<number name>`; `<task>/artifacts`; `<task>/signature`; `<task>/summary` | that task only (or person/factory) | A task writes only keys under its own id, and only to pages in its `writes` list |
+| tests | `<task>/open`, `<task>/hidden` (hidden=True), `<task>/case/<n>`; plus numbers a task posts with `page:"tests"` | checker (open/hidden), engine (cases) | Makers never receive hidden entries; the API redacts them |
+| library | `<block name>` → `{description, files, task, rung}` | a task that passes its test and lists `library` offers | The rung is the posting task's rung, never higher |
+| requests | `Q-<nn>` → `{kind, title, detail, from_task, status, lab_task}` | engine (from a maker's `requests`) | Each becomes a lab task; none goes to a person |
+| journal | `<task>/<sha1(text)[:10]>` → `{text, kind, count, try}` | engine | Same text → same key: duplicates merge (count += 1) |
+| tools | `<tool name>` → `{description, ruler, builders, status, path, sha256}` | factory (seed), tasks allowed by §7.2 | A ruler changes only through its builders or a council vote |
+
+### 3.2 SQLite (store.py) — file `runs/factory.sqlite`
+
+Tables (all JSON columns are TEXT holding JSON):
+
+```
+orders(id TEXT PRIMARY KEY, name TEXT, status TEXT, form JSON, settings JSON, created_at REAL, finished_at REAL, note TEXT)
+order_tasks(order_id TEXT, task_id TEXT, seq INTEGER, def JSON, dynamic INTEGER, PRIMARY KEY(order_id, task_id))
+task_states(order_id TEXT, task_id TEXT, state JSON, PRIMARY KEY(order_id, task_id))
+entries(id INTEGER PRIMARY KEY, order_id, page, key, version INTEGER, value JSON, author, rung, unit, attempt_id INTEGER,
+        inputs JSON, hidden INTEGER, created_at REAL, UNIQUE(order_id, page, key, version))
+attempts(id INTEGER PRIMARY KEY, order_id, task_id, try_n INTEGER, approach INTEGER, role, workdir, started_at REAL,
+         ended_at REAL, outcome, cost_usd REAL, summary)
+events(id INTEGER PRIMARY KEY, order_id, ts REAL, kind, task_id, loop, message, data JSON)
+council(id INTEGER PRIMARY KEY, order_id, task_id, created_at REAL, record JSON)
+settings(id INTEGER PRIMARY KEY CHECK (id = 1), data JSON)
+```
+
+`Store(path)` opens one connection with `check_same_thread=False`, `journal_mode=WAL`, and guards every call with a
+`threading.RLock`. API (all methods take/return contracts types or plain dicts):
+
+```
+create_order(order_id, name, form: dict, settings: dict, tasks: list[TaskDef]) -> None
+get_order(order_id) -> dict | None            # {"id","name","status","form","settings","created_at","finished_at","note"}
+list_orders() -> list[dict]                   # newest first
+update_order(order_id, **fields) -> None      # status, settings, finished_at, note
+next_order_number() -> int                    # 1 + number of orders
+order_tasks(order_id) -> list[TaskDef]        # in seq order (static first, then dynamic in creation order)
+add_order_task(order_id, task: TaskDef) -> None
+get_state(order_id, task_id) -> TaskState
+list_states(order_id) -> list[TaskState]
+save_state(state: TaskState) -> None          # sets updated_at
+put_entry(order_id, page, key, value, *, author, rung=None, unit=None, attempt_id=None, inputs=(), hidden=False)
+    -> tuple[Entry, bool]                     # (latest entry, True if a new version was written)
+latest(order_id, page, key) -> Entry | None
+history(order_id, page, key) -> list[Entry]   # oldest first
+entries(order_id, page, *, prefix=None, author=None, include_hidden=False, latest_only=True) -> list[Entry]
+start_attempt(Attempt) -> int ; finish_attempt(attempt_id, outcome, cost_usd, summary) -> None
+attempts(order_id, task_id=None) -> list[Attempt] ; get_attempt(attempt_id) -> Attempt | None
+add_event(Event) -> int ; events(order_id, after_id=0, limit=200) -> list[Event] ; last_event_id(order_id) -> int
+add_council(order_id, task_id, record: dict) -> int ; council(order_id, task_id=None) -> list[dict]  # each dict has "id","task_id","created_at" + record
+get_settings() -> dict | None ; put_settings(d: dict) -> None
+transaction() -> context manager             # BEGIN IMMEDIATE / COMMIT / ROLLBACK under the lock; nesting-safe
+```
+
+---------------------------------------------------------------------------------------------------
+
+## 4. The work graph (engine.py)
+
+`Engine(store: Store, blueprint: Blueprint, runs_dir: Path, settings: Settings)`. Every public method takes
+`self._lock` (an `RLock`) so loops, the supervisor and the server can call it from threads. Long work (agents,
+tests) never runs inside the lock.
+
+### 4.1 Status rule (the only place a status is decided) — `_derive(order_id, task_id)`
+
+```
+posted(t)        = state(t).result_version >= 1
+needs_on_pages   = all(posted(n) for n in def.needs)
+if state.status == ACTIVE (lease held):  stays ACTIVE
+elif not posted(t):  status = (PERSON if kind == 'person' else READY) if needs_on_pages else BLOCKED
+elif state.stale:    status = PERSON if kind == 'person' else READY
+else:                status = DONE
+```
+
+`refresh(order_id)` applies `_derive` to every task, expires leases (`lease_expires < now` and lease is a loop) and
+checks the finish line. It logs only transitions: blocked→ready `"{id} is ready: everything it needs is on the pages."`,
+→person `"{id} is waiting for a person."`. These sentences are the blueprint's (graph.js); reuse them verbatim.
+
+A task whose need is rerunning still has that need's last result on the pages, so its lock stays open.
+
+**Finish line:** every task posted, not stale, not active → order `finished`, `finished_at` set, event kind
+`finish` with message `blueprint.raw["meta"]["finished"]`.
+
+### 4.2 Ranking (`Graph` in blueprint.py)
+
+`Graph(tasks: list[TaskDef], stage_order: list[str], extra_uses: dict[str, list[str]] | None)` computes, exactly like
+`graph.js`:
+- `feeds[x]` = tasks that **need** x; `used_by[x]` = tasks that **use** x (static uses + extra_uses).
+- `step[x]` = 1 + max(step of its needs) (1 if none). For the static blueprint this must equal `data_derived.json["step"]`.
+- `remaining[x]` = max over f in feeds[x] of 1 + remaining[f] (0 if none).
+- `rank` = ids sorted by (−remaining, stage index, step, id).
+- `critical` = ids with step + remaining == max step.
+`ready_list(order_id)` = READY tasks in `rank` order.
+
+### 4.3 Claim, heartbeat, release, expiry
+
+- `claim(order_id, loop_id) -> str | None`: order must be `running`. `refresh` first. Take the first READY task in rank
+  order whose kind is `make`, `lab` or `outside` (never `person`). Set ACTIVE, `lease=loop_id`,
+  `lease_expires=now+ttl`, `step=CLAIM`, `progress=0.0`, `restart=False`. If `run_open` is False this is a new run:
+  `tries=1`, `run_open=True`, `last_outcome=None`. Record `claim_inputs` = current `result_version` of every task in
+  needs ∪ uses ∪ extra_uses. Event `"{loop} took {id} on a lease."` (kind `claim`).
+- `heartbeat(order_id, task_id, loop_id, step, progress=None) -> bool`: False if the task is not ACTIVE under this
+  lease (the loop must stop quietly). Else extend `lease_expires`, set step/progress.
+- `release(order_id, task_id, loop_id, reason)`: clear lease, `_derive`, event kind `lease`.
+- Expiry (in `refresh`): `"The lease on {id} ran out. Another loop will take it."` `run_open` stays True, so the next
+  claim continues the same run at the same try number.
+
+### 4.4 Reading inputs — `inputs_for(order_id, task_id) -> dict`
+
+Returns `{"versions": {dep: result_version}, "entries": [Entry...], "guessed": [dep...]}` where deps = needs ∪ uses ∪
+extra_uses. Entries = latest non-hidden entries authored by each dep on pages in the task's `reads` (plus `orders`
+always), the `order/form` entry, all `library` entries if `library` is in reads, `requests` entries if in reads,
+this task's own `journal` entries and its open `tests` entries. `guessed` = uses not yet posted (the task runs on an
+estimate for those, per its `guess` text).
+
+### 4.5 Posting — `post(order_id, task_id, loop_id, attempt_id, answer: dict, used_versions: dict, outputs_dir: Path | None)`
+
+`answer` follows `MAKER_SCHEMA`. Under one transaction:
+1. Lease must be held, else raise `LeaseLost`.
+2. Numbers → `put_entry(page=n.get("page","orders"), key=f"{task}/{name}", rung=n.get("rung", def.rung) …)`.
+   A page not in `def.writes` is refused (skip it and log kind `error`). Provenance `inputs` = list of
+   `{"page","key","version"}` of every entry `inputs_for` returned.
+3. `summary` → `orders` key `{task}/summary`.
+4. Artifacts: copy each listed file (path relative to the approach folder, must stay inside it) to
+   `runs/<order>/pages/<task>/v<next>/...`; entry `{task}/artifacts` = `{"files":[{"path": rel to runs/<order>,
+   "sha256", "bytes"}]}`.
+5. Library offers → `library` page (§3.1). Requests → `open_request` (§4.8). Tools → §7.2. Journal findings →
+   journal entries.
+6. `changed` = any entry above got a new version (journal excluded), or the task had never posted.
+   If changed: `result_version += 1`.
+7. State: ACTIVE→ (derive) DONE, lease cleared, `progress=None`, `step=DONE`, `run_open=False`,
+   `last_outcome='pass'`, `inputs=used_versions`, `stale=False`, `restart=False`.
+   If `used_versions` differs from the deps' current versions (an input moved while it ran) → `stale=True`
+   (it goes straight back to the ready list).
+8. Event kind `pass`: `"{id} passed its test ({oracles joined by ', '})."` with
+   `data={"to": feeds ∪ used_by}` (the UI draws the transient arrows).
+9. If `result_version` went up → `_propagate(task)` (§4.6), then `refresh`.
+
+### 4.6 Staleness (P3, P6) — `_propagate(order_id, task_id)`
+
+For every dependent `d` in feeds ∪ used_by ∪ (tasks whose extra_uses contain it):
+- if `d` is ACTIVE and `d.claim_inputs.get(task_id, 0) < new version` → `d.restart=True`,
+  event kind `stale`: `"{task} landed. {d} reruns on the real numbers."`
+- elif `d` has posted and `d.inputs.get(task_id, 0) < new version` → `d.stale=True`,
+  event `"{task} moved. {d} reruns on the real numbers."` (a person task: its signature must be given again).
+
+### 4.7 Failing a try, spend, the council
+
+- `add_spend(order_id, task_id, usd)`.
+- `fail_try(order_id, task_id, loop_id, case: str, attempt_id) -> str`:
+  journal entry (kind `case`) with the case; tests entry `{task}/case/<n>` = `{"case": case, "try": tries}`;
+  event kind `fail`: `"{id} failed its test on try {n}. The case that broke it goes to the journal and becomes a test."`;
+  `tries += 1`, `last_outcome='fail'`. Return `'council'` if `tries > max_tries` or `spent_usd >= cap_usd`, else `'retry'`.
+- `apply_council(order_id, task_id, decision: dict)` with `decision["choice"]` in `COUNCIL_CAP_OPTIONS`:
+  `more budget` → `cap_usd *= 2`, `max_tries += 2`; `another approach` / `the fallback` → `max_tries += 2`,
+  `approach_hint = decision["argument"]`; `park the order` → order `parked`, note = argument, release the lease.
+  Also `reopen`: every task id listed is marked stale (if posted). Store the record (`add_council`), journal the
+  tripwire, event kind `council`.
+
+### 4.8 Requests become lab tasks — `open_request(order_id, from_task, kind, title, detail) -> str`
+
+Dedupe on `title.strip().lower()`. New key `Q-<nn>` = one more than the highest Q number among the blueprint's `req`
+ids and existing requests (the blueprint uses Q-01 … Q-23). Create a dynamic `TaskDef`:
+`id=f"lab-q{nn}"`, `name=f"Lab: {title}"`, `stage`/`lane` = the requester's, `flow` = requester's flow,
+`kind="lab"`, `needs=("sign-access",)` if that task exists, `uses=("pick-process",)` if it exists,
+`rung` = "spice" for blocks else the requester's rung, `oracle=("inside a band","judgment")`, `makes=detail`,
+`test=f"A checker from another model family confirms the {kind} does what the request asks: {detail}"`,
+`reads=("requests","journal","library","tools")`, `writes=("library","journal")` (+ `"tools"` for a tool),
+`req=(key,)`, `dynamic=True`. Add it to the order, add its id to the requester's `extra_uses` (so the requester
+reruns when the lab lands), seed its TaskState, event kind `request`: `"{from_task} asked for {title}. It becomes {lab id}."`.
+A lab task's own requests are recorded on the page but create no further lab task (stops runaway growth).
+
+### 4.9 People (P8)
+
+- `place_order(form: dict) -> str`: id `order-<n>`, name from the form, tasks = blueprint tasks (copied), settings =
+  current global settings, every TaskState seeded (`cap_usd`, `max_tries` from settings), `order/form` entry
+  (author `person`), Tools page seeded from `ToolRegistry.seed_entries()`, requests page seeded with the blueprint's
+  `req` ids as `{"status":"planned","tasks":[…]}`. Status `running` if `settings.autostart` else `paused`.
+  Event kind `order`: `"Order {n} placed: {model}. Every task waits for its needs, and tasks with none are ready."`
+- `sign(order_id, task_id, signer: str, note: str = "")`: allowed only for kind `person` in status PERSON, else
+  `ValueError` with a plain sentence. Before signing, every need must be DONE (not stale, not active), else
+  `ValueError("{need} is rerunning. Sign once it posts again.")` — this is sign-tapeout's own test: the signature
+  covers the files the predictions were made on. Writes `{task}/signature` =
+  `{"signer","note","signed_at","covers":{need: result_version}}`, then the same as a post (result_version += 1,
+  inputs = covers, DONE, propagate). Event kind `sign`: for `sign-access` →
+  `"sign-access was signed by a person. The process kits and tool licences arrive."`, for `sign-tapeout` →
+  `"sign-tapeout was signed by a person. The predictions and GDSII files it covers are locked."`, else
+  `"{id} was signed by a person."`.
+- `set_order_status(order_id, status, note="")`: start/pause/resume/park by a person.
+
+### 4.10 Outside (the foundry)
+
+- `foundry_wait(order_id, task_id, loop_id)`: lease becomes `FOUNDRY_LEASE`, no expiry, `step=FOUNDRY`; the loop is free.
+- `foundry_result(order_id, task_id, accepted: bool, report: str)`:
+  accepted → post `{accepted: true, report}` as the task's numbers (event `"The foundry accepted the files."`);
+  rejected → release, journal + `tests` entry `finish-gdsii/case/<n>` = the report, mark `finish-gdsii` stale
+  (`"The foundry rejected the files. finish-gdsii reopens with the foundry's report as a new test."`).
+
+### 4.11 For the UI — `snapshot(order_id, after_event: int = 0) -> dict`
+
+```
+{"order": {id,name,status,note,created_at,finished_at,form},
+ "counts": {"done","active","ready","blocked","person"},
+ "tasks": {id: {"status","step","tries","progress","lease","stale","restart","result_version","spent_usd","cap_usd",
+                "last_outcome","failed": last_outcome == "fail","dynamic","note"}},
+ "ready": [ranked ids], "leases": [{"loop","task","step","progress","since"}],
+ "waiting": [{"task","kind": "sign"|"foundry","label"}],
+ "events": [Event dicts with id > after_event, at most 200], "last_event": int,
+ "spent_usd": float, "p5_ok": bool, "finished": bool, "running": bool}
+```
+Also `order_spec(order_id) -> dict`: the blueprint JSON with `tasks` replaced by the order's task list, each task
+dict carrying the blueprint's runtime fields `state` (status), `tries`, `progress`, `lease` so `graph.js` renders it
+natively.
+
+---------------------------------------------------------------------------------------------------
+
+## 5. One task's loop (taskloop.py)
+
+`TaskLoop(engine, tools: ToolRegistry, foundry: Foundry, runs_dir, backend_factory=make_backend)`.
+`run(order_id, task_id, loop_id) -> None` never raises: on any exception it logs kind `error` and releases the lease.
+Every step calls `engine.heartbeat(...)`; if it returns False, stop at once. While an agent runs, a background
+thread heartbeats every `settings.heartbeat_s`.
+
+```
+settings = the order's settings; maker = make_backend(settings.maker); checker = make_backend(settings.checker)
+if kind == 'outside': run_outside(); return
+while True:
+  n = state.tries
+  READ:      info = engine.inputs_for(...); folder runs/<order>/tasks/<task>/try-<n>/
+             write inputs/ (§5.1); tools/ = tools.materialize(...)
+  TESTFIRST: tests = ensure_tests(): if this run has no tests yet (keys <task>/open and <task>/hidden written after
+             the run started) → checker call (role 'checker', TESTWRITER_SCHEMA) in checker/<task>/try-<n>/ ;
+             collect tests/open/*.py and tests/hidden/*.py; store as entries {"description","files":{name:text}}
+             (hidden=True, value also holds the canary); a missing open or hidden file = checker error → retry once,
+             then fail_try with that case.
+  MAKE:      for a in range(settings.approaches): folder approach-<a>/ with copies of inputs/, tools/, tests/open/
+             and cases/ (journal cases); maker call (role 'maker', MAKER_SCHEMA, max_budget_usd = cap − spent,
+             meta {try, approach, kind, guessed, approach_hint}) — approaches run in parallel threads.
+             Canary scan: any hidden canary of this order in the folder or transcript → outcome 'void', journal
+             "P5 breach", that approach counts as failed.
+             add_spend for every call.
+  if state.restart: engine clears restart (re-claim inputs); continue  (a rerun on the real numbers, not a failed try)
+  TEST:      for each approach with ok=True: outcome = testrun.run_tests(open files + cases + hidden files, ...)
+             if passed and 'judgment' in oracle: red team (checker backend, role 'redteam', VERDICT_SCHEMA)
+             if the answer has decision_needed: council.decide(...) then one more maker call with the decision,
+             then test again.
+  POST:      first approach that passed (lowest approach index) → engine.post(...) ; return
+  else:      case = first failing approach's case → engine.fail_try(...)
+             'retry' → continue (new try folder = fresh context)
+             'council' → decision = council.decide(question about the spend cap, COUNCIL_CAP_OPTIONS)
+                         engine.apply_council(...); if parked: return; continue
+```
+
+### 5.1 The maker's folder
+
+```
+approach-<a>/
+  TASK.md            the prompt (also passed to the agent)
+  inputs/            order.json, <dep>.json for every dep ({"task","result_version","numbers":{name:{value,unit,rung,note}},
+                     "summary","artifacts":[paths under inputs/<dep>/]}), inputs/<dep>/<files> (read-only copies),
+                     library.json, requests.json, journal.json
+  tools/             current tool scripts + tools.json ({name: {description, ruler, status, path}})
+  tests/open/        the open part of the test (read-only)
+  cases/             cases.json: every case that broke an earlier try (each is also an open test)
+  outputs/           the maker writes here
+```
+
+### 5.2 Running a test (testrun.py)
+
+`run_tests(parts: list[tuple[str, dict[str,str]]], approach_dir: Path, answer: dict, timeout_s: float) -> TestOutcome`
+where each part is `(part_name, {filename: text})`, part_name in `open`, `case`, `hidden`. For each part, copy
+`outputs/`, `inputs/` and `tools/` of the approach into a fresh temp folder, write `result.json` (= answer) and the
+part's files, run every `test_*.py` (sorted) with `sys.executable`, `cwd` = the temp folder, env
+`FACTORY_OUTPUTS`, `FACTORY_INPUTS`, `FACTORY_TOOLS`, `FACTORY_RESULT`, timeout. Pass = exit code 0 **and** (if the
+last stdout line is a JSON object with "pass") that value is true. Metrics = merged "metrics" objects. Case = the
+first failing file's "case", or its last 20 output lines. Before running, `ToolRegistry.verify_rulers(tools_dir)`
+must return [] (a ruler changed → the test fails with case "A ruler was changed: …").
+Hidden parts run in a temp folder that is deleted afterwards and are never copied into an approach folder.
+
+### 5.3 Outside task (`run_outside`)
+
+Bundle `runs/<order>/tasks/<task>/bundle/`: every artifact of the task's needs' needs chain that `finish-gdsii`
+posted, plus `manifest.json` (`{path: sha256}`) and the signature. `foundry.submit(order_id, bundle_dir)` returns
+`{"status": "accepted"|"rejected"|"pending", "report"}`. accepted/rejected → `engine.foundry_result`; pending →
+`engine.foundry_wait` (a person records the foundry's answer later through the UI).
+
+---------------------------------------------------------------------------------------------------
+
+## 6. Agents (backends/, prompts.py, council.py)
+
+### 6.1 Backends — `make_backend(cfg: AgentConfig, settings: Settings) -> AgentBackend`
+
+- **dryrun** (`DryRunBackend`, family from cfg). No model call. Deterministic from
+  `(settings.dryrun_seed, order_id, task_id, role, try, approach)` using `random.Random(hash string)`.
+  - maker: sleeps `duration × (1 ± jitter) × settings.dryrun_speed` seconds (blueprint `sim.duration[kind]`,
+    `sim.jitter`), calling `on_event` a few times; fails (writes `outputs/dryrun.json` with `{"ok": false}`) with
+    probability `sim.fail[kind]` only while `try < sim.maxTries`; else ok. Returns MAKER_SCHEMA data with numbers
+    `dryrun_ok` (1/0) and `estimate` (a seeded float, rung = the task's rung), `summary`, one artifact
+    `outputs/dryrun.json`. With probability `settings.dryrun_request_rate` (never for lab tasks) it adds one request.
+  - checker: writes `tests/open/test_open.py` and `tests/hidden/test_hidden.py` into the workdir; both read
+    `result.json` and pass iff the number `dryrun_ok` equals 1; the hidden file contains `meta["canary"]` in a comment.
+  - redteam: `{"pass": true, "findings": [], "case": ""}`. council: seeded choice among the options, ranking, vote.
+- **claude-code** (`ClaudeCodeBackend`): runs the local Claude Code CLI under the user's Claude login (no API key),
+  like `~/ai-circuit-harness/harness/llm.py`. Command (cwd = workdir, prompt on stdin):
+  `claude -p --output-format stream-json --verbose --model <model> --json-schema <schema json>
+   --permission-mode bypassPermissions --tools Bash,Read,Write,Edit,Glob,Grep --safe-mode --no-session-persistence
+   [--max-budget-usd X] [--effort E]`. Executable from `$CLAUDE_CODE_BIN` or `claude`. Every stream line goes to
+  `<workdir>/transcript.jsonl`; short readable lines (tool names + first 120 chars) go to `on_event`. The final
+  `{"type":"result"}` line gives `structured_output`, `total_cost_usd`, `is_error`, `subtype`. Timeout → kill the
+  process group, `ok=False`. Council and red-team calls may use `--tools ""` (answer only).
+- **command** (`CommandBackend`): argv template from `cfg.command` with `{prompt_file}`, `{workdir}`, `{model}`,
+  `{schema_file}`; cwd = workdir; parses the last JSON object in stdout as `data`. For another model family's CLI.
+
+### 6.2 Prompts (prompts.py) — plain functions returning strings
+
+`maker_prompt(task, order, info, tools_index, cases, approach, approach_hint)`,
+`checker_prompt(task, order, info, cases, canary)`, `redteam_prompt(task, order, answer)`,
+`council_answer_prompt(question, options, context)`, `council_rank_prompt(question, answers_by_label)`,
+`council_vote_prompt(question, options, answers_by_label, rankings)`.
+Each states: the order; the task card (id, name, stage, lane, flow step names, makes, test, rung text, oracle
+texts, tools, guess text when inputs are guessed, redo); the folder layout (§5.1); the rules (stay in the folder;
+never look for the hidden test; never change tests/ or tools/ rulers; write outputs under outputs/; ask for what is
+missing through `requests`; put undecidable choices in `decision_needed`); and the answer schema. Text from the
+blueprint is quoted, not paraphrased.
+
+### 6.3 Council (council.py) — blueprint `council`
+
+`Council(store, runs_dir).decide(order_id, task_id, question, options, context, seats: list[AgentConfig], settings)
+-> dict`. Uses an odd number of seats (drop the last if even). 1) each seat answers alone (parallel threads);
+2) answers get labels A, B, C… in a shuffled order and each seat ranks the others' answers without knowing who wrote
+them; 3) each seat votes. Decision = most votes; ties broken by total rank points (Borda) of the answers backing each
+choice. Tripwire = the best-ranked argument among the losing choices. Record:
+`{"question","options","answers":[{label,seat,choice,argument}],"rankings","votes","choice","argument","tripwire","reopen"}`
+stored with `store.add_council`, returned with `"choice"`, `"argument"` (the winning side's best argument) and
+`"reopen"` (union of the winners' reopen lists).
+
+---------------------------------------------------------------------------------------------------
+
+## 7. Tools (tools/)
+
+### 7.1 Registry — `ToolRegistry(blueprint, builtin_dir=factory/tools/builtin)`
+
+- `names()` = every tool named in any task's `tools` (40 in the blueprint).
+- `is_ruler(name)` = not in `blueprint.raw["makerTools"]`. `builders(name)` = tasks that list the tool **and** write
+  `tools` explicitly (e.g. `physics-budget`, `flow-check`).
+- `seed_entries() -> list[dict]`: per tool `{name, description, ruler, builders, status: "ready"|"missing", path, sha256}`.
+  A tool is ready when `builtin/<name with - → _>.py` exists.
+- `materialize(order_id, store, dest: Path, names) -> dict`: copy each tool's current file (the tools page's latest
+  `path`, else the builtin) into `dest/`, write `dest/tools.json`.
+- `verify_rulers(dest) -> list[str]`: sha256 of each ruler file in dest vs the tools page; mismatches listed.
+- `health() -> dict`: which external programs and process kits exist: `ngspice`, `klayout`, `magic`, `netgen`,
+  `claude`, `gemini`, and PDKs (`$PDK_ROOT`, `~/.volare/sky130A`, `~/pdk/IHP-Open-PDK/ihp-sg13g2`).
+
+### 7.2 Who may change a tool
+
+A task's answer may list tools it built or changed. Accept only if the tool is in the task's `tools`, the task's
+`writes` includes `tools`, and the tool is not a ruler or the task is one of its builders. Accepted → copy the file to
+`runs/<order>/pages/tools/<name>/v<k>/`, tools entry new version, `status: "ready"`. Refused → event kind `error`
+`"{task} tried to change the ruler {tool}. Rulers change only by council vote."`
+
+### 7.3 Built-in tools (each a CLI: `python <file> --help`, JSON on stdout)
+
+Real, working wrappers (skip cleanly with a JSON error when the program is missing):
+`run_corners.py` (ngspice batch over corners/temps, parse `.meas` results), `check_settling.py` (ngspice transient
+settling time), `check_rules.py` (KLayout DRC batch with a given deck; count violations from the report),
+`xor_layout.py` (KLayout XOR of two GDS files; count differences), `extract_wiring.py` (KLayout LVS/extraction deck
+runner), `precheck_gds.py` (checksums + layer map sanity + DRC deck), `compare_checksum.py`,
+`compare_to_reference.py` (JSON/NPZ arrays: exact or within a tolerance), `seal_tests.py` (seeded open/hidden split),
+`read_pdk.py` (summarise a PDK folder: models, decks, layer map), `score_hidden_set.py` (scorecard harness: agreement,
+flips, divergence from two result files). Every other blueprint tool starts `missing`: a maker builds the maker
+tools during a run; a missing ruler is requested (→ lab task).
+
+---------------------------------------------------------------------------------------------------
+
+## 8. Loops and the server
+
+### 8.1 loops.py
+
+`LoopPool(engine, taskloop, size)` with `start()`, `stop()`, `resize(n)`, `status() -> list[dict]`. Loop ids
+`loop-01` … (the blueprint's names). Each loop thread: round-robin over running orders, `engine.claim`; if a task
+comes back, `taskloop.run(...)`; else sleep 0.2 s. `Supervisor(engine, interval=1.0)` calls `engine.refresh` for
+every running or paused order. `stop()` sets a flag and joins (agents finish their current call or time out).
+
+### 8.2 server.py (FastAPI) — `create_app(runs_dir: Path | None = None, start_loops: bool = True) -> FastAPI`
+
+```
+GET  /api/health                          ToolRegistry.health() + {"ok": true}
+GET  /api/blueprint                       data.json
+GET  /api/settings                        Settings + {"p5_ok"}
+PUT  /api/settings                        partial dict merged and saved; pool resized
+POST /api/settings/preset/{dryrun|live}   contracts.LIVE_PRESET or Settings() defaults
+GET  /api/orders                          [{id,name,status,created_at,counts,tasks}]
+POST /api/orders                          order form → {"id"}
+GET  /api/orders/{oid}                    order + counts + spent + settings
+POST /api/orders/{oid}/{start|pause|resume}
+GET  /api/orders/{oid}/spec               engine.order_spec
+GET  /api/orders/{oid}/snapshot?after=N   engine.snapshot
+GET  /api/orders/{oid}/tasks              [{def, state}]
+GET  /api/orders/{oid}/tasks/{tid}        {def, state, attempts, entries (authored, latest), tests (hidden redacted),
+                                           journal, council, inputs (provenance of the last post)}
+GET  /api/orders/{oid}/attempts/{aid}/transcript?tail=200   text
+GET  /api/orders/{oid}/pages/{page}?prefix=&versions=0       entries (hidden redacted)
+GET  /api/orders/{oid}/pages/{page}/history?key=K
+GET  /api/orders/{oid}/files/{path}       only under runs/<oid>/pages/ (no "..", no hidden tests)
+POST /api/orders/{oid}/sign/{tid}         {"signer","note"} → 200, or 409 {"detail": plain sentence}
+POST /api/orders/{oid}/foundry            {"accepted": bool, "report": str}
+GET  /api/orders/{oid}/council
+GET  /api/loops
+/            → web/index.html (static /web)     /blueprint/ → parallel/index.html
+/blueprint-src/<file> → parallel/src/<file>    /live/graph.html → web/graph.html
+```
+
+### 8.3 CLI (`python -m factory …`)
+
+`serve [--host 127.0.0.1] [--port 8765] [--runs DIR]`, `order [--preset order1|pilot] [--live]`,
+`run ORDER [--auto-sign] [--timeout S]` (headless; loops until finished), `status ORDER`, `sign ORDER TASK --as NAME`,
+`foundry ORDER --accept|--reject --report TEXT`, `doctor` (health + P5 check + whether `claude -p` answers).
+
+---------------------------------------------------------------------------------------------------
+
+## 9. The dashboard (web/)
+
+### 9.1 Goals
+Simple and calm, in the blueprint's look (reuse its CSS variables, fonts, colours, status colours). Plain words; the
+user is learning chip design, so every badge has a one-line explanation on hover. No build step, no frameworks.
+
+### 9.2 Screens (`web/index.html`, `web/app.js`, `web/app.css`)
+- **Top bar:** factory name, order picker, Start/Pause, counts (done · active · ready · blocked · needs a person),
+  mode badge (Dry run / Live: Claude Code), P5 warning badge when the checker shares the maker's family,
+  a "Needs you" button when a signature or foundry answer waits.
+- **Overview:** order card (model, targets, status, spent), four stage progress bars (tasks done / total per stage),
+  the ten loops with their current task and step, the "needs a person" panel with Sign buttons (confirm dialog that
+  names what is being signed), the latest events, a finish banner with `meta.finished`.
+- **Work graph:** an iframe of `/live/graph.html?order=<id>` (§9.3).
+- **Tasks:** a table (id, name, stage, status, step, tries, rung, spent/cap) with filters; clicking a row opens a
+  drawer: the task card from the blueprint, the live loop step on a strip (locked → … → unlock), attempts with
+  transcript tails, numbers posted (with rung badge and provenance), tests (open description; hidden shown as
+  "sealed"), journal cases, council records.
+- **Pages:** six sub-tabs; a table of entries (key, version, value preview, rung, author, time) with a search box and
+  a history view per key.
+- **Council:** decisions with answers, blind rankings, votes and the tripwire.
+- **Settings:** mode presets (Dry run / Live), pool size, approaches, max tries, spend cap, maker / checker / council
+  backends and models, foundry adapter; a health checklist (ngspice, KLayout, Magic, Netgen, Claude Code, Gemini,
+  process kits).
+- **New order** dialog: presets "Order 1 — Llama 3.1 8B at 20,000 tokens/s" (the blueprint's example) and
+  "Pilot — a tiny model on an open process kit (IHP SG13G2)"; fields: name, model, targets (tokens/s, context
+  length, users per chip, tokens/J, accuracy floors), give-up-first order, budget, process candidates, adapters
+  allowed (yes/no), notes.
+- **Blueprint** link → `/blueprint/`.
+Polling: `GET …/snapshot?after=<last_event>` every 1 s while visible.
+
+### 9.3 Live work graph — reuse the blueprint's own `graph.js`
+`web/graph.html` loads `/blueprint-src/graph.css` and `/blueprint-src/graph.js` after defining `window.PF =
+{spec, views: {}, esc, live}` where `spec = GET /api/orders/{id}/spec` and `live = {sign(id), play(), pause(),
+open(id)}` calling the API (open posts a message to the parent page to open the task drawer). It includes the CSS
+variables and base rules graph.css relies on (copied from `parallel/src/shell.html`'s `<style>`). Then
+`PF.views.graph.init(root); PF.views.graph.show()`, and every second `PF.graph.apply(snapshot)`. When the task count
+changes (a lab task was added) the iframe reloads.
+**graph.js patch (backward compatible):** when `PF.live` is absent, behaviour is byte-for-byte the same as today.
+When present: build the run from `spec` task states (`freshRun('snapshot')` already does) but never advance the local
+simulation (`tick` animates only); `PF.graph.apply({tasks, events, finished, running})` copies status, tries,
+progress, lease and failed into `S.rt`, sets the blueprint's animations on changes (→ready 'open', →done 'pass',
+tries up 'fail', restart/stale 'gold'), appends event messages to the log, then repaints; `sign(id)` calls
+`PF.live.sign(id)`; play/pause call `PF.live.play/pause`; the speed and reset controls are hidden; the task record
+panel gets an "Open details" button calling `PF.live.open(id)`.
+
+---------------------------------------------------------------------------------------------------
+
+## 10. Tests and acceptance
+
+Each module ships `tests/test_<module>.py`; `.venv/bin/python -m pytest -q` must pass with no network and no model
+calls. Live checks run only when `FACTORY_LIVE_TEST=1`.
+
+Acceptance (the Sonnet checker verifies these):
+1. The 65 blueprint tasks load from data.json; `Graph.step` equals `data_derived.json`; 13 steps; ranking matches graph.js.
+2. A fresh order: the 7 tasks with no needs are ready, everything else blocked; nothing is active until loops run.
+3. A dry-run order run headlessly with `--auto-sign` finishes all tasks (dynamic lab tasks included) and ends with
+   `meta.finished`; at least one failed try went to the journal and became a test; at least one stale rerun happened.
+4. Leases: a killed loop's lease runs out and another loop finishes the task.
+5. P5: makers never receive hidden tests (folders and prompts checked); a planted canary voids an attempt; a ruler
+   whose file changed fails the test.
+6. Only sign-access and sign-tapeout wait for a person; signing sign-tapeout while predict-lock is stale is refused.
+7. A request becomes a lab task in the requester's lane; the requester reruns when the lab lands.
+8. The council at the spend cap applies each of its four choices correctly.
+9. Rejection by the foundry reopens finish-gdsii with the report as a new test.
+10. The dashboard works end to end against `python -m factory serve` in dry-run mode: place an order, watch the
+    graph move, sign both signatures, see the finish banner. The blueprint page `parallel/index.html` still works.
+
+## 11. How builders work
+
+- Own only the files in your assignment. Read DESIGN.md, `factory/contracts.py` and the blueprint first.
+- Write tests with your code; run `.venv/bin/python -m pytest -q tests/test_<yours>.py` until green.
+- Plain, short docstrings; no speculative features; no new dependencies.
+- UI and log text: short plain sentences in the blueprint's voice.
+- Finish with a report: files written, tests run and their result, any deviation from this design and why,
+  and anything another module must know.
