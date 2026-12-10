@@ -4,7 +4,7 @@ import time
 import pytest
 
 from factory.blueprint import Blueprint
-from factory.contracts import FOUNDRY_LEASE, Settings, Status, Step
+from factory.contracts import FOUNDRY_LEASE, Attempt, Settings, Status, Step
 from factory.engine import Engine, LeaseLost
 from factory.store import Store
 
@@ -299,6 +299,35 @@ def test_spend_over_the_cap_goes_to_the_council(eng):
     assert eng.fail_try(oid, tid, "loop-01", "too dear", None) == "council"
 
 
+def test_add_spend_never_raises_for_a_valid_task_without_a_lease(eng):
+    oid = new_order(eng)
+    # every task of the order, whatever its status: ready, blocked, person, unclaimed
+    for tid in eng.task_defs(oid):
+        eng.add_spend(oid, tid, 0.1)
+    assert eng.spent(oid) == pytest.approx(0.1 * 65)
+
+    # a leased task, then the lease goes back: spend still lands
+    take(eng, oid, "trace-ops")
+    eng.add_spend(oid, "trace-ops", 0.25)
+    eng.release(oid, "trace-ops", "loop-01", "")
+    eng.add_spend(oid, "trace-ops", 0.5)
+    assert eng.state(oid, "trace-ops").spent_usd == pytest.approx(0.1 + 0.25 + 0.5)
+
+    # a finished task (a council or checker call can finish after the post)
+    work(eng, oid)
+    eng.add_spend(oid, "trace-ops", 1.0)
+    assert eng.state(oid, "trace-ops").status is Status.DONE
+    assert eng.state(oid, "trace-ops").spent_usd == pytest.approx(0.1 + 0.25 + 0.5 + 1.0)
+
+
+def test_add_spend_on_a_dynamic_lab_task(eng):
+    oid = new_order(eng)
+    key = eng.open_request(oid, "set-targets", "block", "Need a bias block", "A bias stage.")
+    lab = f"lab-q{key[2:].lstrip('0')}"
+    eng.add_spend(oid, lab, 0.3)
+    assert eng.state(oid, lab).spent_usd == pytest.approx(0.3)
+
+
 def test_journal_same_text_merges(eng):
     oid = new_order(eng)
     eng.journal(oid, "trace-ops", "the same finding")
@@ -336,11 +365,63 @@ def test_apply_council_reopen_marks_posted_task_stale(eng):
     assert st.stale and st.status is Status.READY
 
 
+def test_apply_council_no_quorum_parks_with_the_argument_as_note(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    eng.apply_council(oid, "trace-ops", {"choice": None, "argument": "Two seats were silent."})
+    assert order_status(eng, oid) == "parked"
+    assert eng.store.get_order(oid)["note"] == "Two seats were silent."
+    st = eng.state(oid, "trace-ops")
+    assert st.lease is None and st.lease_expires is None and st.status is Status.READY
+    assert eng.claim(oid, "loop-02") is None   # a parked order claims nothing
+    rec = eng.store.council(oid, "trace-ops")[-1]
+    assert rec["choice"] is None and rec["argument"] == "Two seats were silent."
+    assert any(e.value["text"] == "Two seats were silent." and e.value["kind"] == "council"
+               for e in eng.store.entries(oid, "journal", author="trace-ops"))
+    events = [e for e in eng.store.events(oid, limit=100000) if e.kind == "council"]
+    assert events[-1].task_id == "trace-ops"
+    assert events[-1].message == ("The council could not reach a quorum on trace-ops. "
+                                  "The order is parked until a person resumes it.")
+
+
+def test_apply_council_no_quorum_default_note_and_no_lease_needed(eng):
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": None})
+    assert order_status(eng, oid) == "parked"
+    assert eng.store.get_order(oid)["note"] == "The council could not reach a quorum."
+    assert eng.state(oid, "trace-ops").lease is None
+
+
+def test_apply_council_no_quorum_still_rejects_unknown_choice(eng):
+    oid = new_order(eng)
+    with pytest.raises(ValueError):
+        eng.apply_council(oid, "trace-ops", {"choice": "guess"})
+    assert order_status(eng, oid) == "running"
+
+
 def test_apply_council_park_parks_the_order(eng):
     oid = new_order(eng)
     eng.apply_council(oid, "trace-ops", {"choice": "park the order", "argument": "needs a person"})
     assert order_status(eng, oid) == "parked"
     assert eng.claim(oid, "loop-01") is None
+
+
+def test_foundry_attempts_counts_only_this_orders_foundry_submissions(eng):
+    oid = new_order(eng)
+    other = new_order(eng)
+    assert eng.foundry_attempts(oid) == 0
+    eng.store.start_attempt(Attempt(order_id=oid, task_id="foundry-accept", try_n=1, approach=0,
+                                    role="foundry", workdir="/w/1"))
+    eng.store.start_attempt(Attempt(order_id=oid, task_id="trace-ops", try_n=1, approach=0,
+                                    role="maker", workdir="/w/2"))
+    eng.store.start_attempt(Attempt(order_id=other, task_id="foundry-accept", try_n=1, approach=0,
+                                    role="foundry", workdir="/w/3"))
+    assert eng.foundry_attempts(oid) == 1
+    eng.store.start_attempt(Attempt(order_id=oid, task_id="foundry-accept", try_n=2, approach=0,
+                                    role="foundry", workdir="/w/4"))
+    assert eng.foundry_attempts(oid) == 2
+    assert eng.foundry_attempts(other) == 1
+    assert 1 + eng.foundry_attempts(oid) == 3   # the submission number for the next attempt
 
 
 # ───────────────────────── 10. requests become lab tasks ─────────────────────────

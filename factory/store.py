@@ -323,11 +323,16 @@ class Store:
     def put_entry(self, order_id: str, page: str, key: str, value, *, author: str,
                   rung: str | None = None, unit: str | None = None, attempt_id: int | None = None,
                   inputs=(), hidden: bool = False) -> tuple[Entry, bool]:
-        """Write a new version unless the value equals the latest version's value (rung/unit/inputs are not compared)."""
+        """Write a new version unless the value, rung and unit all equal the latest version's (DESIGN §3.1).
+
+        The same value re-proven at a higher rung is a new version carrying the new rung. inputs, attempt and
+        hidden do not decide whether a version is new. Hidden versions count here: versions never reuse a number.
+        """
         new_json = _dump(value)
         with self.transaction():
             latest = self._latest_row(order_id, page, key)
-            if latest is not None and latest["value"] == new_json:
+            if (latest is not None and latest["value"] == new_json
+                    and latest["rung"] == rung and latest["unit"] == unit):
                 return _entry(latest), False
             version = 1 if latest is None else latest["version"] + 1
             now = time.time()
@@ -346,16 +351,22 @@ class Store:
             "SELECT * FROM entries WHERE order_id = ? AND page = ? AND key = ? ORDER BY version DESC LIMIT 1",
             (order_id, page, key)).fetchone()
 
-    def latest(self, order_id: str, page: str, key: str) -> Entry | None:
+    def latest(self, order_id: str, page: str, key: str, include_hidden: bool = False) -> Entry | None:
+        """The newest version. None if there is none, or if it is hidden and include_hidden is False."""
         with self._lock:
             r = self._latest_row(order_id, page, key)
-            return _entry(r) if r else None
+            if r is None or (r["hidden"] and not include_hidden):
+                return None
+            return _entry(r)
 
-    def history(self, order_id: str, page: str, key: str) -> list[Entry]:
+    def history(self, order_id: str, page: str, key: str, include_hidden: bool = False) -> list[Entry]:
+        """Every version, oldest first. Hidden versions are left out unless include_hidden is True."""
+        sql = "SELECT * FROM entries WHERE order_id = ? AND page = ? AND key = ?"
+        if not include_hidden:
+            sql += " AND hidden = 0"
+        sql += " ORDER BY version"
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM entries WHERE order_id = ? AND page = ? AND key = ? ORDER BY version",
-                (order_id, page, key)).fetchall()
+            rows = self._conn.execute(sql, (order_id, page, key)).fetchall()
             return [_entry(r) for r in rows]
 
     def entries(self, order_id: str, page: str, *, prefix: str | None = None, author: str | None = None,

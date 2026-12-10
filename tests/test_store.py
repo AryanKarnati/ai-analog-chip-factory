@@ -120,7 +120,7 @@ def test_put_entry_versions(store):
     e1, new1 = store.put_entry("o1", "orders", "a/tokens", 10, author="a", rung="model", unit="tok/s")
     assert new1 is True and e1.version == 1 and e1.value == 10
 
-    same, new2 = store.put_entry("o1", "orders", "a/tokens", 10, author="a", rung="spice")
+    same, new2 = store.put_entry("o1", "orders", "a/tokens", 10, author="a", rung="model", unit="tok/s")
     assert new2 is False
     assert same.version == 1
     assert len(store.history("o1", "orders", "a/tokens")) == 1
@@ -134,6 +134,72 @@ def test_put_entry_versions(store):
     assert [h.value for h in hist] == [10, 12]
     assert store.latest("o1", "orders", "a/tokens").version == 2
     assert store.latest("o1", "orders", "none") is None
+
+
+def test_same_value_at_a_higher_rung_is_a_new_version(store):
+    new_order(store)
+    store.put_entry("o1", "orders", "a/gain", 4.2, author="a", rung="model", unit="dB")
+    proven, wrote = store.put_entry("o1", "orders", "a/gain", 4.2, author="a", rung="spice", unit="dB")
+    assert wrote is True
+    assert proven.version == 2 and proven.rung == "spice"
+    latest = store.latest("o1", "orders", "a/gain")
+    assert (latest.version, latest.value, latest.rung) == (2, 4.2, "spice")
+    assert [h.rung for h in store.history("o1", "orders", "a/gain")] == ["model", "spice"]
+
+    _, again = store.put_entry("o1", "orders", "a/gain", 4.2, author="a", rung="spice", unit="dB")
+    assert again is False
+
+
+def test_same_value_with_a_new_unit_is_a_new_version(store):
+    new_order(store)
+    store.put_entry("o1", "orders", "a/power", 3, author="a", rung="spice", unit="mW")
+    relabelled, wrote = store.put_entry("o1", "orders", "a/power", 3, author="a", rung="spice", unit="uW")
+    assert wrote is True and relabelled.version == 2 and relabelled.unit == "uW"
+    assert store.latest("o1", "orders", "a/power").unit == "uW"
+
+
+def test_rung_and_unit_none_are_compared_as_values(store):
+    new_order(store)
+    store.put_entry("o1", "orders", "a/n", 1, author="a")
+    _, same = store.put_entry("o1", "orders", "a/n", 1, author="a")
+    assert same is False
+    _, rung_added = store.put_entry("o1", "orders", "a/n", 1, author="a", rung="model")
+    assert rung_added is True
+
+
+def test_latest_and_history_hide_hidden_entries_by_default(store):
+    new_order(store)
+    store.put_entry("o1", "tests", "a/case", "public", author="checker")
+    store.put_entry("o1", "tests", "a/case", "secret-v2", author="checker", hidden=True)
+    store.put_entry("o1", "tests", "b/case", "secret", author="checker", hidden=True)
+
+    # newest version of a/case is hidden: the default latest() sees nothing, not the older public one
+    assert store.latest("o1", "tests", "a/case") is None
+    assert store.latest("o1", "tests", "a/case", include_hidden=False) is None
+    assert store.latest("o1", "tests", "b/case") is None
+    assert store.latest("o1", "tests", "a/case", include_hidden=True).value == "secret-v2"
+    assert store.latest("o1", "tests", "b/case", include_hidden=True).hidden is True
+
+    assert [h.value for h in store.history("o1", "tests", "a/case")] == ["public"]
+    assert [h.value for h in store.history("o1", "tests", "a/case", include_hidden=True)] == [
+        "public", "secret-v2"]
+    assert store.history("o1", "tests", "b/case") == []
+    assert [h.version for h in store.history("o1", "tests", "b/case", include_hidden=True)] == [1]
+
+
+def test_latest_visible_when_newest_is_visible_even_if_older_is_hidden(store):
+    new_order(store)
+    store.put_entry("o1", "tests", "a/case", "secret", author="checker", hidden=True)
+    store.put_entry("o1", "tests", "a/case", "open", author="checker")
+    assert store.latest("o1", "tests", "a/case").value == "open"
+    assert [h.value for h in store.history("o1", "tests", "a/case")] == ["open"]
+
+
+def test_hidden_version_still_counts_for_numbering(store):
+    new_order(store)
+    store.put_entry("o1", "tests", "a/case", "secret", author="checker", hidden=True)
+    v2, wrote = store.put_entry("o1", "tests", "a/case", "open", author="checker")
+    assert wrote is True and v2.version == 2
 
 
 def test_put_entry_value_comparison_is_canonical(store):

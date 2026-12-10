@@ -37,6 +37,7 @@ _SIGN_MSG = {
     "sign-access": "sign-access was signed by a person. The process kits and tool licences arrive.",
     "sign-tapeout": "sign-tapeout was signed by a person. The predictions and GDSII files it covers are locked.",
 }
+_NO_QUORUM = "The council could not reach a quorum."
 _STEP_FOR = {
     Status.BLOCKED: Step.LOCKED,
     Status.READY: Step.READY,
@@ -573,10 +574,16 @@ class Engine:
     # ───────────────────────── failures, spend, council ─────────────────────────
 
     def add_spend(self, order_id: str, task_id: str, usd: float) -> None:
+        """Add a call's cost to the task's spend. Needs no lease: council and checker calls can finish after a release."""
         with self._lock, self.store.transaction():
             st = self.store.get_state(order_id, task_id)
-            st.spent_usd += float(usd)
+            st.spent_usd += float(usd or 0.0)
             self.store.save_state(st)
+
+    def foundry_attempts(self, order_id: str) -> int:
+        """How many foundry submissions this order has had so far (attempts with role 'foundry')."""
+        with self._lock:
+            return sum(1 for a in self.store.attempts(order_id) if a.role == "foundry")
 
     def fail_try(self, order_id: str, task_id: str, loop_id: str, case: str, attempt_id: int | None) -> str:
         """A try failed its test: journal the case, make it a test, and say 'retry' or 'council'."""
@@ -599,11 +606,17 @@ class Engine:
             return "council" if council else "retry"
 
     def apply_council(self, order_id: str, task_id: str, decision: dict) -> None:
-        """Apply the council's choice: more budget, another approach, the fallback, or park; reopen what it lists."""
+        """Apply the council's choice: more budget, another approach, the fallback, or park; reopen what it lists.
+
+        choice None means the council had no quorum (DESIGN §5.0): the order is parked with the argument as its note.
+        """
         choice = decision.get("choice")
-        if choice not in COUNCIL_CAP_OPTIONS:
+        no_quorum = choice is None
+        if not no_quorum and choice not in COUNCIL_CAP_OPTIONS:
             raise ValueError(f"Unknown council choice {choice!r}.")
         argument = str(decision.get("argument") or "")
+        if no_quorum and not argument:
+            argument = _NO_QUORUM
         reopen = list(decision.get("reopen") or [])
         with self._lock, self.store.transaction():
             self.refresh(order_id)
@@ -620,9 +633,16 @@ class Engine:
                 st.approach_hint = argument
             self.store.save_state(st)
             self.store.add_council(order_id, task_id, {"choice": choice, "argument": argument, "reopen": reopen})
-            self._journal(order_id, task_id, f"Council chose {choice}. {argument}".strip(), "council")
-            self._log(order_id, "council", f"The council chose {choice} for {task_id}.", task_id=task_id,
-                      data={"choice": choice, "argument": argument})
+            if no_quorum:
+                self._journal(order_id, task_id, argument, "council")
+                self._log(order_id, "council",
+                          f"The council could not reach a quorum on {task_id}. "
+                          "The order is parked until a person resumes it.",
+                          task_id=task_id, data={"choice": None, "argument": argument})
+            else:
+                self._journal(order_id, task_id, f"Council chose {choice}. {argument}".strip(), "council")
+                self._log(order_id, "council", f"The council chose {choice} for {task_id}.", task_id=task_id,
+                          data={"choice": choice, "argument": argument})
             for r in reopen:
                 rs = self.store.get_state(order_id, r)
                 if rs.result_version >= 1 and not rs.stale:
@@ -630,7 +650,7 @@ class Engine:
                     self.store.save_state(rs)
                     self._log(order_id, "council", f"The council reopened {r}. It reruns on the real numbers.",
                               task_id=r)
-            if choice == "park the order":
+            if no_quorum or choice == "park the order":
                 self.store.update_order(order_id, status=OrderStatus.PARKED, note=argument)
                 st = self.store.get_state(order_id, task_id)
                 if st.status is Status.ACTIVE:
@@ -640,7 +660,8 @@ class Engine:
                     st.status = Status.READY
                     st.step = Step.READY
                     self.store.save_state(st)
-                self._log(order_id, "council", f"The council parked the order. {argument}".strip())
+                if not no_quorum:
+                    self._log(order_id, "council", f"The council parked the order. {argument}".strip())
             self.refresh(order_id)
 
     # ───────────────────────── requests become lab tasks ─────────────────────────
