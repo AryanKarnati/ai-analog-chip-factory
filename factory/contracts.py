@@ -215,6 +215,7 @@ class AgentCall:
     max_budget_usd: float | None = None
     seed: int = 0
     meta: dict = field(default_factory=dict)   # e.g. {"try": 2, "approach": 1, "kind": "make", "canary": "..."}
+    cancel: Any = None            # a threading.Event; when set, the backend stops the agent at once (lease lost)
 
 
 @dataclass

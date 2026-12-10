@@ -64,6 +64,14 @@ if __name__ == "__main__":
 '''
 
 
+def _pause(call: AgentCall, seconds: float) -> bool:
+    """Sleep for `seconds`, stopping early when the lease is lost. True when the call was cancelled."""
+    if call.cancel is not None:
+        return bool(call.cancel.wait(seconds))
+    time.sleep(seconds)
+    return False
+
+
 def _test_file(task_id: str, try_n, canary: str | None) -> str:
     text = _TEST_TEMPLATE.replace("__TASK__", json.dumps(task_id)).replace("__TRY__", json.dumps(try_n))
     line = ""
@@ -135,7 +143,8 @@ class DryRunBackend:
         jitter = float(sim.get("jitter", 0.0))
         total = duration * (1 + jitter * (2 * rng.random() - 1)) * self.settings.dryrun_speed
         for i in range(_SLICES):
-            time.sleep(max(total, 0.0) / _SLICES)
+            if _pause(call, max(total, 0.0) / _SLICES):
+                return AgentResult(ok=False, error="cancelled: the lease was lost")
             if on_event:
                 on_event(f"working {int(100 * (i + 1) / _SLICES)}%")
 

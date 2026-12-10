@@ -4,6 +4,11 @@ Step 1: every seat answers alone (parallel). Step 2: answers get labels A, B, C.
 ranks the OTHER seats' answers without knowing who wrote them. Step 3: every seat votes.
 Decision: most votes; ties go to the choice whose backing answers have the most Borda points; then option order.
 Argument: the best-ranked answer backing the winner. Tripwire: the best-ranked answer backing a losing choice.
+
+Quorum (DESIGN.md §5.0): only seats whose call returned ok with a valid answer count. A seat whose answer failed or
+names no option is recorded with "failed": true and takes no part in ranking, voting, Borda points or the tripwire.
+Quorum is more than half of the seats used; without it after the answer step or after the vote step, the record has
+choice None and the argument NO_QUORUM.
 """
 from __future__ import annotations
 
@@ -19,6 +24,7 @@ from factory.contracts import (
 from factory.prompts import council_answer_prompt, council_rank_prompt, council_vote_prompt
 
 NO_ANSWER = "(no answer: error)"
+NO_QUORUM = "The council could not reach a quorum."
 
 
 def _label(index: int) -> str:
@@ -31,19 +37,29 @@ def _label(index: int) -> str:
     return letters
 
 
-def _pick_option(choice: str, options: list[str]) -> str:
-    """Map a seat's choice onto one of the options: exact (case-insensitive), then substring, else the first option."""
+def _pick_option(choice: str, options: list[str]) -> str | None:
+    """Map a seat's choice onto one of the options: exact (case-insensitive), then the longest option named inside
+    the choice, then the first option that contains the choice. None when no option matches."""
     c = (choice or "").strip().lower()
+    if not c:
+        return None
     for o in options:
         if o.lower() == c:
             return o
-    containing = [o for o in options if c and o.lower() in c]
+    containing = [o for o in options if o and o.lower() in c]
     if containing:
-        return max(containing, key=lambda o: len(o))
-    inside = [o for o in options if c and c in o.lower()]
+        return max(containing, key=len)
+    inside = [o for o in options if c in o.lower()]
     if inside:
         return inside[0]
-    return options[0]
+    return None
+
+
+def _cost(result) -> float:
+    try:
+        return float(getattr(result, "cost_usd", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class Council:
@@ -58,15 +74,21 @@ class Council:
         from factory.backends import make_backend
         return make_backend(cfg, settings)
 
-    def _call(self, cfg: AgentConfig, settings: Settings, call: AgentCall):
-        """Run one seat's call. Returns the AgentResult, or None when the call failed or raised."""
+    def _call(self, cfg: AgentConfig, settings: Settings, call: AgentCall) -> tuple[object | None, float]:
+        """Run one seat's call. Returns (result, cost_usd). The result is None when the call failed, raised or gave
+        no dict answer; the cost is still returned when the seat reported one."""
         try:
             result = self._backend(cfg, settings).run(call)
         except Exception:  # a failing seat is handled, never fatal
-            return None
+            return None, 0.0
+        cost = _cost(result)
         if result is None or not getattr(result, "ok", False) or not isinstance(getattr(result, "data", None), dict):
-            return None
-        return result
+            return None, cost
+        return result, cost
+
+    def _finish(self, order_id: str, task_id: str, record: dict) -> dict:
+        record_id = self.store.add_council(order_id, task_id, record)
+        return {**record, "id": record_id}
 
     def decide(self, order_id: str, task_id: str, question: str, options: list[str], context: str,
                seats: list[AgentConfig], settings: Settings) -> dict:
@@ -80,6 +102,9 @@ class Council:
             raise ValueError("a council needs at least one seat")
         n_seats = len(seats)
 
+        def quorum(count: int) -> bool:
+            return count * 2 > n_seats
+
         base = self.runs_dir / order_id / "council"
         n = 1
         while (base / f"{task_id}-{n}").exists():
@@ -87,7 +112,7 @@ class Council:
         folder = base / f"{task_id}-{n}"
 
         # Step 1: each seat answers alone.
-        def answer_seat(i: int) -> dict:
+        def answer_seat(i: int) -> tuple[dict, float]:
             workdir = folder / f"seat-{i + 1}" / "answer"
             workdir.mkdir(parents=True, exist_ok=True)
             call = AgentCall(
@@ -95,15 +120,18 @@ class Council:
                 prompt=council_answer_prompt(question, options, context), workdir=workdir,
                 schema=COUNCIL_ANSWER_SCHEMA, timeout_s=settings.agent_timeout_s,
                 meta={"council_step": "answer", "options": options, "seat": i + 1})
-            res = self._call(seats[i], settings, call)
-            if res is None:
-                return {"choice": options[0], "argument": NO_ANSWER}
-            data = res.data
-            return {"choice": _pick_option(str(data.get("choice", "")), options),
-                    "argument": str(data.get("argument", ""))}
+            res, cost = self._call(seats[i], settings, call)
+            choice = None
+            if res is not None:
+                choice = _pick_option(str(res.data.get("choice") or ""), options)
+            if res is None or choice is None:
+                return {"choice": None, "argument": NO_ANSWER, "failed": True}, cost
+            return {"choice": choice, "argument": str(res.data.get("argument") or ""), "failed": False}, cost
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
-            answers_by_seat = list(pool.map(answer_seat, range(n_seats)))
+            answered = list(pool.map(answer_seat, range(n_seats)))
+        answers_by_seat = [a for a, _ in answered]
+        cost_usd = sum(c for _, c in answered)
 
         # Labels in a shuffled order that depends only on the order, task and question.
         order_of_seats = list(range(n_seats))
@@ -111,19 +139,38 @@ class Council:
         label_of_seat = {seat: _label(pos) for pos, seat in enumerate(order_of_seats)}
         seat_of_label = {lab: seat for seat, lab in label_of_seat.items()}
         labels_sorted = sorted(seat_of_label)
-        answers_by_label = {
-            label_of_seat[s]: {"choice": answers_by_seat[s]["choice"], "argument": answers_by_seat[s]["argument"]}
-            for s in range(n_seats)}
-        answers = [{"label": lab, "seat": seat_of_label[lab] + 1, "family": seats[seat_of_label[lab]].family,
-                    "choice": answers_by_label[lab]["choice"], "argument": answers_by_label[lab]["argument"]}
-                   for lab in labels_sorted]
+        answers = []
+        for lab in labels_sorted:
+            seat = seat_of_label[lab]
+            a = answers_by_seat[seat]
+            answers.append({"label": lab, "seat": seat + 1, "family": seats[seat].family,
+                            "choice": a["choice"], "argument": a["argument"], "failed": a["failed"]})
+        valid = [a for a in answers if not a["failed"]]
+        valid_labels = [a["label"] for a in valid]
+        shown = {a["label"]: {"choice": a["choice"], "argument": a["argument"]} for a in valid}
 
-        # Step 2: each seat ranks the other seats' answers.
-        def rank_seat(s: int) -> tuple[str, list[str]] | None:
+        rankings: dict[str, list[str]] = {}
+        votes: list[dict] = []
+
+        def no_quorum() -> dict:
+            record = {
+                "question": question, "options": options, "answers": answers, "rankings": rankings,
+                "votes": votes, "choice": None, "argument": NO_QUORUM, "tripwire": "", "reopen": [],
+                "cost_usd": cost_usd,
+            }
+            return self._finish(order_id, task_id, record)
+
+        if not quorum(len(valid)):
+            return no_quorum()
+
+        # Step 2: each answering seat ranks the other answering seats' answers.
+        def rank_seat(s: int) -> tuple[str | None, list[str] | None, float]:
+            if answers_by_seat[s]["failed"]:
+                return None, None, 0.0
             own = label_of_seat[s]
-            others = {lab: answers_by_label[lab] for lab in labels_sorted if lab != own}
+            others = {lab: shown[lab] for lab in valid_labels if lab != own}
             if not others:
-                return None
+                return None, None, 0.0
             other_labels = list(others)
             workdir = folder / f"seat-{s + 1}" / "rank"
             workdir.mkdir(parents=True, exist_ok=True)
@@ -132,56 +179,76 @@ class Council:
                 prompt=council_rank_prompt(question, others), workdir=workdir,
                 schema=COUNCIL_RANK_SCHEMA, timeout_s=settings.agent_timeout_s,
                 meta={"council_step": "rank", "labels": other_labels, "seat": s + 1})
-            res = self._call(seats[s], settings, call)
-            given = [str(x).strip().upper() for x in (res.data.get("ranking") or [])] if res else []
+            res, cost = self._call(seats[s], settings, call)
+            if res is None:
+                return None, None, cost
+            raw = res.data.get("ranking")
+            given = [str(x).strip().upper() for x in (raw if isinstance(raw, list) else [])]
             ranking: list[str] = []
             for lab in given:
                 if lab in other_labels and lab not in ranking:
                     ranking.append(lab)
+            if not ranking:
+                return None, None, cost
             ranking += [lab for lab in other_labels if lab not in ranking]
-            return own, ranking
+            return own, ranking, cost
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
-            ranked = [r for r in pool.map(rank_seat, range(n_seats)) if r is not None]
-        rankings = {own: ranking for own, ranking in ranked}
+            ranked = list(pool.map(rank_seat, range(n_seats)))
+        for own, ranking, cost in ranked:
+            cost_usd += cost
+            if own is not None:
+                rankings[own] = ranking
 
         # Borda points per answer: the best of k ranked labels gets k-1 points, the last gets 0.
-        points = {lab: 0 for lab in labels_sorted}
+        points = {lab: 0 for lab in valid_labels}
         for ranking in rankings.values():
             k = len(ranking)
             for pos, lab in enumerate(ranking):
                 points[lab] += k - 1 - pos
 
-        # Step 3: every seat votes.
-        def vote_seat(s: int) -> dict:
+        # Step 3: every answering seat votes.
+        def vote_seat(s: int) -> tuple[dict | None, float]:
+            if answers_by_seat[s]["failed"]:
+                return None, 0.0
             workdir = folder / f"seat-{s + 1}" / "vote"
             workdir.mkdir(parents=True, exist_ok=True)
             call = AgentCall(
                 role="council", order_id=order_id, task_id=task_id,
-                prompt=council_vote_prompt(question, options, answers_by_label, rankings), workdir=workdir,
+                prompt=council_vote_prompt(question, options, shown, rankings), workdir=workdir,
                 schema=COUNCIL_VOTE_SCHEMA, timeout_s=settings.agent_timeout_s,
                 meta={"council_step": "vote", "options": options, "seat": s + 1})
-            res = self._call(seats[s], settings, call)
+            res, cost = self._call(seats[s], settings, call)
             if res is None:
-                return {"seat": s + 1, "choice": options[0], "reopen": []}
-            reopen = res.data.get("reopen") or []
-            return {"seat": s + 1, "choice": _pick_option(str(res.data.get("choice", "")), options),
-                    "reopen": [str(x) for x in reopen if isinstance(x, str)]}
+                return None, cost
+            choice = _pick_option(str(res.data.get("choice") or ""), options)
+            if choice is None:
+                return None, cost
+            raw = res.data.get("reopen")
+            reopen = raw if isinstance(raw, list) else []
+            return {"seat": s + 1, "choice": choice,
+                    "reopen": [str(x) for x in reopen if isinstance(x, str)]}, cost
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
-            votes = list(pool.map(vote_seat, range(n_seats)))
+            voted = list(pool.map(vote_seat, range(n_seats)))
+        for vote, cost in voted:
+            cost_usd += cost
+            if vote is not None:
+                votes.append(vote)
+        if not quorum(len(votes)):
+            return no_quorum()
 
         # Decision: most votes, then Borda points of the answers backing each choice, then option order.
         vote_count = {o: 0 for o in options}
         for v in votes:
             vote_count[v["choice"]] += 1
         backing_points = {o: 0 for o in options}
-        for a in answers:
+        for a in valid:
             backing_points[a["choice"]] += points[a["label"]]
         winner = max(options, key=lambda o: (vote_count[o], backing_points[o], -options.index(o)))
 
         def best_argument(choice_filter: Callable[[str], bool]) -> str:
-            candidates = [a for a in answers if choice_filter(a["choice"])]
+            candidates = [a for a in valid if choice_filter(a["choice"])]
             if not candidates:
                 return ""
             best = max(candidates, key=lambda a: points[a["label"]])
@@ -206,6 +273,6 @@ class Council:
             "argument": argument,
             "tripwire": tripwire,
             "reopen": reopen,
+            "cost_usd": cost_usd,
         }
-        record_id = self.store.add_council(order_id, task_id, record)
-        return {**record, "id": record_id}
+        return self._finish(order_id, task_id, record)

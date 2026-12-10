@@ -1,18 +1,43 @@
 """Command backend: runs any other model family's CLI from an argv template.
 
 cfg.command is an argv list. Each item may contain {prompt_file}, {workdir}, {model} and {schema_file},
-which are filled in. The command runs with cwd = workdir. The answer is the last line of stdout that
-parses as a JSON object.
+which are filled in. The command runs with cwd = workdir in its own process group. The answer is the LAST
+top-level JSON object found anywhere in stdout (multi-line and inside ```json fences too). The call is ok only when
+the exit code is 0 and such an object was found. When the schema is set it is appended to the prompt text.
 """
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import time
 from pathlib import Path
 from typing import Callable
 
 from factory.contracts import AgentCall, AgentConfig, AgentResult, Settings
+
+_WATCH_EVERY_S = 0.5
+_SCHEMA_NOTE = "Answer with one JSON object matching this schema:\n"
+
+
+def _last_json_object(text: str) -> dict | None:
+    """The last top-level {...} that parses as JSON. Objects nested inside another object are skipped."""
+    decoder = json.JSONDecoder()
+    found = None
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start < 0:
+            return found
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except (json.JSONDecodeError, RecursionError):
+            pos = start + 1
+            continue
+        if isinstance(obj, dict):
+            found = obj
+        pos = end
 
 
 class CommandBackend:
@@ -31,9 +56,12 @@ class CommandBackend:
         if not self.cfg.command:
             return AgentResult(ok=False, error="command backend has no cfg.command")
 
+        prompt_text = call.prompt
+        if call.schema:
+            prompt_text += "\n\n" + _SCHEMA_NOTE + json.dumps(call.schema)
         prompt_file = workdir / "prompt.txt"
         schema_file = workdir / "schema.json"
-        prompt_file.write_text(call.prompt, encoding="utf-8")
+        prompt_file.write_text(prompt_text, encoding="utf-8")
         schema_file.write_text(json.dumps(call.schema or {}, indent=2), encoding="utf-8")
 
         subs = {
@@ -50,23 +78,16 @@ class CommandBackend:
 
         transcript = workdir / "transcript.txt"
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 argv,
                 cwd=str(workdir),
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=call.timeout_s,
-            )
-        except subprocess.TimeoutExpired as e:
-            partial = e.stdout if isinstance(e.stdout, str) else ""
-            transcript.write_text(partial, encoding="utf-8")
-            return AgentResult(
-                ok=False,
-                error=f"timed out after {call.timeout_s:g} s",
-                duration_s=time.monotonic() - started,
-                transcript_path=str(transcript),
+                start_new_session=True,
             )
         except OSError as e:
             return AgentResult(
@@ -75,37 +96,68 @@ class CommandBackend:
                 duration_s=time.monotonic() - started,
             )
 
-        transcript.write_text(proc.stdout or "", encoding="utf-8")
-        data = None
-        for line in reversed((proc.stdout or "").splitlines()):
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
+        deadline = started + call.timeout_s
+        cancelled = False
+        timed_out = False
+        while True:
             try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict):
-                data = parsed
+                stdout, stderr = proc.communicate(timeout=_WATCH_EVERY_S)
                 break
+            except subprocess.TimeoutExpired:
+                if call.cancel is not None and call.cancel.is_set():
+                    cancelled = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                if cancelled or timed_out:
+                    self._kill_group(proc)
+                    try:
+                        stdout, stderr = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = "", ""
+                    break
 
+        stdout = stdout or ""
+        stderr = stderr or ""
+        transcript.write_text(stdout, encoding="utf-8")
         duration = time.monotonic() - started
-        if data is None:
-            tail = (proc.stderr or "")[-2000:] or (proc.stdout or "")[-2000:]
+
+        if cancelled:
+            return AgentResult(ok=False, error="cancelled: the lease was lost",
+                               duration_s=duration, transcript_path=str(transcript))
+        if timed_out:
+            return AgentResult(ok=False, error=f"timed out after {call.timeout_s:g} s",
+                               duration_s=duration, transcript_path=str(transcript))
+
+        data = _last_json_object(stdout)
+        if proc.returncode != 0:
             return AgentResult(
                 ok=False,
-                error=f"no JSON object in command output (exit {proc.returncode}): {tail}",
+                data=data,
+                text=stdout.strip(),
+                duration_s=duration,
+                error=f"command exit {proc.returncode}: {stderr[-2000:]}",
+                transcript_path=str(transcript),
+            )
+        if data is None:
+            tail = stderr[-2000:] or stdout[-2000:]
+            return AgentResult(
+                ok=False,
+                error=f"no JSON object in command output: {tail}",
                 duration_s=duration,
                 transcript_path=str(transcript),
             )
-
-        error = None if proc.returncode == 0 else f"command exit {proc.returncode}: {(proc.stderr or '')[-2000:]}"
         return AgentResult(
             ok=True,
             data=data,
-            text=(proc.stdout or "").strip(),
+            text=stdout.strip(),
             duration_s=duration,
-            error=error,
             transcript_path=str(transcript),
             model=call.model or self.cfg.model,
         )
+
+    @staticmethod
+    def _kill_group(proc: subprocess.Popen) -> None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass

@@ -2,12 +2,15 @@
 """A fake `claude` executable for tests. It never calls a model.
 
 It mimics `claude -p --output-format stream-json`. Environment variables:
-  FAKE_CLAUDE_MODE    ok (default) | error | noresult | sleep
+  FAKE_CLAUDE_MODE    ok (default) | error | noresult | sleep | grandchild
+                      sleep: prints one assistant line, then sleeps 30 s without a result
+                      grandchild: starts a `sleep 30` child that inherits stdout, then answers normally
   FAKE_CLAUDE_OUTPUT  JSON text used as structured_output in ok mode (default {"ok": true})
   FAKE_CLAUDE_LOG     if set, a JSON line {"argv", "cwd", "pid"} is appended to this file
 """
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -33,6 +36,7 @@ def main():
 
     if mode == "sleep":
         emit({"type": "system", "subtype": "init", "session_id": "fake"})
+        emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "Sleeping for a while."}]}})
         time.sleep(30)
         return 0
 
@@ -44,6 +48,10 @@ def main():
             {"type": "text", "text": "Listing the outputs folder."},
         ]},
     })
+
+    if mode == "grandchild":
+        # Inherits stdout, so the stream stays open after this process has printed its result and exited.
+        subprocess.Popen(["sleep", "30"])
 
     if mode == "error":
         emit({

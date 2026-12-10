@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,11 +67,24 @@ def _prepare(root: Path, approach_dir: Path, answer: dict, files: dict[str, str]
     for sub in ("outputs", "inputs", "tools"):
         src = approach_dir / sub
         if src.is_dir():
-            shutil.copytree(src, root / sub, symlinks=False)
+            shutil.copytree(src, root / sub, symlinks=True, ignore_dangling_symlinks=True)
         else:
             (root / sub).mkdir()
     (root / "result.json").write_text(json.dumps(answer, indent=1), encoding="utf-8")
     _write_part(root, files)
+
+
+def _could_not_start(exc: BaseException) -> TestOutcome:
+    reason = " ".join(str(exc).split()) or exc.__class__.__name__
+    return TestOutcome(passed=False, case=f"The test could not start: {reason[:200]}")
+
+
+def _kill_group(proc: subprocess.Popen) -> None:
+    """Kill the test's whole process group, so grandchildren (sleep, ngspice, ...) die with it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _env(root: Path) -> dict[str, str]:
@@ -87,17 +101,25 @@ def _env(root: Path) -> dict[str, str]:
 
 def _run_one(name: str, root: Path, env: dict[str, str], timeout_s: float) -> dict:
     """Run one test file. Returns {"passed", "exit", "tail", "case", "metrics"} (case only when it failed)."""
+    proc = subprocess.Popen(
+        [sys.executable, name], cwd=str(root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace", start_new_session=True)
     try:
-        proc = subprocess.run(
-            [sys.executable, name], cwd=str(root), env=env, capture_output=True,
-            text=True, encoding="utf-8", errors="replace", timeout=timeout_s)
-    except subprocess.TimeoutExpired as exc:
-        output = _text(exc.stdout) + _text(exc.stderr)
+        stdout, stderr = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = "", ""
+        output = _text(stdout) + _text(stderr)
         return {"passed": False, "exit": None, "tail": _tail(output), "metrics": {},
                 "json_case": None, "timed_out": True}
+    _kill_group(proc)  # leftovers from the test's own children, if any
 
-    stdout = proc.stdout or ""
-    stderr = proc.stderr or ""
+    stdout = _text(stdout)
+    stderr = _text(stderr)
     obj = _last_json_object(stdout)
     metrics = obj.get("metrics") if obj and isinstance(obj.get("metrics"), dict) else {}
     passed = proc.returncode == 0 and (obj is None or "pass" not in obj or obj["pass"] is True)
@@ -132,10 +154,12 @@ def run_tests(parts: list[tuple[str, dict[str, str]]], approach_dir: Path, answe
               timeout_s: float = 900, verify: Callable[[Path], list[str]] | None = None) -> TestOutcome:
     """Run every test file of every part against one approach. See DESIGN.md §5.2."""
     approach_dir = Path(approach_dir)
-    if verify is not None:
-        problems = verify(approach_dir / "tools")
-        if problems:
-            return TestOutcome(passed=False, case="A ruler was changed: " + "; ".join(str(p) for p in problems))
+    try:
+        problems = verify(approach_dir / "tools") if verify is not None else []
+    except Exception as exc:  # any failure here means the test did not start
+        return _could_not_start(exc)
+    if problems:
+        return TestOutcome(passed=False, case="A ruler was changed: " + "; ".join(str(p) for p in problems))
 
     metrics: dict = {}
     details: list[dict] = []
@@ -150,13 +174,17 @@ def run_tests(parts: list[tuple[str, dict[str, str]]], approach_dir: Path, answe
         hidden = part_name == HIDDEN_PART
         with tempfile.TemporaryDirectory(prefix=f"factory-{part_name}-") as tmp:
             root = Path(tmp).absolute()
-            _prepare(root, approach_dir, answer, files)
+            try:
+                _prepare(root, approach_dir, answer, files)
+            except Exception as exc:
+                return _could_not_start(exc)
             env = _env(root)
             for name in test_names:
                 ran += 1
                 res = _run_one(name, root, env, timeout_s)
                 res["timeout_s"] = timeout_s
-                metrics.update(res["metrics"])
+                if not hidden:  # hidden metrics never reach the outcome
+                    metrics.update(res["metrics"])
                 if not res["passed"]:
                     all_passed = False
                     if case is None:

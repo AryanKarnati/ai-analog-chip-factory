@@ -164,3 +164,83 @@ def test_hidden_failure_without_json_case_never_leaks_output(tmp_path):
     assert out.case == "Hidden test: test_hidden.py failed (exit 1)."
     assert secret not in out.case
     assert secret not in json.dumps(out.details)
+
+
+def _alive(pid: int) -> bool:
+    """True while the process exists and is not a zombie."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        return False
+    return state != "Z"
+
+
+def test_dangling_symlink_in_outputs_fails_cleanly(tmp_path):
+    approach = _approach(tmp_path)
+    (approach / "outputs" / "link.txt").symlink_to(tmp_path / "missing-target.txt")
+    script = ("import os\n"
+              "open(os.path.join(os.environ['FACTORY_OUTPUTS'], 'link.txt')).read()\n")
+    out = run_tests([("open", {"test_link.py": script})], approach, {}, timeout_s=30)
+    assert out.passed is False
+    assert isinstance(out.case, str) and out.case
+    assert out.details[0]["exit"] == 1
+
+
+def test_hidden_metrics_are_not_in_the_outcome(tmp_path):
+    open_script = "import json\nprint(json.dumps({'pass': True, 'metrics': {'x': 2}}))\n"
+    hidden_script = "import json\nprint(json.dumps({'pass': True, 'metrics': {'secret_score': 99}}))\n"
+    out = run_tests([("open", {"test_open.py": open_script}), ("hidden", {"test_hidden.py": hidden_script})],
+                    _approach(tmp_path), {}, timeout_s=30)
+    assert out.passed is True
+    assert out.metrics == {"x": 2}
+    assert "secret_score" not in out.metrics
+
+
+def test_timeout_kills_grandchildren(tmp_path):
+    import time
+    pidfile = tmp_path / "grandchild.pid"
+    script = (
+        "import subprocess, time, pathlib\n"
+        "p = subprocess.Popen(['sleep', '30'])\n"
+        f"pathlib.Path({str(pidfile)!r}).write_text(str(p.pid))\n"
+        "time.sleep(30)\n"
+    )
+    started = time.monotonic()
+    out = run_tests([("open", {"test_sleep.py": script})], _approach(tmp_path), {}, timeout_s=2)
+    assert time.monotonic() - started < 20
+    assert out.passed is False
+    assert out.case == "timed out after 2 s"
+    assert pidfile.exists()
+    pid = int(pidfile.read_text())
+    assert not _alive(pid)
+
+
+def test_ruler_problems_are_prefixed_once(tmp_path):
+    out = run_tests([("open", {"test_a.py": _pass_script()})], _approach(tmp_path), {}, timeout_s=30,
+                    verify=lambda d: ["check-rules (file changed)", "run-corners (file is missing)"])
+    assert out.passed is False
+    assert out.case == ("A ruler was changed: check-rules (file changed); run-corners (file is missing)")
+    assert out.details == []
+
+
+def test_verify_exception_returns_could_not_start(tmp_path):
+    def boom(tools_dir):
+        raise RuntimeError("tools.json is unreadable\n  badly")
+
+    out = run_tests([("open", {"test_a.py": _pass_script()})], _approach(tmp_path), {}, timeout_s=30, verify=boom)
+    assert out.passed is False
+    assert out.case == "The test could not start: tools.json is unreadable badly"
+
+
+def test_copy_exception_returns_could_not_start(tmp_path, monkeypatch):
+    import factory.testrun as testrun
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(testrun.shutil, "copytree", fail_copy)
+    out = run_tests([("open", {"test_a.py": _pass_script()})], _approach(tmp_path, {"a.txt": "x"}), {},
+                    timeout_s=30)
+    assert out.passed is False
+    assert out.case == "The test could not start: disk full"

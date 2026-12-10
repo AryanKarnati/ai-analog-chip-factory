@@ -1,10 +1,10 @@
-"""Tests for factory/council.py (DESIGN.md §6.3). Uses a fake backend and a fake store; no model is called."""
+"""Tests for factory/council.py (DESIGN.md §5.0, §6.3). Uses a fake backend and a fake store; no model is called."""
 import re
 
 import pytest
 
 from factory.contracts import AgentConfig, AgentResult, Settings
-from factory.council import NO_ANSWER, Council, _pick_option
+from factory.council import NO_ANSWER, NO_QUORUM, Council, _pick_option
 
 OPTIONS = ["z-option", "y-option", "x-option"]  # deliberately not alphabetical, so option order is not the tie-break
 
@@ -19,7 +19,11 @@ class FakeStore:
 
 
 class FakeBackend:
-    """Behaves as set per seat family in `behaviour`. Records every call in `calls`."""
+    """Behaves as set per seat family in `behaviour`. Records every call in `calls`.
+
+    behaviour keys: answer (choice, argument), vote (choice), reopen, prio, fail (steps that return ok=False),
+    raise (steps that raise), cost (USD reported by every call of this seat, failed calls included).
+    """
 
     name = "fake"
 
@@ -32,20 +36,22 @@ class FakeBackend:
     def run(self, call, on_event=None):
         self.calls.append((self.cfg.family, call))
         step = call.meta["council_step"]
+        cost = self.b.get("cost", 0.0)
         if step in self.b.get("raise", ()):
             raise RuntimeError("seat exploded")
         if step in self.b.get("fail", ()):
-            return AgentResult(ok=False, error="seat failed")
+            return AgentResult(ok=False, error="seat failed", cost_usd=cost)
         if step == "answer":
             choice, argument = self.b["answer"]
-            return AgentResult(ok=True, data={"choice": choice, "argument": argument})
+            return AgentResult(ok=True, data={"choice": choice, "argument": argument}, cost_usd=cost)
         if step == "rank":
             prio = self.b.get("prio", {})
             labels = list(call.meta["labels"])
             ranking = sorted(labels, key=lambda lab: prio.get(_choice_in_prompt(call.prompt, lab), 99))
-            return AgentResult(ok=True, data={"ranking": ranking})
+            return AgentResult(ok=True, data={"ranking": ranking}, cost_usd=cost)
         if step == "vote":
-            return AgentResult(ok=True, data={"choice": self.b["vote"], "reopen": self.b.get("reopen", [])})
+            return AgentResult(ok=True, data={"choice": self.b["vote"], "reopen": self.b.get("reopen", [])},
+                               cost_usd=cost)
         raise AssertionError(f"unexpected step {step}")
 
 
@@ -68,6 +74,10 @@ def _seats(n):
 
 def _decide(council, seats, options=OPTIONS, question="Which option?", order_id="order-1", task_id="task-1"):
     return council.decide(order_id, task_id, question, options, "some context", seats, Settings())
+
+
+def _label_of(rec, seat):
+    return next(a["label"] for a in rec["answers"] if a["seat"] == seat)
 
 
 def test_majority_wins_and_tripwire_is_a_losing_argument(runs_dir):
@@ -105,14 +115,11 @@ def test_tie_is_broken_by_borda_points_not_option_order(runs_dir):
         "fam-2": {"answer": ("y-option", "argument y"), "vote": "y-option", "prio": prio},
         "fam-3": {"answer": ("x-option", "argument x"), "vote": "x-option", "prio": prio},
     }
-    # Make the answers really be these: seat one answers z, seat two y, seat three x. Rankings read the choice text.
     # Option order is z, y, x, so a tie broken by option order would pick z; Borda must pick x.
-    behaviour["fam-1"]["answer"] = ("z-option", "argument z")
     council, _, _ = _council(behaviour, runs_dir)
     rec = _decide(council, _seats(3), options=["z-option", "y-option", "x-option"])
     assert rec["choice"] == "x-option"
     assert rec["argument"] == "argument x"
-    assert rec["tripwire"] in ("argument y", "argument z")
     # The best losing argument is the one ranked higher: y had 1 point, z had 0.
     assert rec["tripwire"] == "argument y"
 
@@ -141,23 +148,69 @@ def test_even_seats_are_dropped_to_odd(runs_dir):
     assert len(rec["votes"]) == 3
 
 
-@pytest.mark.parametrize("failure", ["result", "raise"])
-def test_a_failing_seat_counts_as_an_answer_for_the_first_option(runs_dir, failure):
-    key = "fail" if failure == "result" else "raise"
+@pytest.mark.parametrize("failure", ["result", "raise", "no-option"])
+def test_one_failed_seat_is_excluded_and_the_others_decide(runs_dir, failure):
     behaviour = {
         "fam-1": {"answer": ("x-option", "argument x"), "vote": "x-option"},
-        "fam-2": {"answer": ("x-option", "never used"), "vote": "x-option", key: ("answer",)},
+        "fam-2": {"answer": ("y-option", "failed loser"), "vote": "y-option"},
         "fam-3": {"answer": ("x-option", "argument x3"), "vote": "x-option"},
+    }
+    if failure == "result":
+        behaviour["fam-2"]["fail"] = ("answer",)
+    elif failure == "raise":
+        behaviour["fam-2"]["raise"] = ("answer",)
+    else:
+        behaviour["fam-2"]["answer"] = ("banana", "failed loser")  # names no option
+    council, _, calls = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+
+    assert rec["choice"] == "x-option"
+    failed = [a for a in rec["answers"] if a["failed"]]
+    assert len(failed) == 1 and failed[0]["seat"] == 2
+    assert failed[0]["choice"] is None and failed[0]["argument"] == NO_ANSWER
+    failed_label = failed[0]["label"]
+    # The failed seat does not rank, is not ranked, does not vote and cannot be the tripwire.
+    assert failed_label not in rec["rankings"]
+    assert all(failed_label not in ranking for ranking in rec["rankings"].values())
+    assert len(rec["votes"]) == 2 and all(v["seat"] != 2 for v in rec["votes"])
+    assert rec["tripwire"] == ""
+    assert not any(c.meta["council_step"] in ("rank", "vote") and c.meta.get("seat") == 2 for _, c in calls)
+
+
+def test_failed_seat_gets_no_borda_points(runs_dir):
+    # Seat 2 would be the best-ranked loser if it counted. It failed, so the tripwire must be empty.
+    prio = {"y-option": 0, "x-option": 1, "z-option": 2}
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "winner one"), "vote": "x-option", "prio": prio},
+        "fam-2": {"answer": ("banana", "ignored"), "vote": "y-option", "prio": prio},
+        "fam-3": {"answer": ("x-option", "winner three"), "vote": "x-option", "prio": prio},
     }
     council, _, _ = _council(behaviour, runs_dir)
     rec = _decide(council, _seats(3))
-    failed = [a for a in rec["answers"] if a["argument"] == NO_ANSWER]
-    assert len(failed) == 1
-    assert failed[0]["choice"] == OPTIONS[0]
     assert rec["choice"] == "x-option"
+    assert rec["tripwire"] == ""
+    assert rec["argument"] in ("winner one", "winner three")
 
 
-def test_a_failing_vote_counts_for_the_first_option(runs_dir):
+def test_two_failed_seats_mean_no_quorum(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "fail": ("answer",)},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "raise": ("answer",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, store, calls = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] is None
+    assert rec["argument"] == NO_QUORUM == "The council could not reach a quorum."
+    assert rec["tripwire"] == ""
+    assert rec["reopen"] == []
+    assert rec["votes"] == [] and rec["rankings"] == {}
+    assert not any(c.meta["council_step"] in ("rank", "vote") for _, c in calls)
+    assert rec["id"] == 1 and len(store.councils) == 1
+    assert store.councils[0][2]["choice"] is None
+
+
+def test_a_failed_vote_is_dropped_not_counted_for_the_first_option(runs_dir):
     behaviour = {
         "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
         "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "fail": ("vote",)},
@@ -165,8 +218,74 @@ def test_a_failing_vote_counts_for_the_first_option(runs_dir):
     }
     council, _, _ = _council(behaviour, runs_dir)
     rec = _decide(council, _seats(3))
-    assert [v["choice"] for v in rec["votes"]].count(OPTIONS[0]) == 1
+    assert len(rec["votes"]) == 2
+    assert all(v["seat"] != 2 for v in rec["votes"])
+    assert OPTIONS[0] not in [v["choice"] for v in rec["votes"]]
     assert rec["choice"] == "x-option"
+
+
+def test_a_vote_naming_no_option_is_dropped(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "banana"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert [v["seat"] for v in rec["votes"]] == [1, 3]
+    assert rec["choice"] == "x-option"
+
+
+def test_no_quorum_after_the_vote_step(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "fail": ("vote",)},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "fail": ("vote",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] is None
+    assert rec["argument"] == NO_QUORUM
+    assert rec["tripwire"] == "" and rec["reopen"] == []
+    assert len(store.councils) == 1
+
+
+def test_one_failed_ranking_leaves_that_seat_out_of_the_points(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "fail": ("rank",)},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option"},
+        "fam-3": {"answer": ("y-option", "c"), "vote": "y-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert len(rec["rankings"]) == 2
+    assert _label_of(rec, 1) not in rec["rankings"]
+    assert rec["choice"] == "x-option"
+
+
+def test_cost_usd_is_the_sum_of_every_seat_call(runs_dir):
+    # Seat 1 costs 0.10 a call, seat 2 0.20, seat 3 0.30. Seat 2 fails its answer: one call only.
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "cost": 0.10},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "cost": 0.20, "fail": ("answer",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option", "cost": 0.30},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["cost_usd"] == pytest.approx(3 * 0.10 + 0.20 + 3 * 0.30)
+    assert store.councils[0][2]["cost_usd"] == pytest.approx(rec["cost_usd"])
+
+
+def test_cost_usd_is_returned_on_no_quorum(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "cost": 0.5, "fail": ("answer",)},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "cost": 0.25, "fail": ("answer",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option", "cost": 0.125},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] is None
+    assert rec["cost_usd"] == pytest.approx(0.875)
 
 
 def test_rank_prompts_never_reveal_the_seat(runs_dir):
@@ -212,9 +331,10 @@ def test_record_is_stored_and_returned_with_id(runs_dir):
     assert stored["question"] == "Pick?"
     assert stored["options"] == OPTIONS
     assert set(stored) >= {"question", "options", "answers", "rankings", "votes", "choice", "argument",
-                           "tripwire", "reopen"}
+                           "tripwire", "reopen", "cost_usd"}
     assert {a["family"] for a in stored["answers"]} == {"fam-1", "fam-2", "fam-3"}
-    assert all(set(a) == {"label", "seat", "family", "choice", "argument"} for a in stored["answers"])
+    assert all(set(a) == {"label", "seat", "family", "choice", "argument", "failed"} for a in stored["answers"])
+    assert all(a["failed"] is False for a in stored["answers"])
     assert len(stored["rankings"]) == 3
     assert "id" not in stored
 
@@ -223,4 +343,5 @@ def test_pick_option_maps_choices_to_options():
     options = ["more budget", "another approach", "park the order"]
     assert _pick_option("More Budget", options) == "more budget"
     assert _pick_option("I would choose another approach, clearly", options) == "another approach"
-    assert _pick_option("something else entirely", options) == "more budget"
+    assert _pick_option("something else entirely", options) is None
+    assert _pick_option("", options) is None

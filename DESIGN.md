@@ -78,8 +78,9 @@ Python 3.12, standard library first. Allowed third-party packages: `fastapi`, `u
 ### 3.1 Pages (blueprint `pages`)
 
 Every page item is an `Entry` (contracts.py): `(order_id, page, key, version)` is unique. A write whose value
-equals the latest version's value (canonical JSON: `json.dumps(v, sort_keys=True)`) does **not** create a new
-version. Keys:
+equals the latest version's value, rung and unit (canonical JSON: `json.dumps(v, sort_keys=True)`) does **not**
+create a new version; the same number re-proven at a higher rung **does** (the rung is part of what is on the page).
+`latest()` and `history()` take `include_hidden=False` like `entries()`; only the task loop asks for hidden entries. Keys:
 
 | Page | Keys | Written by | Rule enforced |
 |---|---|---|---|
@@ -337,6 +338,27 @@ while True:
                          engine.apply_council(...); if parked: return; continue
 ```
 
+### 5.0 Hardening rules (from review round 1)
+
+- **Journal cases become runnable tests:** on every retry the checker is called again with every case so far; it
+  rewrites `tests/open` (one regression test per case) and may extend the hidden part. A tests entry records
+  `"cases_covered": n` and the deps' `versions` it was written for; tests are reused only when both still match.
+- **Hidden files never stay on disk:** after the checker's files are stored in the database, the checker's
+  `tests/hidden/` folder is deleted. Hidden parts are written only into the temp folder of a test run, which is deleted.
+  Checker folders live under `runs/<order>/checker/`, never inside a maker's folder. Without an OS sandbox a determined
+  maker with Bash could still read the database, so P5 is **prevented by design and detected by canaries**: every maker
+  folder and transcript is scanned for every hidden canary of the order after the make step and after testing.
+- **Spend:** every agent call (maker, checker, red team, council seats) adds its `cost_usd` with `engine.add_spend`.
+  `council.decide` returns `cost_usd`. If the remaining budget is ≤ 0 before a maker call, the try fails with the case
+  "The spend cap is used up." (→ council). `max_budget_usd` sent to a backend is at least 0.01.
+- **Cancel:** each run creates a `threading.Event` passed as `AgentCall.cancel`; when a heartbeat returns False the
+  loop sets it and every backend stops its agent promptly (Claude Code: kill the process group; dry run: stop sleeping).
+- **Council quorum:** only seats that answered count. If fewer than a majority of the seats answered, `decide`
+  returns `"choice": None` with the record (kept as a journal entry), and the engine parks the order with the note
+  "The council could not reach a quorum." Failed seats get no ranking points and cannot supply the tripwire.
+- **Foundry submissions** are numbered: `submit(order_id, bundle_dir, attempt)` with attempt = 1 + earlier
+  submissions of this order (attempts with role `foundry`).
+
 ### 5.1 The maker's folder
 
 ```
@@ -432,8 +454,11 @@ stored with `store.add_council`, returned with `"choice"`, `"argument"` (the win
 - `seed_entries() -> list[dict]`: per tool `{name, description, ruler, builders, status: "ready"|"missing", path, sha256}`.
   A tool is ready when `builtin/<name with - → _>.py` exists.
 - `materialize(order_id, store, dest: Path, names) -> dict`: copy each tool's current file (the tools page's latest
-  `path`, else the builtin) into `dest/`, write `dest/tools.json`.
-- `verify_rulers(dest) -> list[str]`: sha256 of each ruler file in dest vs the tools page; mismatches listed.
+  `path`, else the builtin) into `dest/<tool>/<file>`, write `dest/tools.json`; return `{"index": tools.json dict,
+  "expected": {ruler name: sha256 from the tools page (else the source file)}}`.
+- `verify_rulers(dest, expected: dict[str, str]) -> list[str]`: sha256 of each ruler file in dest vs `expected`
+  ({tool name: sha256}), which `materialize` **returns** and the task loop keeps in memory. Never trust the folder's own
+  tools.json (a maker can edit it). Mismatches, missing files and a malformed tools.json are all listed, never raised.
 - `health() -> dict`: which external programs and process kits exist: `ngspice`, `klayout`, `magic`, `netgen`,
   `claude`, `gemini`, and PDKs (`$PDK_ROOT`, `~/.volare/sky130A`, `~/pdk/IHP-Open-PDK/ihp-sg13g2`).
 

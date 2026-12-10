@@ -40,28 +40,40 @@ def emit(obj, code=0):
 
 
 def check_stream(path: Path) -> tuple[bool, str]:
-    """Walk the GDSII records: each is a 2-byte big-endian length, a record type and a data type."""
+    """Walk the GDSII records: each is a 2-byte big-endian length, a record type and a data type.
+
+    Records end at ENDLIB. Bytes after ENDLIB must all be zero: real files are often padded with zeros to a block size.
+    """
     data = path.read_bytes()
     if len(data) < 4:
         return False, "file is too short to be GDSII"
-    pos, first, last, count = 0, None, None, 0
-    while pos + 4 <= len(data):
+    pos, first, count = 0, None, 0
+    endlib_end = None
+    while pos < len(data) and endlib_end is None:
+        if pos + 4 > len(data):
+            return False, f"{len(data) - pos} bytes at the end are not a whole record"
         length = int.from_bytes(data[pos:pos + 2], "big")
         if length < 4 or pos + length > len(data):
             return False, f"bad record length {length} at byte {pos}"
         rtype = data[pos + 2]
         if first is None:
             first = rtype
-        last = rtype
         count += 1
         pos += length
-    if pos != len(data):
-        return False, f"{len(data) - pos} trailing bytes after the last record"
+        if rtype == GDS_ENDLIB_RECORD:
+            endlib_end = pos
     if first != GDS_HEADER_RECORD:
         return False, "the first record is not HEADER"
-    if last != GDS_ENDLIB_RECORD:
+    if endlib_end is None:
         return False, "the last record is not ENDLIB"
-    return True, f"valid GDSII stream, {count} records"
+    tail = data[endlib_end:]
+    nonzero = sum(1 for b in tail if b)
+    if nonzero:
+        return False, f"{nonzero} non-zero bytes after ENDLIB"
+    detail = f"valid GDSII stream, {count} records"
+    if tail:
+        detail += f", {len(tail)} zero padding bytes after ENDLIB"
+    return True, detail
 
 
 def sha256(path: Path) -> str:

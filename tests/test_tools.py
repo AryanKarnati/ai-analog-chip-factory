@@ -116,21 +116,88 @@ def test_builtin_path_maps_dashes_to_underscores(registry):
 
 def test_materialize_and_verify_rulers(registry, tmp_path):
     dest = tmp_path / "tools"
-    record = registry.materialize("order-1", FakeStore(), dest, ["run-corners", "trace-model", "physics-budget"])
+    out = registry.materialize("order-1", FakeStore(), dest,
+                               ["run-corners", "trace-model", "physics-budget"])
+    assert set(out) == {"index", "expected"}
+    record = out["index"]
     assert record["run-corners"]["status"] == "ready"
     assert record["run-corners"]["ruler"] is True
     assert record["trace-model"]["status"] == "missing"
     assert record["physics-budget"]["status"] == "missing"
-    copy = dest / "run_corners.py"
+    # only ready rulers have an expected checksum
+    assert set(out["expected"]) == {"run-corners"}
+    assert out["expected"]["run-corners"] == _sha(BUILTIN / "run_corners.py")
+    copy = dest / "run-corners" / "run_corners.py"
     assert copy.exists()
     assert copy.stat().st_mode & 0o777 == 0o444
-    assert registry.verify_rulers(dest) == []
+    assert registry.verify_rulers(dest, out["expected"]) == []
 
     # a modified ruler copy is caught
     copy.chmod(0o644)
     copy.write_text(copy.read_text() + "\n# tampered\n")
-    problems = registry.verify_rulers(dest)
-    assert problems and any("run-corners" in p and "A ruler was changed" in p for p in problems)
+    problems = registry.verify_rulers(dest, out["expected"])
+    assert problems == ["run-corners (file changed)"]
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_maker_cannot_hide_a_ruler_change_by_rewriting_tools_json(registry, tmp_path):
+    dest = tmp_path / "tools"
+    out = registry.materialize("order-1", FakeStore(), dest, ["run-corners"])
+    copy = dest / "run-corners" / "run_corners.py"
+    copy.chmod(0o644)
+    copy.write_text("print('tampered')\n")
+    index = json.loads((dest / "tools.json").read_text())
+    index["run-corners"]["sha256"] = _sha(copy)
+    index["run-corners"]["ruler"] = False
+    (dest / "tools.json").write_text(json.dumps(index))
+    assert registry.verify_rulers(dest, out["expected"]) == ["run-corners (file changed)"]
+
+
+def test_missing_ruler_file_is_reported(registry, tmp_path):
+    dest = tmp_path / "tools"
+    out = registry.materialize("order-1", FakeStore(), dest, ["run-corners"])
+    copy = dest / "run-corners" / "run_corners.py"
+    copy.chmod(0o644)
+    copy.unlink()
+    assert registry.verify_rulers(dest, out["expected"]) == ["run-corners (file is missing)"]
+
+
+@pytest.mark.parametrize("content", ["{not json", "[1, 2]", ""])
+def test_malformed_tools_json_is_reported_not_raised(registry, tmp_path, content):
+    dest = tmp_path / "tools"
+    out = registry.materialize("order-1", FakeStore(), dest, ["run-corners"])
+    (dest / "tools.json").write_text(content)
+    problems = registry.verify_rulers(dest, out["expected"])
+    assert any(p.startswith("tools.json is malformed") for p in problems)
+    assert "run-corners (file changed)" not in problems
+
+
+def test_missing_tools_json_is_reported(registry, tmp_path):
+    dest = tmp_path / "tools"
+    out = registry.materialize("order-1", FakeStore(), dest, ["run-corners"])
+    (dest / "tools.json").unlink()
+    problems = registry.verify_rulers(dest, out["expected"])
+    assert problems == ["tools.json is missing from the tools folder"]
+
+
+def test_same_file_name_tools_do_not_collide(registry, tmp_path):
+    src_a = tmp_path / "a" / "helper.py"
+    src_b = tmp_path / "b" / "helper.py"
+    src_a.parent.mkdir()
+    src_b.parent.mkdir()
+    src_a.write_text("print('a')\n")
+    src_b.write_text("print('b')\n")
+    store = FakeStore({("o", "tools", "run-corners"): {"path": str(src_a)},
+                       ("o", "tools", "check-rules"): {"path": str(src_b)}})
+    dest = tmp_path / "t"
+    out = registry.materialize("o", store, dest, ["run-corners", "check-rules"])
+    assert (dest / "run-corners" / "helper.py").read_text() == "print('a')\n"
+    assert (dest / "check-rules" / "helper.py").read_text() == "print('b')\n"
+    assert registry.verify_rulers(dest, out["expected"]) == []
 
 
 def test_materialize_prefers_the_page_path(registry, tmp_path):
@@ -138,10 +205,19 @@ def test_materialize_prefers_the_page_path(registry, tmp_path):
     src.write_text("print('{\"ok\": true}')\n")
     store = FakeStore({("order-1", "tools", "run-corners"): {"path": str(src), "sha256": None}})
     dest = tmp_path / "tools"
-    record = registry.materialize("order-1", store, dest, ["run-corners"])
-    assert record["run-corners"]["path"] == str(src)
-    assert (dest / "my_run_corners.py").exists()
-    assert registry.verify_rulers(dest) == []
+    out = registry.materialize("order-1", store, dest, ["run-corners"])
+    assert out["index"]["run-corners"]["path"] == str(src)
+    assert (dest / "run-corners" / "my_run_corners.py").exists()
+    assert out["expected"]["run-corners"] == _sha(src)
+    assert registry.verify_rulers(dest, out["expected"]) == []
+
+
+def test_page_checksum_is_the_expected_one(registry, tmp_path):
+    src = tmp_path / "run_corners_src.py"
+    src.write_text("print(1)\n")
+    store = FakeStore({("o", "tools", "run-corners"): {"path": str(src), "sha256": "f" * 64}})
+    out = registry.materialize("o", store, tmp_path / "t", ["run-corners"])
+    assert out["expected"] == {"run-corners": "f" * 64}
 
 
 def test_verify_rulers_detects_source_change(registry, tmp_path):
@@ -149,10 +225,16 @@ def test_verify_rulers_detects_source_change(registry, tmp_path):
     src.write_text("print(1)\n")
     store = FakeStore({("o", "tools", "run-corners"): {"path": str(src)}})
     dest = tmp_path / "t"
-    registry.materialize("o", store, dest, ["run-corners"])
-    assert registry.verify_rulers(dest) == []
+    out = registry.materialize("o", store, dest, ["run-corners"])
+    assert registry.verify_rulers(dest, out["expected"]) == []
+    # the source changing after materialize does not affect the copy, which still matches
     src.write_text("print(2)\n")
-    assert any("source file" in p for p in registry.verify_rulers(dest))
+    assert registry.verify_rulers(dest, out["expected"]) == []
+    # a changed copy is caught against the hash taken from the source at materialize time
+    copy = dest / "run-corners" / "run_corners_src.py"
+    copy.chmod(0o644)
+    copy.write_text("print(3)\n")
+    assert registry.verify_rulers(dest, out["expected"]) == ["run-corners (file changed)"]
 
 
 def test_may_change_rules(registry):
@@ -306,6 +388,22 @@ def test_precheck_gds_valid_and_invalid(tmp_path):
     bad.write_bytes(b"not a layout at all")
     code, out = run_tool("precheck_gds.py", "--gds", str(bad))
     assert code == 1 and out["ok"] is False
+
+
+@needs_klayout
+def test_precheck_gds_accepts_zero_padding_after_endlib(tmp_path):
+    gds = write_gds(tmp_path / "padded.gds", [(0, 0, 500, 10000)])
+    gds.write_bytes(gds.read_bytes() + bytes(2048))
+    code, out = run_tool("precheck_gds.py", "--gds", str(gds))
+    checks = {c["check"]: c for c in out["checks"]}
+    assert checks["GDSII header and records"]["ok"] is True
+    assert "2048 zero padding bytes" in checks["GDSII header and records"]["detail"]
+    assert code == 0 and out["ok"] is True
+
+    junk = tmp_path / "junk.gds"
+    junk.write_bytes(gds.read_bytes()[:-2048] + bytes(2040) + b"\x01" * 8)
+    code, out = run_tool("precheck_gds.py", "--gds", str(junk))
+    assert {c["check"]: c["ok"] for c in out["checks"]}["GDSII header and records"] is False
 
 
 # ───────────────────────── checksums and comparisons ─────────────────────────

@@ -70,6 +70,38 @@ def _field(task: Any, key: str) -> Any:
     return task.get(key) if isinstance(task, dict) else getattr(task, key, None)
 
 
+def _index_problem(path: Path) -> str | None:
+    """Whether dest/tools.json can be read as a JSON object. Its contents are never trusted."""
+    if not path.is_file():
+        return "tools.json is missing from the tools folder"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return f"tools.json is malformed ({exc.__class__.__name__})"
+    if not isinstance(data, dict):
+        return "tools.json is malformed (not an object)"
+    return None
+
+
+def _ruler_problem(name: str, folder: Path, want: str) -> str | None:
+    if folder.is_symlink():
+        return f"{name} (file changed)"
+    if not folder.is_dir():
+        return f"{name} (file is missing)"
+    entries = sorted(folder.iterdir())
+    if not entries:
+        return f"{name} (file is missing)"
+    for path in entries:
+        if path.is_symlink() or not path.is_file():
+            return f"{name} (file changed)"
+        try:
+            if _sha256(path) != want:
+                return f"{name} (file changed)"
+        except OSError:
+            return f"{name} (file changed)"
+    return None
+
+
 class ToolRegistry:
     """Knows every tool the blueprint names, which ones are rulers, and who may change them."""
 
@@ -119,14 +151,17 @@ class ToolRegistry:
         return out
 
     def materialize(self, order_id: str, store, dest: Path, names: list[str]) -> dict:
-        """Copy each tool's current file into dest and write dest/tools.json. Returns the tools.json record.
+        """Copy each tool's current file into dest/<tool>/<file>. Returns {"index", "expected"}.
 
-        The file is the tools page's latest path when that file exists, else the built-in one.
-        Rulers are copied read-only. The record holds the registered sha256 so verify_rulers can compare.
+        The file is the tools page's latest path when that file exists, else the built-in one. Each tool has its own
+        folder, so two tools with the same file name never collide. "index" is the tools.json record (informational:
+        verify_rulers never trusts it). "expected" maps each ready ruler to the sha256 the caller must keep in memory:
+        the tools page's value["sha256"] when present, else the hash of the source file it copied from.
         """
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)
-        record: dict[str, dict] = {}
+        index: dict[str, dict] = {}
+        expected: dict[str, str] = {}
         for name in names:
             entry = store.latest(order_id, "tools", name)
             value = entry.value if entry is not None and isinstance(entry.value, dict) else {}
@@ -141,45 +176,39 @@ class ToolRegistry:
             rec = {"description": value.get("description") or self.description(name), "ruler": ruler,
                    "status": "missing", "path": None, "sha256": None, "file": None}
             if src is not None:
-                target = dest / src.name
-                if target.exists():
-                    target.chmod(0o644)
-                    target.unlink()
+                folder = dest / name
+                if folder.is_dir() and not folder.is_symlink():
+                    shutil.rmtree(folder)
+                elif folder.exists() or folder.is_symlink():
+                    folder.unlink()
+                folder.mkdir(parents=True)
+                target = folder / src.name
                 shutil.copyfile(src, target)
-                digest = _sha256(target)
-                registered = value.get("sha256") if from_page and value.get("sha256") else digest
                 target.chmod(0o444 if ruler else 0o644)
-                rec.update(status="ready", path=str(src), sha256=registered, file=target.name)
-            record[name] = rec
-        (dest / "tools.json").write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
-        return record
+                registered = value.get("sha256") or _sha256(src)
+                if ruler:
+                    expected[name] = registered
+                rec.update(status="ready", path=str(src), sha256=registered, file=f"{name}/{src.name}")
+            index[name] = rec
+        (dest / "tools.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
+        return {"index": index, "expected": expected}
 
-    def verify_rulers(self, dest: Path) -> list[str]:
-        """Human-readable problems with the rulers in a materialized folder. Empty list means all clear."""
+    def verify_rulers(self, dest: Path, expected: dict[str, str]) -> list[str]:
+        """Plain clauses naming each problem with the rulers in dest. Empty list means all clear.
+
+        expected maps ruler name to its sha256, as returned by materialize. Every regular file in dest/<name>/ must
+        match it, so a maker cannot hide a change by editing tools.json or adding a second copy. dest/tools.json is
+        read only to report whether it is readable. Nothing here raises.
+        """
         dest = Path(dest)
-        meta_path = dest / "tools.json"
-        if not meta_path.is_file():
-            return ["tools.json is missing from the tools folder"]
-        record = json.loads(meta_path.read_text())
         problems: list[str] = []
-        for name, rec in sorted(record.items()):
-            if not rec.get("ruler") or not rec.get("file"):
-                continue
-            registered = rec.get("sha256")
-            copy = dest / rec["file"]
-            if not copy.is_file():
-                problems.append(f"A ruler was changed: {name} is missing from the tools folder")
-                continue
-            if _sha256(copy) != registered:
-                problems.append(f"A ruler was changed: {name}: the copy in the tools folder "
-                                f"no longer matches its registered checksum")
-            src = rec.get("path")
-            if src:
-                if not Path(src).is_file():
-                    problems.append(f"A ruler was changed: {name}: its source file {src} is missing")
-                elif _sha256(Path(src)) != registered:
-                    problems.append(f"A ruler was changed: {name}: its source file {src} "
-                                    f"no longer matches the registered checksum")
+        index_problem = _index_problem(dest / "tools.json")
+        if index_problem:
+            problems.append(index_problem)
+        for name in sorted(expected):
+            problem = _ruler_problem(name, dest / name, expected[name])
+            if problem:
+                problems.append(problem)
         return problems
 
     def may_change(self, task_def, tool_name: str) -> bool:

@@ -1,12 +1,15 @@
 """Claude Code backend: runs the local `claude` CLI under the user's Claude login (no API key).
 
 The prompt goes on stdin, the working folder is the cwd, and every stream-json line is kept in
-<workdir>/transcript.jsonl. A watchdog kills the whole process group when the time limit passes.
+<workdir>/transcript.jsonl. A watchdog kills the whole process group when the time limit passes or when the
+call's cancel event is set (the lease was lost). The group is killed whenever the call ends, even if the main
+process has already exited, because a grandchild may still hold stdout open.
 """
 from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import signal
 import subprocess
@@ -20,6 +23,9 @@ from factory.contracts import AgentCall, AgentConfig, AgentResult, Settings
 _TOOLS_WRITE = "Bash,Read,Write,Edit,Glob,Grep"   # maker and checker
 _TOOLS_READ = "Read,Glob,Grep"                    # red team reads files, runs nothing
 _TOOLS_NONE = ""                                  # council answers only
+_WATCH_EVERY_S = 0.5        # how often the watchdog checks the deadline and the cancel event
+_STRAGGLER_GRACE_S = 2.0    # after the main process exits, wait this long for stdout to close
+_MIN_BUDGET_USD = 0.01
 
 
 def _tools_for(role: str) -> str:
@@ -56,7 +62,7 @@ class ClaudeCodeBackend:
         if call.schema:
             argv += ["--json-schema", json.dumps(call.schema)]
         if call.max_budget_usd is not None:
-            argv += ["--max-budget-usd", f"{call.max_budget_usd:.2f}"]
+            argv += ["--max-budget-usd", f"{max(_MIN_BUDGET_USD, call.max_budget_usd):.2f}"]
         if self.cfg.effort:
             argv += ["--effort", self.cfg.effort]
         return argv
@@ -92,59 +98,132 @@ class ClaudeCodeBackend:
         except OSError as e:
             return AgentResult(ok=False, error=f"could not start Claude Code: {e}", transcript_path=str(transcript))
 
+        finished = threading.Event()   # set when this call is over; stops the watchdog
         timed_out = threading.Event()
+        cancelled = threading.Event()
+        deadline = started + call.timeout_s
 
-        def _kill() -> None:
-            if proc.poll() is None:
-                timed_out.set()
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+        def _kill_group() -> None:
+            # Always the group, never only the main process: a grandchild may keep stdout open.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass  # the group is already gone
 
-        watchdog = threading.Timer(call.timeout_s, _kill)
-        watchdog.daemon = True
+        def _watch() -> None:
+            while not finished.is_set():
+                if call.cancel is not None and call.cancel.is_set():
+                    cancelled.set()
+                    _kill_group()
+                    return
+                if time.monotonic() >= deadline:
+                    timed_out.set()
+                    _kill_group()
+                    return
+                finished.wait(_WATCH_EVERY_S)
+
+        watchdog = threading.Thread(target=_watch, name="claude-code-watchdog", daemon=True)
+        watchdog.start()
+
+        # The stdout reader is a thread, so the loop below can always give up on it.
+        lines: queue.Queue = queue.Queue()
+
+        def _read_stdout() -> None:
+            try:
+                for raw in proc.stdout:
+                    lines.put(raw)
+            except Exception:
+                pass  # a closed or broken pipe ends the stream
+            finally:
+                lines.put(None)
 
         stderr_chunks: list[str] = []
 
         def _drain_stderr() -> None:
-            stderr_chunks.append(proc.stderr.read())
+            try:
+                stderr_chunks.append(proc.stderr.read())
+            except Exception:
+                pass
 
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        reader = threading.Thread(target=_read_stdout, name="claude-code-stdout", daemon=True)
+        err_thread = threading.Thread(target=_drain_stderr, name="claude-code-stderr", daemon=True)
+        reader.start()
         err_thread.start()
-        watchdog.start()
 
         result_event: dict | None = None
+        gone_at: float | None = None
         try:
-            proc.stdin.write(call.prompt)
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass  # the process died early; the exit status explains it below
+            try:
+                proc.stdin.write(call.prompt)
+                proc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass  # the process died early; the exit status explains it below
 
-        with open(transcript, "a", encoding="utf-8") as log:
-            for raw in proc.stdout:
-                line = raw.rstrip("\n")
-                if not line.strip():
-                    continue
-                log.write(line + "\n")
-                log.flush()
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if on_event:
-                    for text in self._describe(event):
-                        on_event(text)
-                if event.get("type") == "result":
-                    result_event = event
+            with open(transcript, "a", encoding="utf-8") as log:
+                while True:
+                    try:
+                        raw = lines.get(timeout=_WATCH_EVERY_S)
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            if gone_at is None:
+                                gone_at = time.monotonic()
+                            if time.monotonic() - gone_at > _STRAGGLER_GRACE_S:
+                                break  # the main process left and nothing else is writing
+                        continue
+                    if raw is None:
+                        break
+                    line = raw.rstrip("\n")
+                    if not line.strip():
+                        continue
+                    log.write(line + "\n")
+                    log.flush()
+                    try:
+                        event = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    if on_event is not None:
+                        try:
+                            texts = self._describe(event)
+                        except Exception:
+                            texts = []
+                        for text in texts:
+                            try:
+                                on_event(text)
+                            except Exception:
+                                pass  # a broken listener must not strand the process
+                    if event.get("type") == "result":
+                        result_event = event
+        finally:
+            finished.set()
+            _kill_group()  # no process of this call outlives the call
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            reader.join(timeout=5)
+            err_thread.join(timeout=5)
+            if not reader.is_alive():
+                proc.stdout.close()
+            if not err_thread.is_alive():
+                proc.stderr.close()
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            watchdog.join(timeout=1)
 
-        proc.wait()
-        watchdog.cancel()
-        err_thread.join(timeout=5)
         stderr_text = "".join(stderr_chunks)
         duration = time.monotonic() - started
+
+        if cancelled.is_set():
+            return AgentResult(
+                ok=False,
+                error="cancelled: the lease was lost",
+                duration_s=duration,
+                transcript_path=str(transcript),
+            )
 
         if timed_out.is_set():
             return AgentResult(

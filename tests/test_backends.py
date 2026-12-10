@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -213,6 +214,20 @@ def test_dryrun_checker_files_pass_and_fail_correctly(tmp_path, value, expect_pa
             assert proc.returncode != 0
 
 
+def test_dryrun_maker_stops_early_when_cancelled(tmp_path):
+    sim = _fast_sim()  # 1.0 time unit
+    backend = DryRunBackend(AgentConfig("dryrun"), Settings(dryrun_speed=1.0), sim=sim)
+    cancel = threading.Event()
+    threading.Timer(0.1, cancel.set).start()
+    call = _call(tmp_path / "cancel-dry")
+    call.cancel = cancel
+    t0 = time.monotonic()
+    res = backend.run(call)
+    assert time.monotonic() - t0 < 0.6
+    assert res.ok is False
+    assert res.error == "cancelled: the lease was lost"
+
+
 def test_dryrun_redteam_always_passes(tmp_path):
     backend = DryRunBackend(AgentConfig("dryrun"), _settings())
     res = backend.run(_call(tmp_path / "rt", role="redteam"))
@@ -381,7 +396,8 @@ def test_command_backend_runs_template_and_parses_last_json(tmp_path):
     res = backend.run(_cc_call(workdir, role="maker"))
     assert res.ok, res.error
     assert res.data == {"last": str(workdir / "prompt.txt")}
-    assert (workdir / "prompt.txt").read_text() == "Build the thing."
+    prompt = (workdir / "prompt.txt").read_text()
+    assert prompt.startswith("Build the thing.")
     assert json.loads((workdir / "schema.json").read_text()) == MAKER_SCHEMA
     assert "noise" in (workdir / "transcript.txt").read_text()
 
@@ -392,6 +408,62 @@ def test_command_backend_no_json_is_not_ok(tmp_path):
     assert res.ok is False
 
 
+def test_command_backend_non_zero_exit_is_not_ok(tmp_path):
+    script = "import json, sys; print(json.dumps({'answer': 1})); sys.exit(2)"
+    cfg = AgentConfig("command", command=[sys.executable, "-c", script])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "exit2", schema=False))
+    assert res.ok is False
+    assert "command exit 2" in res.error
+
+
+def test_command_backend_parses_pretty_printed_multiline_json(tmp_path):
+    script = "import json; print('thinking...'); print(json.dumps({'choice': 'x', 'nested': {'a': [1, 2]}}, indent=2))"
+    cfg = AgentConfig("command", command=[sys.executable, "-c", script])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "pretty", schema=False))
+    assert res.ok, res.error
+    assert res.data == {"choice": "x", "nested": {"a": [1, 2]}}
+
+
+def test_command_backend_parses_fenced_json_and_takes_the_last_object(tmp_path):
+    script = (
+        "import json\n"
+        "print('first draft:')\n"
+        "print('```json\\n' + json.dumps({'choice': 'old'}) + '\\n```')\n"
+        "print('final:')\n"
+        "print('```json')\n"
+        "print(json.dumps({'choice': 'new', 'argument': 'a {brace} in text'}, indent=2))\n"
+        "print('```')\n"
+    )
+    cfg = AgentConfig("command", command=[sys.executable, "-c", script])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "fenced", schema=False))
+    assert res.ok, res.error
+    assert res.data == {"choice": "new", "argument": "a {brace} in text"}
+
+
+def test_command_backend_appends_schema_to_the_prompt_file(tmp_path):
+    cfg = AgentConfig("command", command=[sys.executable, "-c", "print('{}')", "{prompt_file}"])
+    workdir = tmp_path / "schema"
+    res = CommandBackend(cfg, _settings()).run(_cc_call(workdir, role="maker"))
+    assert res.ok, res.error
+    prompt = (workdir / "prompt.txt").read_text()
+    assert prompt.startswith("Build the thing.")
+    assert "Answer with one JSON object matching this schema:\n" in prompt
+    assert json.dumps(MAKER_SCHEMA) in prompt
+
+
+def test_command_backend_cancel_kills_the_process_group(tmp_path):
+    cfg = AgentConfig("command", command=[sys.executable, "-c", "import time; time.sleep(30)"])
+    cancel = threading.Event()
+    threading.Timer(0.5, cancel.set).start()
+    call = _cc_call(tmp_path / "cmd-cancel", schema=False, timeout_s=60)
+    call.cancel = cancel
+    t0 = time.monotonic()
+    res = CommandBackend(cfg, _settings()).run(call)
+    assert time.monotonic() - t0 < 5
+    assert res.ok is False
+    assert res.error == "cancelled: the lease was lost"
+
+
 def test_command_backend_placeholders_expand_workdir_and_model(tmp_path):
     script = "import sys, json; print(json.dumps({'args': sys.argv[1:]}))"
     cfg = AgentConfig("command", model="m1", command=[sys.executable, "-c", script, "{workdir}", "{model}", "{schema_file}"])
@@ -399,6 +471,61 @@ def test_command_backend_placeholders_expand_workdir_and_model(tmp_path):
     res = CommandBackend(cfg, _settings()).run(_cc_call(workdir))
     assert res.ok
     assert res.data["args"] == [str(workdir), "m1", str(workdir / "schema.json")]
+
+
+def test_claude_code_budget_is_clamped_to_one_cent(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "clamp", budget=0.001))
+    assert res.ok, res.error
+    argv = _logged(fake_claude)[-1]["argv"]
+    assert argv[argv.index("--max-budget-usd") + 1] == "0.01"
+
+
+def test_claude_code_on_event_raising_does_not_leave_the_process_running(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
+
+    def boom(text):
+        raise RuntimeError("listener exploded")
+
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "boom", timeout_s=1), on_event=boom)
+    assert res.ok is False
+    assert res.error == "timed out after 1 s"
+    pid = _logged(fake_claude)[-1]["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_claude_code_cancel_stops_the_process_quickly(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
+    cancel = threading.Event()
+    threading.Timer(0.5, cancel.set).start()
+    call = _cc_call(tmp_path / "cancel", timeout_s=30)
+    call.cancel = cancel
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    t0 = time.monotonic()
+    res = backend.run(call)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.5, elapsed
+    assert res.ok is False
+    assert res.error == "cancelled: the lease was lost"
+    pid = _logged(fake_claude)[-1]["pid"]
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+
+
+def test_claude_code_grandchild_holding_stdout_does_not_hang(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "grandchild")
+    monkeypatch.setenv("FAKE_CLAUDE_OUTPUT", json.dumps({"summary": "left behind", "numbers": []}))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    timeout = 20
+    t0 = time.monotonic()
+    res = backend.run(_cc_call(tmp_path / "grand", timeout_s=timeout))
+    elapsed = time.monotonic() - t0
+    assert elapsed < timeout, elapsed
+    assert res.ok, res.error
+    assert res.data == {"summary": "left behind", "numbers": []}
 
 
 # ───────────────────────── dispatch ─────────────────────────
