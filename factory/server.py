@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 
 from factory import contracts, presets
 from factory.blueprint import Blueprint
-from factory.contracts import FOUNDRY_LEASE, PAGES, Settings, Status
+from factory.contracts import FOUNDRY_LEASE, PAGES, SANDBOX_MODES, Settings, Status
 from factory.engine import Engine
 from factory.loops import LoopPool, Supervisor
 from factory.store import Store
@@ -32,6 +32,10 @@ SETTINGS_NOTE = ("The new settings apply to orders placed from now on. Running o
 FOUNDRY_NONE = "Nothing is waiting for the foundry."
 TAIL_DEFAULT = 200
 TRANSCRIPT_FILES = ("transcript.jsonl", "transcript.txt")
+AGENT_TYPES = ("dryrun", "claude-code", "command")
+FOUNDRIES = ("dryrun", "local-precheck", "manual")
+POOL_MIN, POOL_MAX = 1, 32
+CHECKER_TRANSCRIPT = "Checker transcripts are not shown: they hold the sealed test."
 
 
 class _MissingTaskLoop:
@@ -108,7 +112,7 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     runs.mkdir(parents=True, exist_ok=True)
     store = Store(runs / "factory.sqlite")
     blueprint = Blueprint.load()
-    tools = ToolRegistry(blueprint)
+    tools = ToolRegistry(blueprint, runs_dir=runs)
     engine = Engine(store, blueprint, runs, settings=settings, tools=tools)
     taskloop = _make_taskloop(engine, tools, runs)
     pool = LoopPool(engine, taskloop, size=engine.settings.pool_size)
@@ -116,13 +120,14 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if hasattr(engine, "recover"):
+            engine.recover()          # leases held by a previous run go back to the ready list
         if start_loops:
             pool.start()
             supervisor.start()
         yield
-        if start_loops:
-            supervisor.stop()
-            pool.stop(timeout=10)
+        supervisor.stop()
+        pool.stop(timeout=10)         # also cancels the agents in flight
 
     app = FastAPI(title="Analog Chip Factory", lifespan=lifespan)
     app.state.runs_dir = runs
@@ -153,6 +158,27 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
 
     def counts(oid: str) -> dict:
         return engine.snapshot(oid, after_event=2 ** 62)["counts"]
+
+    def check_settings(raw: dict) -> None:
+        """Plain sentences for the settings a person can get wrong. Raises 422 on the first problem."""
+        for label, cfg in [("The maker", raw.get("maker")), ("The checker", raw.get("checker"))] + \
+                [("A council member", c) for c in (raw.get("council") or [])]:
+            kind = cfg.get("type") if isinstance(cfg, dict) else None
+            if kind not in AGENT_TYPES:
+                raise HTTPException(422, f"{label} uses an agent type that is not known: {kind}. "
+                                         f"The agent types are: {', '.join(AGENT_TYPES)}.")
+        if raw.get("foundry") not in FOUNDRIES:
+            raise HTTPException(422, f"The foundry {raw.get('foundry')} is not known. "
+                                     f"The foundries are: {', '.join(FOUNDRIES)}.")
+        if raw.get("sandbox") not in SANDBOX_MODES:
+            raise HTTPException(422, f"The sandbox mode {raw.get('sandbox')} is not known. "
+                                     f"The sandbox modes are: {', '.join(SANDBOX_MODES)}.")
+        try:
+            loops = int(raw.get("pool_size"))
+        except (TypeError, ValueError):
+            loops = None
+        if loops is None or not POOL_MIN <= loops <= POOL_MAX:
+            raise HTTPException(422, f"The number of loops must be from {POOL_MIN} to {POOL_MAX}.")
 
     def order_view(oid: str) -> dict:
         o = need_order(oid)
@@ -186,6 +212,7 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         for k, v in body.items():
             if k in names:
                 current[k] = v            # maker, checker and council are replaced whole when given
+        check_settings(current)
         try:
             new = Settings.from_dict(current)
             new.pool_size = int(new.pool_size)
@@ -194,7 +221,7 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
             new.cap_usd = float(new.cap_usd)
         except (TypeError, ValueError) as e:
             raise HTTPException(422, f"The settings could not be read: {e}")
-        if new.pool_size < 1 or new.approaches < 1 or new.max_tries < 1 or new.cap_usd <= 0:
+        if new.approaches < 1 or new.max_tries < 1 or new.cap_usd <= 0:
             raise HTTPException(422, "Loops, approaches and max tries must be 1 or more, and the spend cap above zero.")
         engine.update_settings(new)
         pool.resize(new.pool_size)
@@ -264,7 +291,9 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     @app.get("/api/orders/{oid}/snapshot")
     def snapshot(oid: str, after: int = 0):
         need_order(oid)
-        return engine.snapshot(oid, after_event=after)
+        snap = engine.snapshot(oid, after_event=after)
+        snap["spent_usd"] = engine.spent(oid)     # the total over every run, not this run's
+        return snap
 
     @app.get("/api/orders/{oid}/tasks")
     def list_tasks(oid: str):
@@ -297,6 +326,8 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         a = store.get_attempt(aid)
         if a is None or a.order_id != oid:
             raise HTTPException(404, f"There is no try {aid} in order {oid}.")
+        if a.role == "checker":
+            raise HTTPException(403, CHECKER_TRANSCRIPT)
         folder = _attempt_folder(a.workdir, runs, oid)
         if folder is None:
             raise HTTPException(404, "There is no transcript for this try yet.")

@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from factory.contracts import AgentCall, AgentConfig, AgentResult, Settings
+from factory.contracts import SANDBOX_MODES, AgentCall, AgentConfig, AgentResult, Settings
 
 _TOOLS_WRITE = "Bash,Read,Write,Edit,Glob,Grep"   # maker and checker
 _TOOLS_READ = "Read,Glob,Grep"                    # red team reads files, runs nothing
@@ -40,6 +40,49 @@ def _short(text: str, n: int = 120) -> str:
     return " ".join(str(text).split())[:n]
 
 
+SANDBOX_MISSING = "The sandbox is required but bubblewrap and socat are not installed."
+
+
+def sandbox_available() -> bool:
+    """True when both bubblewrap (bwrap) and socat are on PATH: the two programs the sandbox needs."""
+    return shutil.which("bwrap") is not None and shutil.which("socat") is not None
+
+
+def _abs(path) -> str:
+    return str(Path(path).resolve())
+
+
+def _deny_rules(deny_paths: list) -> list[str]:
+    """Claude Code permission rules that keep the agent out of each path.
+
+    Every path gets Read and Edit on itself and on everything under it. A folder may not exist yet when the call
+    starts (a checker folder is made later), so the folder rule is never left out. An existing regular file gets only
+    the rules on itself. An absolute path /a/b becomes //a/b in the rule.
+    """
+    rules: list[str] = []
+    for raw in deny_paths:
+        p = _abs(raw).rstrip("/")
+        rules += [f"Read(/{p})", f"Edit(/{p})"]
+        if not Path(p).is_file():
+            rules += [f"Read(/{p}/**)", f"Edit(/{p}/**)"]
+    return rules
+
+
+def _settings_for(call: AgentCall, mode: str, sandbox_domains: list[str]) -> dict:
+    """The --settings object for one call: permission deny rules, and the sandbox block when it applies."""
+    settings: dict = {"permissions": {"deny": _deny_rules(call.deny_paths)}}
+    if mode != "off" and sandbox_available():
+        settings["sandbox"] = {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+            "failIfUnavailable": True,
+            "filesystem": {"denyRead": [_abs(p) for p in call.deny_paths]},
+            "network": {"allowedDomains": list(sandbox_domains)},
+        }
+    return settings
+
+
 class ClaudeCodeBackend:
     name = "claude-code"
 
@@ -48,7 +91,7 @@ class ClaudeCodeBackend:
         self.settings = settings
         self.family = cfg.family
 
-    def _argv(self, exe: str, call: AgentCall) -> list[str]:
+    def _argv(self, exe: str, call: AgentCall, settings: dict | None = None) -> list[str]:
         argv = [
             exe, "-p",
             "--output-format", "stream-json",
@@ -65,6 +108,8 @@ class ClaudeCodeBackend:
             argv += ["--max-budget-usd", f"{max(_MIN_BUDGET_USD, call.max_budget_usd):.2f}"]
         if self.cfg.effort:
             argv += ["--effort", self.cfg.effort]
+        if settings and (settings.get("permissions", {}).get("deny") or "sandbox" in settings):
+            argv += ["--settings", json.dumps(settings)]
         return argv
 
     def run(self, call: AgentCall, on_event: Callable[[str], None] | None = None) -> AgentResult:
@@ -72,6 +117,11 @@ class ClaudeCodeBackend:
         workdir = Path(call.workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         transcript = workdir / "transcript.jsonl"
+
+        mode = self.settings.sandbox if self.settings.sandbox in SANDBOX_MODES else "auto"
+        if mode == "required" and not sandbox_available():
+            return AgentResult(ok=False, error=SANDBOX_MISSING, transcript_path=str(transcript))
+        settings = _settings_for(call, mode, self.settings.sandbox_domains)
 
         exe = shutil.which(os.environ.get("CLAUDE_CODE_BIN", "claude"))
         if exe is None:
@@ -81,7 +131,7 @@ class ClaudeCodeBackend:
                 transcript_path=str(transcript),
             )
 
-        argv = self._argv(exe, call)
+        argv = self._argv(exe, call, settings)
         try:
             proc = subprocess.Popen(
                 argv,

@@ -93,6 +93,8 @@ def cmd_run(args) -> int:
     store, engine, tools, root = _open(args.runs)
     pool = sup = None
     try:
+        if hasattr(engine, "recover"):
+            engine.recover()          # leases left by a run that stopped early go back to the ready list
         oid = args.order
         o = _need_order(store, oid)
         if o is None:
@@ -161,7 +163,7 @@ def cmd_status(args) -> int:
             print(o["note"])
         print(f"done {c['done']} · active {c['active']} · ready {c['ready']} · blocked {c['blocked']} · "
               f"person {c['person']}")
-        print(f"Spent ${snap['spent_usd']:.2f}")
+        print(f"Spent ${engine.spent(args.order):.2f}")
         for w in snap["waiting"]:
             if w["kind"] == "sign":
                 print(f"Waiting for a signature: {w['task']} ({w['label']})")
@@ -223,11 +225,20 @@ def cmd_doctor(args) -> int:
     try:
         health = tools.health()
         for group, items in health.items():
+            if group == "sandbox":
+                continue              # printed on its own line below
             print(f"{group}:")
             for name, path in items.items():
                 mark = "found  " if path else "missing"
                 print(f"  {mark} {name:<16} {path or ''}")
+        sandbox = health["sandbox"]
+        if sandbox["available"]:
+            print("sandbox: available (bubblewrap and socat found)")
+        else:
+            print("sandbox: missing. Live agents' shell commands are not isolated. "
+                  "Install with: sudo apt install bubblewrap socat")
         s = engine.settings
+        print(f"sandbox setting: {s.sandbox}")
         print("P5 (the checker is from another model family than the maker):")
         verdict = "ok" if s.p5_ok() else "NOT OK"
         print(f"  {verdict}: maker family {s.maker.family!r}, checker family {s.checker.family!r}")

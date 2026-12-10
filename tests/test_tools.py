@@ -257,6 +257,54 @@ def test_health_shape(registry):
         assert h["programs"]["ngspice"]
 
 
+def test_maker_built_tool_under_runs_dir_is_materialized_not_builtin(tmp_path):
+    runs = tmp_path / "runs"
+    stored = runs / "order-1" / "pages" / "tools" / "run-corners" / "0123456789abcdef" / "run_corners.py"
+    stored.parent.mkdir(parents=True)
+    stored.write_text("print('made by the maker')\n")
+    reg = ToolRegistry(load_blueprint(), builtin_dir=BUILTIN, runs_dir=runs)
+    rel = "pages/tools/run-corners/0123456789abcdef/run_corners.py"
+    store = FakeStore({("order-1", "tools", "run-corners"): {"path": rel, "sha256": None}})
+    dest = tmp_path / "tools"
+    out = reg.materialize("order-1", store, dest, ["run-corners"])
+    copied = dest / "run-corners" / "run_corners.py"
+    assert copied.read_text() == "print('made by the maker')\n"
+    assert out["index"]["run-corners"]["path"] == str(stored)
+    assert out["expected"]["run-corners"] == _sha(stored)
+    assert reg.verify_rulers(dest, out["expected"]) == []
+
+
+def test_relative_page_path_is_not_read_from_the_current_directory(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    cwd = tmp_path / "cwd"
+    (cwd / "pages" / "tools" / "x").mkdir(parents=True)
+    (cwd / "pages" / "tools" / "x" / "run_corners.py").write_text("wrong place\n")
+    monkeypatch.chdir(cwd)
+    reg = ToolRegistry(load_blueprint(), builtin_dir=BUILTIN, runs_dir=runs)
+    store = FakeStore({("order-1", "tools", "run-corners"): {"path": "pages/tools/x/run_corners.py"}})
+    out = reg.materialize("order-1", store, tmp_path / "t", ["run-corners"])
+    assert out["index"]["run-corners"]["path"] == str(BUILTIN / "run_corners.py")
+
+
+def test_health_reports_the_sandbox_tools(registry, monkeypatch):
+    real = shutil.which
+
+    def only(present):
+        def which(name, *a, **k):
+            if name in ("bwrap", "socat"):
+                return f"/usr/bin/{name}" if name in present else None
+            return real(name, *a, **k)
+        return which
+
+    monkeypatch.setattr(shutil, "which", only(("bwrap",)))
+    assert registry.health()["sandbox"] == {"bwrap": "/usr/bin/bwrap", "socat": None, "available": False}
+    monkeypatch.setattr(shutil, "which", only(("bwrap", "socat")))
+    assert registry.health()["sandbox"] == {"bwrap": "/usr/bin/bwrap", "socat": "/usr/bin/socat", "available": True}
+    monkeypatch.setattr(shutil, "which", only(()))
+    assert registry.health()["sandbox"] == {"bwrap": None, "socat": None, "available": False}
+
+
 # ───────────────────────── built-in tools: help and missing programs ─────────────────────────
 
 @pytest.mark.parametrize("script", sorted(p.name for p in BUILTIN.glob("*.py")))

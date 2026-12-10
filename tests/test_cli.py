@@ -1,4 +1,7 @@
 """Tests for factory/__main__.py (DESIGN.md §8.3). main() is called directly. No model calls."""
+import shutil
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -98,3 +101,57 @@ def test_run_auto_sign_finishes_a_dryrun_order(runs_dir, capsys):
     assert main(["run", "order-1", "--auto-sign", "--timeout", "60", "--runs", str(runs_dir)]) == 0
     out = capsys.readouterr().out
     assert "finish" in out or "finished" in out
+
+
+def _which_with(monkeypatch, present):
+    """shutil.which that finds bwrap and socat only when named in `present`; everything else is the real lookup."""
+    real = shutil.which
+
+    def which(name, *a, **k):
+        if name in ("bwrap", "socat"):
+            return f"/usr/bin/{name}" if name in present else None
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(shutil, "which", which)
+
+
+def test_doctor_says_the_sandbox_is_available(runs_dir, capsys, monkeypatch):
+    _which_with(monkeypatch, present=("bwrap", "socat"))
+    assert main(["doctor", "--runs", str(runs_dir)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert "sandbox: available (bubblewrap and socat found)" in out
+    assert "sandbox setting: auto" in out
+    assert not any(line.startswith("sandbox:") and "missing" in line for line in out)
+
+
+def test_doctor_says_the_sandbox_is_missing_and_how_to_install_it(runs_dir, capsys, monkeypatch):
+    _which_with(monkeypatch, present=("socat",))
+    assert main(["doctor", "--runs", str(runs_dir)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert ("sandbox: missing. Live agents' shell commands are not isolated. "
+            "Install with: sudo apt install bubblewrap socat") in out
+
+
+def test_doctor_prints_the_current_sandbox_setting(runs_dir, capsys, monkeypatch):
+    from factory.blueprint import Blueprint
+    from factory.engine import Engine
+    from factory.store import Store
+
+    _which_with(monkeypatch, present=())
+    store = Store(runs_dir / "factory.sqlite")
+    engine = Engine(store, Blueprint.load(), runs_dir)
+    engine.update_settings(Settings.from_dict({**engine.settings.to_dict(), "sandbox": "off"}))
+    store.close()
+    assert main(["doctor", "--runs", str(runs_dir)]) == 0
+    assert "sandbox setting: off" in capsys.readouterr().out.splitlines()
+
+
+def test_run_recovers_leases_before_it_looks_at_the_order(runs_dir, capsys, monkeypatch):
+    calls = []
+    fake = types.ModuleType("factory.taskloop")
+    fake.TaskLoop = lambda engine, tools, root: object()
+    monkeypatch.setitem(sys.modules, "factory.taskloop", fake)
+    monkeypatch.setattr("factory.engine.Engine.recover", lambda self: calls.append("recover") or 0, raising=False)
+    assert main(["run", "order-404", "--runs", str(runs_dir)]) == 1
+    assert calls == ["recover"]
+    assert "There is no order named order-404." in capsys.readouterr().err

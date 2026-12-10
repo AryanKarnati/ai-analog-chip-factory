@@ -12,6 +12,8 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from factory import contracts
+
 BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
 
 TOOL_INFO: dict[str, str] = {
@@ -105,10 +107,11 @@ def _ruler_problem(name: str, folder: Path, want: str) -> str | None:
 class ToolRegistry:
     """Knows every tool the blueprint names, which ones are rulers, and who may change them."""
 
-    def __init__(self, blueprint, builtin_dir: Path | None = None):
+    def __init__(self, blueprint, builtin_dir: Path | None = None, runs_dir: Path | None = None):
         self._tasks = list(blueprint.raw.get("tasks", []))
         self._makers = set(blueprint.maker_tools)
         self._builtin = Path(builtin_dir) if builtin_dir is not None else BUILTIN_DIR
+        self._runs = Path(runs_dir) if runs_dir is not None else contracts.RUNS_DIR
         self._names: list[str] = []
         for task in self._tasks:
             for name in task.get("tools") or []:
@@ -153,10 +156,11 @@ class ToolRegistry:
     def materialize(self, order_id: str, store, dest: Path, names: list[str]) -> dict:
         """Copy each tool's current file into dest/<tool>/<file>. Returns {"index", "expected"}.
 
-        The file is the tools page's latest path when that file exists, else the built-in one. Each tool has its own
-        folder, so two tools with the same file name never collide. "index" is the tools.json record (informational:
-        verify_rulers never trusts it). "expected" maps each ready ruler to the sha256 the caller must keep in memory:
-        the tools page's value["sha256"] when present, else the hash of the source file it copied from.
+        The file is the tools page's latest path when that file exists, else the built-in one. A relative page path
+        is taken from runs/<order_id>/ (where the engine stores maker-built tools), not from the current directory.
+        Each tool has its own folder, so two tools with the same file name never collide. "index" is the tools.json
+        record (informational: verify_rulers never trusts it). "expected" maps each ready ruler to the sha256 the
+        caller must keep in memory: the tools page's value["sha256"] when present, else the hash of the source file.
         """
         dest = Path(dest)
         dest.mkdir(parents=True, exist_ok=True)
@@ -167,10 +171,13 @@ class ToolRegistry:
             value = entry.value if entry is not None and isinstance(entry.value, dict) else {}
             page_path = value.get("path")
             src: Path | None = None
-            from_page = False
-            if page_path and Path(page_path).is_file():
-                src, from_page = Path(page_path), True
-            else:
+            if page_path:
+                candidate = Path(page_path)
+                if not candidate.is_absolute():
+                    candidate = self._runs / order_id / candidate
+                if candidate.is_file():
+                    src = candidate
+            if src is None:
                 src = self.builtin_path(name)
             ruler = self.is_ruler(name)
             rec = {"description": value.get("description") or self.description(name), "ruler": ruler,
@@ -222,7 +229,7 @@ class ToolRegistry:
         return True
 
     def health(self) -> dict:
-        """Which programs and process kits this machine has. A missing one is None."""
+        """Which programs, process kits and sandbox tools this machine has. A missing one is None."""
         def found(path) -> str | None:
             return str(path) if path else None
 
@@ -247,4 +254,6 @@ class ToolRegistry:
             "ihp-sg13g2": found(ihp if ihp.is_dir() else None),
             "PDK_ROOT": pdk_root,
         }
-        return {"programs": programs, "pdks": pdks}
+        bwrap, socat = shutil.which("bwrap"), shutil.which("socat")
+        sandbox = {"bwrap": found(bwrap), "socat": found(socat), "available": bool(bwrap and socat)}
+        return {"programs": programs, "pdks": pdks, "sandbox": sandbox}

@@ -46,7 +46,13 @@ class LoopPool:
                 self._spawn()
 
     def stop(self, timeout: float = 10) -> None:
-        """Ask every loop to stop after its current task, then wait up to `timeout` seconds in total."""
+        """Cancel the agents in flight, ask every loop to stop, then wait up to `timeout` seconds in total."""
+        cancel_all = getattr(self.taskloop, "cancel_all", None)
+        if callable(cancel_all):
+            try:
+                cancel_all()
+            except Exception:
+                log.exception("could not cancel the agents in flight")
         with self._lock:
             self._running = False
             everyone = list(self._loops.values()) + list(self._retiring.values())

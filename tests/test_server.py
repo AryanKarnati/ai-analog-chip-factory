@@ -236,3 +236,64 @@ def test_council_and_loops_start_empty(client, oid):
 def test_blueprint_and_settings_shape(client):
     bp = client.get("/api/blueprint").json()
     assert len(bp["tasks"]) == 65
+
+
+# ───────────────────────── hardening: checker transcripts, settings, health, restarts ─────────────────────────
+
+def test_checker_transcript_is_refused_with_403(app, client, oid, runs_dir):
+    folder = runs_dir / oid / "tasks" / "trace-ops" / "checker-1"
+    folder.mkdir(parents=True)
+    (folder / "transcript.txt").write_text("tool: Write\nfinal: wrote the hidden test\n")
+    aid = app.state.store.start_attempt(Attempt(order_id=oid, task_id="trace-ops", try_n=1, approach=0,
+                                                role="checker", workdir=str(folder)))
+    r = client.get(f"/api/orders/{oid}/attempts/{aid}/transcript")
+    assert r.status_code == 403
+    assert r.json() == {"detail": "Checker transcripts are not shown: they hold the sealed test."}
+    assert "final: wrote" not in r.text
+
+
+@pytest.mark.parametrize("body, phrase", [
+    ({"maker": {"type": "telepathy", "family": "x"}}, "telepathy"),
+    ({"checker": {"type": "carrier-pigeon", "family": "x"}}, "carrier-pigeon"),
+    ({"council": [{"type": "magic", "family": "x"}]}, "magic"),
+    ({"foundry": "courier"}, "courier"),
+    ({"sandbox": "maybe"}, "maybe"),
+    ({"pool_size": 0}, "from 1 to 32"),
+    ({"pool_size": 33}, "from 1 to 32"),
+])
+def test_settings_refusals_are_422_with_a_sentence(client, body, phrase):
+    r = client.put("/api/settings", json=body)
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert phrase in detail
+    assert detail.endswith(".")
+
+
+def test_settings_accept_the_edges(client):
+    assert client.put("/api/settings", json={"pool_size": 1, "sandbox": "required"}).status_code == 200
+    r = client.put("/api/settings", json={"pool_size": 32, "sandbox": "off", "foundry": "manual"})
+    assert r.status_code == 200, r.text
+    assert r.json()["pool_size"] == 32 and r.json()["sandbox"] == "off"
+
+
+def test_health_has_the_sandbox_block(client):
+    h = client.get("/api/health").json()
+    assert set(h["sandbox"]) == {"bwrap", "socat", "available"}
+    assert h["sandbox"]["available"] == bool(h["sandbox"]["bwrap"] and h["sandbox"]["socat"])
+
+
+def test_startup_recovers_leases_and_shutdown_stops_the_pool(app, runs_dir, monkeypatch):
+    calls = []
+    monkeypatch.setattr(app.state.engine, "recover", lambda: calls.append("recover") or 0, raising=False)
+    real_stop = app.state.pool.stop
+    monkeypatch.setattr(app.state.pool, "stop", lambda timeout=10: calls.append("pool.stop") or real_stop(timeout))
+    assert app.state.tools._runs == runs_dir
+    with TestClient(app):
+        assert calls == ["recover"]
+    assert calls == ["recover", "pool.stop"]
+
+
+def test_order_and_snapshot_show_the_total_spend(app, client, oid, monkeypatch):
+    monkeypatch.setattr(app.state.engine, "spent", lambda order_id: 2.25)
+    assert client.get(f"/api/orders/{oid}").json()["spent_usd"] == 2.25
+    assert client.get(f"/api/orders/{oid}/snapshot").json()["spent_usd"] == 2.25

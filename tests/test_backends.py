@@ -1,6 +1,7 @@
 """Tests for factory/backends. Nothing here calls a real model: the Claude Code backend runs tests/fake_claude.py."""
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from factory.backends import ClaudeCodeBackend, CommandBackend, DryRunBackend, make_backend
+from factory.backends.claude_code import SANDBOX_MISSING, sandbox_available
 from factory.contracts import MAKER_SCHEMA, AgentCall, AgentConfig, Settings
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -542,3 +544,139 @@ def test_make_backend_dispatch():
 def test_make_backend_unknown_type_raises():
     with pytest.raises(ValueError):
         make_backend(AgentConfig("telepathy"), _settings())
+
+
+# ───────────────────────── sandbox and deny rules ─────────────────────────
+
+def _fake_which(monkeypatch, present=()):
+    """shutil.which that finds bwrap and socat only when named in `present`; everything else is the real lookup."""
+    real = shutil.which
+
+    def which(name, *a, **k):
+        if name in ("bwrap", "socat"):
+            return f"/usr/bin/{name}" if name in present else None
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(shutil, "which", which)
+
+
+def _sent_settings(log: Path) -> dict | None:
+    """The JSON the fake CLI received after --settings, or None when the flag was not passed."""
+    argv = _logged(log)[-1]["argv"]
+    if "--settings" not in argv:
+        return None
+    return json.loads(argv[argv.index("--settings") + 1])
+
+
+def _call_with_deny(workdir: Path, deny_paths) -> AgentCall:
+    call = _cc_call(workdir)
+    call.deny_paths = [str(p) for p in deny_paths]
+    return call
+
+
+def test_sandbox_available_needs_both_programs(monkeypatch):
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    assert sandbox_available() is True
+    _fake_which(monkeypatch, present=("bwrap",))
+    assert sandbox_available() is False
+    _fake_which(monkeypatch, present=("socat",))
+    assert sandbox_available() is False
+    _fake_which(monkeypatch, present=())
+    assert sandbox_available() is False
+
+
+def test_deny_rules_for_folders_and_files(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=())            # no sandbox here: only the deny rules
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    db = tmp_path / "factory.sqlite"
+    db.write_text("")                               # an existing file: rules on itself only
+    later = tmp_path / "later"                      # a folder made after the call starts: folder rules too
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="off"))
+    res = backend.run(_call_with_deny(tmp_path / "work", [folder, db, later]))
+    assert res.ok, res.error
+    f, d, l = folder.resolve(), db.resolve(), later.resolve()
+    assert _sent_settings(fake_claude) == {
+        "permissions": {"deny": [
+            f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)",
+            f"Read(/{d})", f"Edit(/{d})",
+            f"Read(/{l})", f"Edit(/{l})", f"Read(/{l}/**)", f"Edit(/{l}/**)",
+        ]},
+    }
+    assert str(f).startswith("/")
+
+
+def test_no_settings_flag_when_nothing_to_deny_and_no_sandbox(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=())
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="auto"))
+    res = backend.run(_call_with_deny(tmp_path / "bare", []))
+    assert res.ok, res.error
+    assert _sent_settings(fake_claude) is None
+
+
+def test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"),
+                                _settings(sandbox="auto", sandbox_domains=["pypi.org"]))
+    res = backend.run(_call_with_deny(tmp_path / "work", [folder]))
+    assert res.ok, res.error
+    sent = _sent_settings(fake_claude)
+    f = str(folder.resolve())
+    assert sent == {
+        "permissions": {"deny": [f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)"]},
+        "sandbox": {
+            "enabled": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+            "failIfUnavailable": True,
+            "filesystem": {"denyRead": [f]},
+            "network": {"allowedDomains": ["pypi.org"]},
+        },
+    }
+
+
+def test_auto_without_bwrap_sends_deny_rules_only(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("socat",))    # bwrap missing
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="auto"))
+    res = backend.run(_call_with_deny(tmp_path / "work", [folder]))
+    assert res.ok, res.error
+    sent = _sent_settings(fake_claude)
+    assert "sandbox" not in sent
+    assert sent["permissions"]["deny"][0].startswith("Read(//")
+
+
+def test_off_never_sends_the_sandbox_block(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="off"))
+    res = backend.run(_call_with_deny(tmp_path / "off", [tmp_path / "x.sqlite"]))
+    assert res.ok, res.error
+    assert "sandbox" not in _sent_settings(fake_claude)
+
+
+def test_required_with_missing_programs_fails_without_starting_the_cli(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap",))    # socat missing
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="required"))
+    res = backend.run(_call_with_deny(tmp_path / "req", [tmp_path / "x.sqlite"]))
+    assert res.ok is False
+    assert res.error == "The sandbox is required but bubblewrap and socat are not installed."
+    assert res.error == SANDBOX_MISSING
+    assert not fake_claude.exists()                  # the fake CLI never ran: no log line was written
+
+
+def test_required_with_programs_present_sends_the_sandbox(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="required"))
+    res = backend.run(_call_with_deny(tmp_path / "req-ok", [tmp_path / "x.sqlite"]))
+    assert res.ok, res.error
+    assert _sent_settings(fake_claude)["sandbox"]["failIfUnavailable"] is True

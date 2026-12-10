@@ -173,3 +173,40 @@ def test_supervisor_tick_refreshes_open_orders(engine):
     sup = Supervisor(engine, interval=1.0)
     sup.tick()   # must not raise for a paused order
     assert engine.open_orders() == [oid]
+
+
+class BlockingTaskLoop:
+    """A task loop whose task only ends when cancel_all is called, like an agent that is still running."""
+
+    def __init__(self):
+        self.entered = threading.Event()
+        self.cancelled = threading.Event()
+
+    def run(self, order_id, task_id, loop_id):
+        self.entered.set()
+        self.cancelled.wait(30)
+
+    def cancel_all(self):
+        self.cancelled.set()
+
+
+def test_stop_cancels_the_task_in_flight_before_joining(engine):
+    oid = engine.place_order({"name": "Long order", "model": "tiny"})
+    engine.set_order_status(oid, "running")
+    loop = BlockingTaskLoop()
+    pool = LoopPool(engine, loop, size=1)
+    pool.start()
+    assert loop.entered.wait(10), "the loop never picked up a task"
+    t0 = time.monotonic()
+    pool.stop(timeout=10)
+    elapsed = time.monotonic() - t0
+    assert loop.cancelled.is_set()
+    assert elapsed < 5, elapsed
+    assert pool.status() == []
+
+
+def test_stop_works_when_the_task_loop_has_no_cancel_all(engine):
+    pool = LoopPool(engine, object(), size=2)
+    pool.start()
+    pool.stop(timeout=5)
+    assert pool.status() == []
