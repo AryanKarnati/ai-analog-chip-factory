@@ -561,11 +561,8 @@ def _fake_which(monkeypatch, present=()):
 
 
 def _sent_settings(log: Path) -> dict | None:
-    """The JSON the fake CLI received after --settings, or None when the flag was not passed."""
-    argv = _logged(log)[-1]["argv"]
-    if "--settings" not in argv:
-        return None
-    return json.loads(argv[argv.index("--settings") + 1])
+    """The JSON the fake CLI read from the --settings file, or None when the flag was not passed."""
+    return _logged(log)[-1].get("settings")
 
 
 def _call_with_deny(workdir: Path, deny_paths) -> AgentCall:
@@ -605,6 +602,41 @@ def test_deny_rules_for_folders_and_files(tmp_path, fake_claude, monkeypatch):
         ]},
     }
     assert str(f).startswith("/")
+
+
+def test_settings_go_to_a_private_temp_file_that_is_deleted_after_the_call(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=())
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    workdir = tmp_path / "work"
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="off"))
+    res = backend.run(_call_with_deny(workdir, [folder]))
+    assert res.ok, res.error
+
+    entry = _logged(fake_claude)[-1]
+    path = Path(entry["argv"][entry["argv"].index("--settings") + 1])
+    assert path.is_absolute() and path.suffix == ".json"
+    assert path.name.startswith("factory-claude-settings-")
+    assert not str(path).startswith(str(workdir.resolve())), "never in the call's folder"
+    assert entry["settings_mode"] == "0o600"
+    assert "permissions" not in json.dumps(entry["argv"]), "the JSON is not in argv"
+    assert not path.exists(), "the file is deleted when the call ends"
+    assert not list(workdir.glob("factory-claude-settings-*"))
+
+
+def test_settings_file_is_deleted_when_the_call_fails(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "error")
+    _fake_which(monkeypatch, present=())
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="off"))
+    res = backend.run(_call_with_deny(tmp_path / "work", [folder]))
+    assert not res.ok
+    entry = _logged(fake_claude)[-1]
+    assert entry["settings"]["permissions"]["deny"], "the settings were sent"
+    settings_arg = entry["argv"][entry["argv"].index("--settings") + 1]
+    assert not Path(settings_arg).exists()
 
 
 def test_no_settings_flag_when_nothing_to_deny_and_no_sandbox(tmp_path, fake_claude, monkeypatch):

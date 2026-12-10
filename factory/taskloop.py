@@ -46,7 +46,6 @@ CAP_CASE = "The spend cap is used up."
 BREACH = "P5 breach: a maker reached a hidden test."
 P8_BREACH = "P8 breach: a maker reached the factory's controls."
 P8_NEEDLES = ("factory.sqlite", "/api/orders", "/api/settings", "-m factory")
-TRANSCRIPTS = ("transcript.jsonl", "transcript.txt")
 DB_FILE = "factory.sqlite"
 
 
@@ -166,6 +165,33 @@ def _tool_names(transcript: Path) -> list[str]:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     names.append(_short(block.get("name") or "tool", 80))
     return names
+
+
+def _agent_inputs(transcript: Path):
+    """What the agent ran: the input of each tool call in a stream-json transcript, as JSON text, in order.
+
+    Tool results, user messages and system lines are left out, so an `ls` that prints a file name is not a call.
+    A line that does not parse (or is not an object) is yielded whole, so nothing unreadable is skipped.
+    """
+    with transcript.open(encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                yield line
+                continue
+            if not isinstance(event, dict):
+                yield line
+                continue
+            if event.get("type") != "assistant":
+                continue
+            message = event.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    yield json.dumps(block.get("input"), ensure_ascii=False)
 
 
 def _scrub_transcript(workdir: Path, summary: list[str], redact: list[str]) -> None:
@@ -599,7 +625,7 @@ class TaskLoop:
             role="maker", order_id=job.oid, task_id=job.tid, prompt=prompt, workdir=ap.folder,
             schema=MAKER_SCHEMA, timeout_s=job.settings.agent_timeout_s, max_budget_usd=budget,
             cancel=job.run.cancel, meta=self._maker_meta(job, inp, ap.index, decision),
-            deny_paths=self._maker_deny(job, inp))
+            deny_paths=self._maker_deny(job, inp, ap.index))
         result = job.maker.run(call, on_event=_Emitter(self, job, ap.index))
         ap.cost = _usd(result.cost_usd)
         self.engine.add_spend(job.oid, job.tid, ap.cost)
@@ -638,13 +664,17 @@ class TaskLoop:
         db = self.runs_dir / DB_FILE
         return [str(db), str(db) + "-wal", str(db) + "-shm"]
 
-    def _maker_deny(self, job: _Job, inp: _Inputs) -> list[str]:
-        """The database, the order's checker folder, and the task's other try folders."""
+    def _maker_deny(self, job: _Job, inp: _Inputs, approach: int) -> list[str]:
+        """The database, the order's checker folder, the task's other try folders, and the other approaches of this
+        try (so parallel makes cannot read each other). The maker's own approach folder is not denied."""
         deny = self._db_paths() + [str(self.runs_dir / job.oid / "checker")]
         own = inp.folder.resolve()
         for other in sorted(inp.folder.parent.glob("try-*")):
             if other.is_dir() and other.resolve() != own:
                 deny.append(str(other))
+        for b in range(max(1, job.settings.approaches)):
+            if b != approach:
+                deny.append(str(inp.folder / f"approach-{b}"))
         return deny
 
     def _checker_deny(self, job: _Job, workdir: Path) -> list[str]:
@@ -692,14 +722,22 @@ class TaskLoop:
         ap.fail(BREACH, "void")
 
     def _p8_hit(self, job: _Job, folders: list[Path]) -> bool:
-        """True if a transcript in any of the folders names the factory's database, its controls or its checker folder."""
+        """True if a transcript in any of the folders names the factory's database, its controls or its checker folder.
+
+        transcript.jsonl: only the inputs of the agent's tool calls are scanned (not tool results). transcript.txt
+        (dry run, command backend) is scanned whole.
+        """
         checker_root = str((self.runs_dir / job.oid / "checker").resolve())
-        needles = [n.encode("utf-8") for n in P8_NEEDLES] + [checker_root.encode("utf-8")]
+        needles = list(P8_NEEDLES) + [checker_root]
         for folder in folders:
-            for name in TRANSCRIPTS:
-                path = Path(folder) / name
-                if path.is_file() and not path.is_symlink() and _file_has(path, needles):
-                    return True
+            jsonl = Path(folder) / "transcript.jsonl"
+            if jsonl.is_file() and not jsonl.is_symlink():
+                for text in _agent_inputs(jsonl):
+                    if any(n in text for n in needles):
+                        return True
+            txt = Path(folder) / "transcript.txt"
+            if txt.is_file() and not txt.is_symlink() and _file_has(txt, [n.encode("utf-8") for n in needles]):
+                return True
         return False
 
     def _p8_breach(self, job: _Job, ap: _Approach) -> None:

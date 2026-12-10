@@ -6,7 +6,9 @@ It mimics `claude -p --output-format stream-json`. Environment variables:
                       sleep: prints one assistant line, then sleeps 30 s without a result
                       grandchild: starts a `sleep 30` child that inherits stdout, then answers normally
   FAKE_CLAUDE_OUTPUT  JSON text used as structured_output in ok mode (default {"ok": true})
-  FAKE_CLAUDE_LOG     if set, a JSON line {"argv", "cwd", "pid"} is appended to this file
+  FAKE_CLAUDE_LOG     if set, a JSON line {"argv", "cwd", "pid"} is appended to this file. When argv has
+                      --settings <file>, the line also has "settings" (the file's JSON, read now, because the
+                      backend deletes the file when the call ends) and "settings_mode" (the file's permission bits)
 """
 import json
 import os
@@ -23,8 +25,14 @@ def emit(obj):
 def main():
     log = os.environ.get("FAKE_CLAUDE_LOG")
     if log:
+        record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid()}
+        if "--settings" in sys.argv:
+            path = sys.argv[sys.argv.index("--settings") + 1]
+            with open(path, encoding="utf-8") as f:
+                record["settings"] = json.load(f)
+            record["settings_mode"] = oct(os.stat(path).st_mode & 0o777)
         with open(log, "a", encoding="utf-8") as f:
-            f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
+            f.write(json.dumps(record) + "\n")
 
     sys.stdin.read()  # the prompt arrives on stdin
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")

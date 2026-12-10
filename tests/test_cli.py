@@ -155,3 +155,24 @@ def test_run_recovers_leases_before_it_looks_at_the_order(runs_dir, capsys, monk
     assert main(["run", "order-404", "--runs", str(runs_dir)]) == 1
     assert calls == ["recover"]
     assert "There is no order named order-404." in capsys.readouterr().err
+
+
+def test_cli_registry_resolves_maker_built_tools_under_the_runs_folder(tmp_path):
+    """Every subcommand opens the registry through _open, which must pass the --runs root (not the default)."""
+    from factory.__main__ import _open
+
+    runs = tmp_path / "runs-here"
+    assert main(["order", "--preset", "pilot", "--runs", str(runs)]) == 0
+    store, engine, tools, root = _open(str(runs))
+    try:
+        assert root == runs
+        name = next(n for n in tools.names() if not tools.is_ruler(n))
+        built = runs / "order-1" / "built" / "tool.py"
+        built.parent.mkdir(parents=True)
+        built.write_text("print('built by a maker')\n", encoding="utf-8")
+        store.put_entry("order-1", "tools", name, {"name": name, "path": "built/tool.py"}, author="test")
+        out = tools.materialize("order-1", store, tmp_path / "dest", [name])
+        assert out["index"][name]["status"] == "ready"
+        assert out["index"][name]["path"] == str(built)
+    finally:
+        store.close()

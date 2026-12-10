@@ -28,7 +28,7 @@ def _open(runs: str | None):
     root.mkdir(parents=True, exist_ok=True)
     store = Store(root / "factory.sqlite")
     bp = Blueprint.load()
-    tools = ToolRegistry(bp)
+    tools = ToolRegistry(bp, runs_dir=root)      # maker-built tools resolve under this runs folder
     engine = Engine(store, bp, root, tools=tools)
     return store, engine, tools, root
 

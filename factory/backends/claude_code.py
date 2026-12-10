@@ -13,6 +13,7 @@ import queue
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -68,6 +69,22 @@ def _deny_rules(deny_paths: list) -> list[str]:
     return rules
 
 
+def _write_settings_file(settings: dict) -> str:
+    """Write the --settings JSON to a private temp file (mode 0600) and return its path. Never in the call's folder.
+
+    The caller deletes it when the call ends. A failed write removes the file before the error goes up.
+    """
+    fd, path = tempfile.mkstemp(prefix="factory-claude-settings-", suffix=".json")
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(settings, f)
+    except BaseException:
+        Path(path).unlink(missing_ok=True)
+        raise
+    return path
+
+
 def _settings_for(call: AgentCall, mode: str, sandbox_domains: list[str]) -> dict:
     """The --settings object for one call: permission deny rules, and the sandbox block when it applies."""
     settings: dict = {"permissions": {"deny": _deny_rules(call.deny_paths)}}
@@ -91,7 +108,7 @@ class ClaudeCodeBackend:
         self.settings = settings
         self.family = cfg.family
 
-    def _argv(self, exe: str, call: AgentCall, settings: dict | None = None) -> list[str]:
+    def _argv(self, exe: str, call: AgentCall, settings_path: str | None = None) -> list[str]:
         argv = [
             exe, "-p",
             "--output-format", "stream-json",
@@ -108,12 +125,11 @@ class ClaudeCodeBackend:
             argv += ["--max-budget-usd", f"{max(_MIN_BUDGET_USD, call.max_budget_usd):.2f}"]
         if self.cfg.effort:
             argv += ["--effort", self.cfg.effort]
-        if settings and (settings.get("permissions", {}).get("deny") or "sandbox" in settings):
-            argv += ["--settings", json.dumps(settings)]
+        if settings_path:
+            argv += ["--settings", settings_path]
         return argv
 
     def run(self, call: AgentCall, on_event: Callable[[str], None] | None = None) -> AgentResult:
-        started = time.monotonic()
         workdir = Path(call.workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         transcript = workdir / "transcript.jsonl"
@@ -131,7 +147,21 @@ class ClaudeCodeBackend:
                 transcript_path=str(transcript),
             )
 
-        argv = self._argv(exe, call, settings)
+        # The settings go to a private file, not the command line. It is deleted when the call ends, however it ends.
+        settings_path = None
+        if settings.get("permissions", {}).get("deny") or "sandbox" in settings:
+            settings_path = _write_settings_file(settings)
+        try:
+            return self._execute(call, exe, transcript, settings_path, on_event)
+        finally:
+            if settings_path:
+                Path(settings_path).unlink(missing_ok=True)
+
+    def _execute(self, call: AgentCall, exe: str, transcript: Path, settings_path: str | None,
+                 on_event: Callable[[str], None] | None) -> AgentResult:
+        started = time.monotonic()
+        workdir = Path(call.workdir)
+        argv = self._argv(exe, call, settings_path)
         try:
             proc = subprocess.Popen(
                 argv,

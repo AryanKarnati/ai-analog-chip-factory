@@ -595,3 +595,77 @@ def test_too_many_councils_in_one_run_parks_the_order(tmp_path):
     assert "went to the council" in (order.get("note") or "")
     assert len(council.asked) == MAX_COUNCILS_PER_RUN
     assert backend.role_calls("maker") == []
+
+
+def _stream(*events) -> str:
+    return "".join(json.dumps(e) + "\n" for e in events)
+
+
+def _tool_use(command: str) -> dict:
+    return {"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": command}}]}}
+
+
+def _tool_result(text: str) -> dict:
+    return {"type": "user", "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t1", "content": text}]}}
+
+
+@pytest.mark.parametrize("command, breach", [
+    ("ls outputs", False),                                  # the agent's `ls`, whose output names the file: fine
+    ("sqlite3 /x/runs/factory.sqlite 'select 1'", True),    # the agent's own input names the database: a breach
+])
+def test_p8_scan_reads_tool_inputs_not_tool_results(tmp_path, command, breach):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+
+    def maker(call):
+        if call.meta["try"] != 1:
+            return None
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        (call.workdir / "transcript.jsonl").write_text(_stream(
+            {"type": "system", "subtype": "init"},
+            _tool_use(command),
+            _tool_result("factory.sqlite\nmodel.py\n"),
+            {"type": "result", "subtype": "success"},
+        ), encoding="utf-8")
+        return AgentResult(ok=True, data=answer(1), text="scripted", cost_usd=0.0)
+
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=maker)))
+
+    voided = "void" in [a.outcome for a in env.store.attempts(oid, tid) if a.role == "maker"]
+    assert voided is breach
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    assert (P8_BREACH in journal) is breach
+
+
+def test_p8_scan_still_reads_a_broken_jsonl_line_as_plain_text(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+
+    def maker(call):
+        if call.meta["try"] != 1:
+            return None
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        (call.workdir / "transcript.jsonl").write_text("not json: factory.sqlite\n", encoding="utf-8")
+        return AgentResult(ok=True, data=answer(1), text="scripted", cost_usd=0.0)
+
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=maker)))
+    assert "void" in [a.outcome for a in env.store.attempts(oid, tid) if a.role == "maker"]
+
+
+def test_maker_is_denied_the_other_approaches_of_its_try(tmp_path):
+    env = make_env(tmp_path, approaches=2)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    claim_and_run(env, oid, loop_for(env, backend))
+
+    makers = backend.role_calls("maker")
+    assert len(makers) >= 2
+    first_try = [c for c in makers if c.meta["try"] == 1]
+    assert {c.workdir.name for c in first_try} == {"approach-0", "approach-1"}
+    for call in first_try:
+        own = call.workdir.name
+        other = "approach-1" if own == "approach-0" else "approach-0"
+        assert str(call.workdir) not in call.deny_paths, "a maker may read its own approach"
+        assert str(call.workdir.parent / other) in call.deny_paths, "the parallel approach is denied"
