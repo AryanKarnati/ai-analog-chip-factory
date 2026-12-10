@@ -1,0 +1,516 @@
+"""Tests for factory/engine.py (DESIGN.md §4). No network, no model calls."""
+import time
+
+import pytest
+
+from factory.blueprint import Blueprint
+from factory.contracts import FOUNDRY_LEASE, Settings, Status, Step
+from factory.engine import Engine, LeaseLost
+from factory.store import Store
+
+FIRST_SEVEN = {"trace-ops", "define-evals", "run-reference", "seal-tests",
+               "survey-prior", "set-envelope", "clear-rights"}
+
+
+class FakeTools:
+    """Stands in for factory.tools.ToolRegistry: the rules a ruler lock needs, nothing more."""
+
+    def __init__(self, bp: Blueprint) -> None:
+        self.bp = bp
+
+    def seed_entries(self) -> list[dict]:
+        return [{"name": n, "ruler": self.bp.is_ruler(n), "builders": self.bp.tool_builders(n),
+                 "status": "missing", "path": None, "sha256": None} for n in self.bp.tool_names()]
+
+    def may_change(self, task_def, tool_name: str) -> bool:
+        return (not self.bp.is_ruler(tool_name)) or task_def.id in self.bp.tool_builders(tool_name)
+
+
+@pytest.fixture
+def bp():
+    return Blueprint.load()
+
+
+@pytest.fixture
+def eng(tmp_path, bp, runs_dir):
+    store = Store(tmp_path / "f.sqlite")
+    engine = Engine(store, bp, runs_dir, Settings(), tools=FakeTools(bp))
+    yield engine
+    store.close()
+
+
+def new_order(eng) -> str:
+    return eng.place_order({"model": "tiny test model", "name": "Test order"})
+
+
+def answer(eng, oid, tid, value=1, extra=None):
+    """A fake maker answer: one number, on the first page the task may write."""
+    d = eng.task_def(oid, tid)
+    page = "orders" if "orders" in d.writes else d.writes[0]
+    ans = {"summary": f"{tid} made", "numbers": [{"name": "x", "value": value, "page": page}],
+           "artifacts": [], "library": [], "requests": [], "tools": [], "journal": [],
+           "decision_needed": None}
+    ans.update(extra or {})
+    return ans
+
+
+def post_task(eng, oid, tid, loop="loop-01", value=1, extra=None, approach_dir=None):
+    st = eng.state(oid, tid)
+    eng.post(oid, tid, loop, None, answer(eng, oid, tid, value, extra), dict(st.claim_inputs), approach_dir)
+
+
+def work(eng, oid, hold=(), loop="loop-01"):
+    """Claim and post until nothing is ready. Tasks in `hold` are claimed but left on their lease."""
+    for _ in range(500):
+        tid = eng.claim(oid, loop)
+        if tid is None:
+            return
+        if tid in hold:
+            continue
+        post_task(eng, oid, tid, loop)
+    raise AssertionError("work did not settle")
+
+
+def take(eng, oid, tid, loop="loop-01"):
+    """Claim until `tid` comes off the ready list. Other tasks claimed on the way stay on their leases."""
+    for _ in range(500):
+        got = eng.claim(oid, loop)
+        assert got is not None, f"{tid} never became ready"
+        if got == tid:
+            return
+    raise AssertionError(f"could not take {tid}")
+
+
+def drive_until(eng, oid, sign=(), hold=()):
+    """Work, and sign the person tasks named in `sign`, until nothing moves."""
+    for _ in range(200):
+        work(eng, oid, hold=hold)
+        todo = [w["task"] for w in eng.snapshot(oid)["waiting"] if w["kind"] == "sign" and w["task"] in sign]
+        if not todo:
+            return
+        for tid in todo:
+            eng.sign(oid, tid, "tester")
+    raise AssertionError("drive did not settle")
+
+
+def messages(eng, oid) -> list[str]:
+    return [e.message for e in eng.store.events(oid, limit=100000)]
+
+
+def order_status(eng, oid) -> str:
+    return next(o["status"] for o in eng.orders() if o["id"] == oid)
+
+
+# ───────────────────────── 1. fresh order ─────────────────────────
+
+def test_fresh_order_has_seven_ready_and_nothing_active(eng):
+    oid = new_order(eng)
+    assert set(eng.ready_list(oid)) == FIRST_SEVEN
+    counts = eng.snapshot(oid)["counts"]
+    assert counts == {"done": 0, "active": 0, "ready": 7, "blocked": 58, "person": 0}
+    assert "trace-ops is ready: everything it needs is on the pages." in messages(eng, oid)
+
+
+# ───────────────────────── 2. claims ─────────────────────────
+
+def test_claim_follows_rank_and_paused_claims_nothing(eng):
+    oid = new_order(eng)
+    ready = eng.ready_list(oid)
+    assert eng.claim(oid, "loop-01") == ready[0]
+    got = [eng.claim(oid, "loop-02") for _ in range(6)]
+    assert got == ready[1:]
+    assert eng.claim(oid, "loop-03") is None
+
+    eng.set_order_status(oid, "paused")
+    assert eng.open_orders() == [oid]
+    assert eng.running_orders() == []
+    eng.set_order_status(oid, "running")
+    assert eng.running_orders() == [oid]
+
+
+def test_person_task_is_never_claimed(eng):
+    oid = new_order(eng)
+    take(eng, oid, "survey-prior")
+    post_task(eng, oid, "survey-prior")
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    while (tid := eng.claim(oid, "loop-02")) is not None:
+        assert tid != "sign-access"
+        post_task(eng, oid, tid, "loop-02")
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+
+
+# ───────────────────────── 3. leases ─────────────────────────
+
+def test_heartbeat_wrong_loop_false_and_expiry_keeps_try_number(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    assert eng.heartbeat(oid, tid, "loop-02", Step.MAKE, 0.5) is False
+    assert eng.heartbeat(oid, tid, "loop-01", Step.MAKE, 0.5) is True
+    assert eng.fail_try(oid, tid, "loop-01", "a case", None) == "retry"
+    assert eng.state(oid, tid).tries == 2
+
+    st = eng.state(oid, tid)
+    st.lease_expires = time.time() - 1
+    eng.store.save_state(st)
+    eng.refresh(oid)
+    assert eng.state(oid, tid).status is Status.READY
+    assert f"The lease on {tid} ran out. Another loop will take it." in messages(eng, oid)
+
+    assert eng.claim(oid, "loop-02") == tid
+    assert eng.state(oid, tid).tries == 2
+    assert eng.state(oid, tid).lease == "loop-02"
+
+
+def test_post_without_the_lease_raises(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    with pytest.raises(LeaseLost):
+        eng.post(oid, tid, "loop-02", None, answer(eng, oid, tid), {}, None)
+
+
+# ───────────────────────── 4. posts unlock dependents ─────────────────────────
+
+def test_post_survey_prior_waits_sign_access_and_unlocks_cost_schedule(eng):
+    oid = new_order(eng)
+    take(eng, oid, "survey-prior")
+    post_task(eng, oid, "survey-prior")
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    assert eng.state(oid, "cost-schedule").status is Status.READY
+    msgs = messages(eng, oid)
+    assert "sign-access is waiting for a person." in msgs
+    assert "cost-schedule is ready: everything it needs is on the pages." in msgs
+
+
+# ───────────────────────── 5. soft use ─────────────────────────
+
+def test_soft_use_reruns_a_posted_dependent(eng):
+    oid = new_order(eng)
+    work(eng, oid, hold={"physics-budget"})
+    assert eng.state(oid, "set-targets").status is Status.DONE
+    assert eng.state(oid, "physics-budget").status is Status.ACTIVE
+
+    post_task(eng, oid, "physics-budget")
+    st = eng.state(oid, "set-targets")
+    assert st.stale and st.status is Status.READY
+    assert "physics-budget moved. set-targets reruns on the real numbers." in messages(eng, oid)
+
+
+def test_soft_use_restarts_an_active_dependent(eng):
+    oid = new_order(eng)
+    work(eng, oid, hold={"physics-budget", "set-targets"})
+    assert eng.state(oid, "set-targets").status is Status.ACTIVE
+    assert not eng.restart_requested(oid, "set-targets")
+
+    post_task(eng, oid, "physics-budget")
+    assert eng.restart_requested(oid, "set-targets")
+    assert "physics-budget landed. set-targets reruns on the real numbers." in messages(eng, oid)
+    eng.begin_rerun(oid, "set-targets")
+    assert not eng.restart_requested(oid, "set-targets")
+
+
+# ───────────────────────── 6. identical reposts are quiet ─────────────────────────
+
+def test_identical_repost_bumps_nothing_changed_number_does(eng):
+    oid = new_order(eng)
+    work(eng, oid)
+    rv = eng.state(oid, "trace-ops").result_version
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", value=1)
+    assert eng.state(oid, "trace-ops").result_version == rv
+    assert not eng.state(oid, "set-targets").stale
+
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", value=2)
+    assert eng.state(oid, "trace-ops").result_version == rv + 1
+    st = eng.state(oid, "set-targets")
+    assert st.stale and st.status is Status.READY
+
+
+# ───────────────────────── 7. writes, library, artifacts ─────────────────────────
+
+def test_write_to_a_page_not_owned_is_refused(eng):
+    oid = new_order(eng)
+    take(eng, oid, "define-evals")          # writes only the tests page
+    bad = {"numbers": [{"name": "x", "value": 1, "page": "orders"}]}
+    post_task(eng, oid, "define-evals", extra=bad)   # orders is not its page: refused
+    assert eng.state(oid, "define-evals").result_version == 1  # first post is still a post
+    assert eng.store.latest(oid, "orders", "define-evals/x") is None
+    assert "define-evals tried to write to the orders page, which it does not own. The write was refused." \
+        in messages(eng, oid)
+
+
+def test_library_offer_lands_with_the_task_rung(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    eng.apply_council(oid, "mvm-circuit", {"choice": "more budget", "reopen": ["mvm-circuit"]})
+    take(eng, oid, "mvm-circuit")
+    post_task(eng, oid, "mvm-circuit", extra={"library": [
+        {"name": "mvm-block", "description": "A matrix-vector block.", "files": []}]})
+    lib = eng.store.latest(oid, "library", "mvm-block")
+    assert lib is not None
+    assert lib.value["task"] == "mvm-circuit"
+    assert lib.value["rung"] == eng.task_def(oid, "mvm-circuit").rung == "spice"
+    assert lib.rung == "spice"
+
+
+def test_artifacts_are_content_addressed(eng, tmp_path, runs_dir):
+    oid = new_order(eng)
+    work(eng, oid)
+    approach = tmp_path / "approach"
+    approach.mkdir()
+    (approach / "out.txt").write_text("hello")
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={"artifacts": ["out.txt"]}, approach_dir=approach)
+    first = eng.store.latest(oid, "orders", "trace-ops/artifacts").value["files"][0]
+    assert first["path"].startswith("pages/trace-ops/") and first["path"].endswith("/out.txt")
+    assert (runs_dir / oid / first["path"]).read_text() == "hello"
+
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={"artifacts": ["out.txt"]}, approach_dir=approach)
+    again = eng.store.latest(oid, "orders", "trace-ops/artifacts").value["files"][0]
+    assert again["path"] == first["path"]
+
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["trace-ops"]})
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={"artifacts": ["../escape.txt"]}, approach_dir=approach)
+    assert any("trace-ops listed ../escape.txt" in m for m in messages(eng, oid))
+
+
+# ───────────────────────── 8. failures, spend, journal ─────────────────────────
+
+def test_fail_try_retries_then_asks_the_council(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    results = [eng.fail_try(oid, tid, "loop-01", f"case {i}", None) for i in range(3)]
+    assert results == ["retry", "retry", "council"]
+    assert eng.store.latest(oid, "tests", f"{tid}/case/1") is not None
+    texts = [e.value["text"] for e in eng.store.entries(oid, "journal", author=tid)]
+    assert "case 0" in texts
+
+
+def test_spend_over_the_cap_goes_to_the_council(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    eng.add_spend(oid, tid, 5.0)
+    assert eng.fail_try(oid, tid, "loop-01", "too dear", None) == "council"
+
+
+def test_journal_same_text_merges(eng):
+    oid = new_order(eng)
+    eng.journal(oid, "trace-ops", "the same finding")
+    entry = eng.journal(oid, "trace-ops", "the same finding")
+    assert entry.value["count"] == 2
+    assert len(eng.store.entries(oid, "journal", author="trace-ops")) == 1
+
+
+# ───────────────────────── 9. council ─────────────────────────
+
+def test_apply_council_each_choice(eng):
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "argument": "more money"})
+    st = eng.state(oid, "trace-ops")
+    assert (st.cap_usd, st.max_tries) == (10.0, 5)
+
+    eng.apply_council(oid, "trace-ops", {"choice": "another approach", "argument": "a bias-first sizing"})
+    st = eng.state(oid, "trace-ops")
+    assert (st.max_tries, st.approach_hint) == (7, "a bias-first sizing")
+
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "use the table"})
+    st = eng.state(oid, "trace-ops")
+    assert (st.max_tries, st.approach_hint) == (9, "use the table")
+    assert eng.store.council(oid, "trace-ops")[-1]["choice"] == "the fallback"
+
+    with pytest.raises(ValueError):
+        eng.apply_council(oid, "trace-ops", {"choice": "guess"})
+
+
+def test_apply_council_reopen_marks_posted_task_stale(eng):
+    oid = new_order(eng)
+    work(eng, oid)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["survey-prior"]})
+    st = eng.state(oid, "survey-prior")
+    assert st.stale and st.status is Status.READY
+
+
+def test_apply_council_park_parks_the_order(eng):
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": "park the order", "argument": "needs a person"})
+    assert order_status(eng, oid) == "parked"
+    assert eng.claim(oid, "loop-01") is None
+
+
+# ───────────────────────── 10. requests become lab tasks ─────────────────────────
+
+def test_open_request_creates_a_lab_task_in_the_requesters_lane(eng):
+    oid = new_order(eng)
+    n = len(eng.task_defs(oid))
+    key = eng.open_request(oid, "set-targets", "block", "Need a bias block",
+                           "A bias stage that holds the operating point.")
+    assert key == "Q-24"
+    lab = eng.task_def(oid, "lab-q24")
+    assert lab.kind == "lab" and lab.dynamic
+    assert lab.lane == eng.task_def(oid, "set-targets").lane
+    assert lab.needs == ("sign-access",)
+    assert lab.rung == "spice"
+    assert eng.state(oid, "lab-q24").status is Status.BLOCKED
+    assert "lab-q24" in eng.state(oid, "set-targets").extra_uses
+    assert "lab-q24" in eng.graph(oid).uses_of("set-targets")
+    assert len(eng.task_defs(oid)) == n + 1
+
+    assert eng.open_request(oid, "set-targets", "block", "  need a BIAS block ", "other") == "Q-24"
+    assert len(eng.task_defs(oid)) == n + 1
+
+    assert eng.open_request(oid, "lab-q24", "answer", "A lab's own question", "detail") == "Q-25"
+    assert len(eng.task_defs(oid)) == n + 1
+    assert eng.store.latest(oid, "requests", "Q-25").value["status"] == "noted"
+
+
+# ───────────────────────── 11. signatures ─────────────────────────
+
+def test_sign_refusals_and_the_exact_sentence(eng):
+    oid = new_order(eng)
+    with pytest.raises(ValueError, match="not a person task"):
+        eng.sign(oid, "trace-ops", "me")
+    with pytest.raises(ValueError, match="not waiting"):
+        eng.sign(oid, "sign-access", "me")
+
+    drive_until(eng, oid, sign=(), hold=())
+    eng.sign(oid, "sign-access", "Ada")
+    assert eng.state(oid, "sign-access").status is Status.DONE
+    assert "sign-access was signed by a person. The process kits and tool licences arrive." in messages(eng, oid)
+    assert eng.store.latest(oid, "orders", "sign-access/signature").value["signer"] == "Ada"
+
+
+def test_sign_refused_while_a_need_is_stale(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
+    eng.apply_council(oid, "sign-tapeout", {"choice": "more budget", "reopen": ["predict-lock"]})
+    with pytest.raises(ValueError, match="predict-lock is rerunning. Sign once it posts again."):
+        eng.sign(oid, "sign-tapeout", "Ada")
+
+    take(eng, oid, "predict-lock")
+    post_task(eng, oid, "predict-lock")
+    eng.sign(oid, "sign-tapeout", "Ada")
+    assert "sign-tapeout was signed by a person. The predictions and GDSII files it covers are locked." \
+        in messages(eng, oid)
+
+
+def test_signed_task_needs_signing_again_when_a_need_moves(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    assert eng.state(oid, "sign-access").status is Status.DONE
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["survey-prior"]})
+    take(eng, oid, "survey-prior")
+    post_task(eng, oid, "survey-prior", value=2)
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    assert "survey-prior moved. sign-access needs its signature again." in messages(eng, oid)
+
+
+# ───────────────────────── 12. the foundry ─────────────────────────
+
+def test_foundry_wait_rejection_and_acceptance(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",), hold=("foundry-accept",))
+    assert eng.state(oid, "foundry-accept").status is Status.BLOCKED   # sign-tapeout not signed yet
+
+    eng.sign(oid, "sign-tapeout", "Ada")
+    assert eng.state(oid, "foundry-accept").status is Status.READY
+
+    eng.apply_council(oid, "sign-tapeout", {"choice": "more budget", "reopen": ["sign-tapeout"]})
+    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
+    assert eng.state(oid, "foundry-accept").status is Status.BLOCKED
+    eng.sign(oid, "sign-tapeout", "Ada")
+    assert eng.state(oid, "foundry-accept").status is Status.READY
+
+    take(eng, oid, "foundry-accept")
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    st = eng.state(oid, "foundry-accept")
+    assert st.lease == FOUNDRY_LEASE and st.status is Status.ACTIVE and st.lease_expires is None
+    eng.refresh(oid)
+    assert eng.state(oid, "foundry-accept").lease == FOUNDRY_LEASE
+    waiting = eng.snapshot(oid)["waiting"]
+    assert {"task": "foundry-accept", "kind": "foundry", "label": "Record the foundry's answer"} in waiting
+
+    eng.foundry_result(oid, "foundry-accept", False, "metal2 spacing fails DRC")
+    assert eng.state(oid, "finish-gdsii").stale
+    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
+    assert eng.store.latest(oid, "tests", "finish-gdsii/case/1").value["case"] == "metal2 spacing fails DRC"
+    assert any(e.value["text"] == "metal2 spacing fails DRC" for e in eng.store.entries(oid, "journal", author="foundry-accept"))
+    assert "The foundry rejected the files. finish-gdsii reopens with the foundry's report as a new test." \
+        in messages(eng, oid)
+
+    # Fix path: finish-gdsii reruns, sign-tapeout is signed again, the foundry takes the files.
+    drive_until(eng, oid, sign=("sign-tapeout",), hold=("foundry-accept",))
+    assert eng.state(oid, "sign-tapeout").status is Status.DONE
+    assert eng.state(oid, "foundry-accept").status is Status.ACTIVE   # held by loop-01 again
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    eng.foundry_result(oid, "foundry-accept", True, "accepted")
+    assert "The foundry accepted the files." in messages(eng, oid)
+    assert eng.state(oid, "foundry-accept").status is Status.DONE
+    assert order_status(eng, oid) == "finished"
+
+
+# ───────────────────────── 13. a whole order ─────────────────────────
+
+def test_whole_order_finishes_with_the_blueprint_sentence(eng, bp):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"))
+    snap = eng.snapshot(oid)
+    assert snap["counts"]["done"] == len(bp.task_list) == 65
+    assert all(t["status"] == "done" for t in snap["tasks"].values())
+    assert order_status(eng, oid) == "finished"
+    assert snap["finished"] and not snap["running"]
+    last = eng.store.events(oid, limit=100000)[-1]
+    assert last.kind == "finish"
+    assert last.message == bp.raw["meta"]["finished"]
+
+
+# ───────────────────────── 14. shapes for the UI ─────────────────────────
+
+def test_snapshot_and_order_spec_shapes(eng, bp):
+    oid = new_order(eng)
+    snap = eng.snapshot(oid)
+    assert set(snap) == {"order", "counts", "tasks", "ready", "leases", "waiting", "events",
+                         "last_event", "spent_usd", "p5_ok", "finished", "running"}
+    assert sum(snap["counts"].values()) == 65
+    assert set(snap["ready"]) == FIRST_SEVEN
+    t = snap["tasks"]["trace-ops"]
+    assert set(t) >= {"status", "step", "tries", "progress", "lease", "stale", "restart",
+                      "result_version", "spent_usd", "cap_usd", "last_outcome", "failed", "dynamic", "note"}
+    assert t["dynamic"] is False and t["failed"] is False
+
+    drive_until(eng, oid, sign=("sign-access",))
+    snap = eng.snapshot(oid)
+    assert sum(snap["counts"].values()) == 65
+    kinds = {(w["task"], w["kind"]) for w in snap["waiting"]}
+    assert kinds == {("sign-tapeout", "sign")}
+    assert snap["leases"] == []
+    evs = snap["events"]
+    assert evs and len(evs) <= 200
+    rest = eng.snapshot(oid, after_event=evs[-1]["id"])["events"]
+    assert rest and rest[-1]["id"] == snap["last_event"]
+    assert eng.snapshot(oid, after_event=snap["last_event"])["events"] == []
+
+    spec = eng.order_spec(oid)
+    assert {"stages", "pages", "meta", "tasks"} <= set(spec)
+    assert len(spec["tasks"]) == 65
+    row = next(r for r in spec["tasks"] if r["id"] == "sign-tapeout")
+    assert row["state"] == "person" and row["lease"] is None and row["progress"] is None
+    row = next(r for r in spec["tasks"] if r["id"] == "trace-ops")
+    assert row["state"] == "done" and row["lease"] is None and row["progress"] is None
+
+
+# ───────────────────────── settings ─────────────────────────
+
+def test_update_settings_persists_and_is_loaded_on_restart(eng, tmp_path, bp, runs_dir):
+    eng.update_settings(Settings(lease_ttl_s=42.0))
+    eng.store.close()
+    store = Store(tmp_path / "f.sqlite")
+    again = Engine(store, bp, runs_dir, tools=FakeTools(bp))
+    assert again.settings.lease_ttl_s == 42.0
+    store.close()
