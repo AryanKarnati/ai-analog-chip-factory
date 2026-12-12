@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import os
 import re
 import threading
 import time
@@ -86,7 +87,7 @@ class Engine:
     def _registry(self):
         if self._tools is None:
             from factory.tools import ToolRegistry  # imported lazily: the module may be built separately
-            self._tools = ToolRegistry(self.blueprint)
+            self._tools = ToolRegistry(self.blueprint, runs_dir=self.runs_dir)
         return self._tools
 
     def _order(self, order_id: str) -> dict:
@@ -172,9 +173,16 @@ class Engine:
         sha = hashlib.sha256(data).hexdigest()
         rel = f"pages/{folder}/{sha[:16]}/{src.name}"
         dest = self.runs_dir / order_id / rel
-        if not dest.exists():
+        if not (dest.is_file() and dest.stat().st_size == len(data)):
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+            # write beside the destination, then move it into place: a reader never sees a part-written file
+            tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}-{threading.get_ident()}")
+            try:
+                tmp.write_bytes(data)
+                os.replace(tmp, dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
         return rel, sha, len(data)
 
     @staticmethod
@@ -234,9 +242,10 @@ class Engine:
             if note:
                 fields["note"] = note
             if order["status"] == OrderStatus.PARKED.value and new is OrderStatus.RUNNING:
-                for st in self.store.list_states(order_id):  # a person looked at it: the council gets fresh rounds
-                    if st.councils:
+                for st in self.store.list_states(order_id):  # a person looked at it: fresh error and council counts
+                    if st.councils or st.errors:
                         st.councils = 0
+                        st.errors = 0
                         self.store.save_state(st)
             self.store.update_order(order_id, **fields)
             self._mark(order_id)
@@ -396,7 +405,10 @@ class Engine:
                     st.tries = 1
                     st.run_open = True
                     st.last_outcome = None
-                    st.spent_usd = 0.0      # cap_usd is per run: a new run starts its spend again
+                    cfg = self.order_settings(order_id)
+                    st.spent_usd = 0.0      # cap_usd and max_tries are per run: a new run starts from the settings
+                    st.cap_usd = cfg.cap_usd
+                    st.max_tries = cfg.max_tries
                     st.councils = 0
                 st.status = Status.ACTIVE
                 st.lease = loop_id
@@ -464,7 +476,7 @@ class Engine:
     def give_up(self, order_id: str, task_id: str, loop_id: str, reason: str) -> None:
         """An error the loop could not recover from (not a failed test): log it, free the lease, count it.
 
-        Three errors in a row park the order (DESIGN §5.4). errors resets on a post or a failed try.
+        Three errors in a row park the order (DESIGN §5.4). errors resets on a post or when a person resumes.
         Never raises for a lease the loop does not hold.
         """
         with self._lock, self.store.transaction():
@@ -759,7 +771,6 @@ class Engine:
             self._log(order_id, "fail", msg, task_id=task_id, loop=loop_id, data={"try": n})
             st.tries = n + 1
             st.last_outcome = "fail"
-            st.errors = 0
             council = st.tries > st.max_tries or st.spent_usd >= st.cap_usd
             st.step = Step.COUNCIL if council else Step.JOURNAL
             self.store.save_state(st)

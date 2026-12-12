@@ -1,4 +1,5 @@
 """Tests for factory/engine.py (DESIGN.md §4). No network, no model calls."""
+import threading
 import time
 
 import pytest
@@ -675,14 +676,14 @@ def test_give_up_without_the_lease_does_not_raise(eng):
     assert "trace-ops stopped on an error: not my task" in messages(eng, oid)
 
 
-def test_errors_reset_on_a_post_and_on_a_failed_try(eng):
+def test_errors_reset_on_a_post_but_not_on_a_failed_try(eng):
     oid = new_order(eng)
     tid = eng.claim(oid, "loop-01")
     eng.give_up(oid, tid, "loop-01", "x")
     assert eng.state(oid, tid).errors == 1
     take(eng, oid, tid)
     assert eng.fail_try(oid, tid, "loop-01", "a case", None) == "retry"
-    assert eng.state(oid, tid).errors == 0
+    assert eng.state(oid, tid).errors == 1
     eng.release(oid, tid, "loop-01", "")
     eng.give_up(oid, tid, "loop-01", "y")
     take(eng, oid, tid)
@@ -896,3 +897,99 @@ def test_council_count_resets_when_a_person_resumes_a_parked_order(eng):
     eng.set_order_status(oid, "parked", "Parked by the test.")
     eng.set_order_status(oid, "running")
     assert eng.state(oid, "trace-ops").councils == 0
+
+
+# ───────────────────────── errors, budgets, stashing (DESIGN §5.4) ─────────────────────────
+
+
+def test_fail_try_then_give_up_three_times_parks_the_order(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    for i in range(3):
+        if i:
+            assert eng.claim(oid, "loop-01") == tid
+        eng.fail_try(oid, tid, "loop-01", f"case {i}", None)
+        eng.give_up(oid, tid, "loop-01", "the agent crashed")
+    assert eng.state(oid, tid).errors == 3
+    assert order_status(eng, oid) == "parked"
+
+
+def test_resume_after_a_park_clears_errors_and_councils(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "x", "reopen": []})
+    eng.give_up(oid, "trace-ops", "loop-01", "boom")
+    for _ in range(2):
+        assert eng.claim(oid, "loop-01") == "trace-ops"
+        eng.give_up(oid, "trace-ops", "loop-01", "boom")
+    assert order_status(eng, oid) == "parked"
+    eng.set_order_status(oid, "running")
+    st = eng.state(oid, "trace-ops")
+    assert st.errors == 0 and st.councils == 0
+
+
+def test_more_budget_doubles_the_run_cap_and_a_new_run_restores_the_settings(eng):
+    oid = new_order(eng)
+    base = eng.order_settings(oid)
+    tid = eng.claim(oid, "loop-01")
+    eng.apply_council(oid, tid, {"choice": "more budget", "reopen": []})
+    st = eng.state(oid, tid)
+    assert st.cap_usd == pytest.approx(base.cap_usd * 2)
+    assert st.max_tries == base.max_tries + 2
+    post_task(eng, oid, tid)
+    eng.apply_council(oid, tid, {"choice": "park the order", "argument": "", "reopen": [tid]})
+    eng.set_order_status(oid, "running")
+    take(eng, oid, tid)
+    st = eng.state(oid, tid)
+    assert st.cap_usd == pytest.approx(base.cap_usd)
+    assert st.max_tries == base.max_tries
+    assert st.spent_usd == 0.0
+
+
+def test_stash_leaves_no_tmp_files_and_concurrent_stashes_make_one_complete_file(eng, tmp_path):
+    oid = new_order(eng)
+    src = tmp_path / "data.bin"
+    src.write_bytes(b"x" * 200_000)
+    results: list = []
+    errors: list = []
+    barrier = threading.Barrier(8)
+
+    def stash() -> None:
+        try:
+            barrier.wait()
+            results.append(eng._stash(oid, "trace-ops", src))
+        except Exception as exc:  # reported below, never swallowed
+            errors.append(exc)
+
+    threads = [threading.Thread(target=stash) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert len(results) == 8 and len(set(results)) == 1
+    rel, sha, size = results[0]
+    assert size == 200_000
+    dest = eng.runs_dir / oid / rel
+    assert dest.read_bytes() == src.read_bytes()
+    assert list(eng.runs_dir.rglob("*.tmp-*")) == []
+    assert sorted(p.name for p in dest.parent.iterdir()) == [dest.name]
+
+
+def test_fallback_registry_gets_the_engines_runs_dir(tmp_path, bp, runs_dir, monkeypatch):
+    import factory.tools as tools_mod
+
+    seen: dict = {}
+
+    class SpyRegistry:
+        def __init__(self, blueprint, **kwargs):
+            seen.update(kwargs)
+
+    monkeypatch.setattr(tools_mod, "ToolRegistry", SpyRegistry)
+    store = Store(tmp_path / "fallback.sqlite")
+    try:
+        engine = Engine(store, bp, runs_dir, Settings())
+        assert isinstance(engine._registry(), SpyRegistry)
+        assert seen["runs_dir"] == engine.runs_dir == runs_dir
+    finally:
+        store.close()
