@@ -29,6 +29,7 @@ def _fake_claude_is_executable():
 
 class _MachineStub:
     """Stands in for factory/machine.py: fixed secret paths, the real PATH lookup, no sandbox unless the tests say so."""
+    AGENT_BIN = Path("/factory/bin")
 
     def __init__(self):
         self.secrets: list[str] = []
@@ -872,7 +873,7 @@ def test_in_the_sandbox_reading_is_an_allow_list(tmp_path, fake_claude, monkeypa
     assert backend.run(call).ok
     sent = _sent_settings(fake_claude)
     assert sent["permissions"]["blockReadsOutsideWorkingDirectories"] is True
-    assert sent["sandbox"]["filesystem"] == {"denyRead": ["/run"], "allowRead": [str(kit), str(link)]}
+    assert sent["sandbox"]["filesystem"] == {"denyRead": ["/run"], "allowRead": [str(kit), str(link), "/factory/bin"]}
     # a kit on a drive under /run stays readable: a denied folder would hide it for good
     call = _cc_call(tmp_path / "work2")
     call.read_paths = ["/run/media/disk/kit"]

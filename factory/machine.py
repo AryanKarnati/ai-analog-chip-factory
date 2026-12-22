@@ -47,6 +47,7 @@ CLAUDE_LOGIN_VARS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_O
 
 _lab_cache: dict = {}
 _sandbox_cache: dict = {}
+AGENT_BIN = Path(__file__).resolve().parent / "bin"     # launchers that come first on an agent's PATH (DESIGN §7.4)
 
 _PACKAGE_SCRIPT = (
     "import importlib.metadata as m, json, sys\n"
@@ -130,7 +131,7 @@ def agent_env() -> dict[str, str]:
     """The environment for an agent's commands: login-looking variables dropped, the lab on PATH, models offline.
     Claude Code keeps its key from its own shell commands only when it is told to (§5.5 R)."""
     env = {k: v for k, v in os.environ.items() if not _agent_drops(k, v)}
-    env["PATH"] = search_path()
+    env["PATH"] = os.pathsep.join([str(AGENT_BIN), search_path()])
     env.update(OFFLINE_VARS)
     if any(name in os.environ for name in CLAUDE_LOGIN_VARS):
         env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
@@ -308,12 +309,13 @@ def sandbox_available() -> bool:
 
 
 def _pdks() -> dict:
-    """PDK folders as ToolRegistry.health() finds them (not copied here). $PDK_ROOT counts only when it is set."""
+    """PDK folders as ToolRegistry.health() finds them (not copied here). $PDK_ROOT counts only when it is set.
+    Each is the real folder: volare gives a link, and the agents' sandbox shows only what the link points to."""
     from factory.blueprint import Blueprint
     from factory.tools import ToolRegistry
 
     found = ToolRegistry(Blueprint.load()).health()["pdks"]
-    return {name: path for name, path in found.items() if path or name != "PDK_ROOT"}
+    return {name: os.path.realpath(path) if path else path for name, path in found.items() if path or name != "PDK_ROOT"}
 
 
 def _memory_gb() -> float | None:
@@ -419,6 +421,11 @@ def preflight(settings, form: dict | None = None) -> list[dict]:
         items.append(_item(
             "spice", which("ngspice") is not None, "ngspice",
             "ngspice runs the circuit simulations.", "sudo apt install ngspice"))
+        if sandbox_available() and settings.sandbox != "off" and which("ngspice"):
+            items.append(_item(
+                "cc", shutil.which("cc") is not None, "C compiler",
+                "In the sandbox, ngspice needs a small helper that is built on this computer (factory/bin/tmpfile.c).",
+                "sudo apt install gcc libc6-dev"))
         items.append(_item(
             "layout", which("klayout") is not None, "KLayout",
             "KLayout checks the chip layout design rules.", "sudo apt install klayout"))

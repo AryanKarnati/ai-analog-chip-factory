@@ -127,7 +127,10 @@ def _settings_for(call: AgentCall, mode: str, sandbox_domains: list[str]) -> dic
     settings: dict = {"permissions": {"allow": _allow_rules(call), "deny": _deny_rules(denied)}}
     if mode != "off" and sandbox_available():
         settings["permissions"]["blockReadsOutsideWorkingDirectories"] = True      # Claude Code 2.1.257 or later
-        readable = list(dict.fromkeys(p for raw in call.read_paths for p in (str(raw), _abs(raw))))
+        from factory import machine
+        # a council seat may read nothing and has no shell, so it gets no launchers either
+        shown = [*call.read_paths, machine.AGENT_BIN] if call.read_paths else []
+        readable = list(dict.fromkeys(p for raw in shown for p in (str(raw), _abs(raw))))
         shut = [_abs(p) for p in denied]
         if not any(Path(p).is_relative_to(SOCKETS) for p in (_abs(call.workdir), *readable)):
             shut.append(SOCKETS)

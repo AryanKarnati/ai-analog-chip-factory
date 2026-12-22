@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# ngspice for the agents' shell (DESIGN §7.4). ngspice opens a temporary file in /tmp and stops when it cannot, and in the
+# agents' sandbox /tmp is read-only. This loads tmpfile.c with it, which uses the agent's own temporary folder instead.
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+real=
+IFS=: read -ra places <<<"$PATH"
+for place in "${places[@]}"; do
+  [ "$(cd "$place" 2>/dev/null && pwd -P)" = "$here" ] && continue
+  [ -x "$place/ngspice" ] && real=$place/ngspice && break
+done
+[ -n "$real" ] || { echo "ngspice is not installed." >&2; exit 127; }
+[ -w /tmp ] && exec "$real" "$@"
+own=${TMPDIR:-$PWD}
+lib=$own/ngspice-tmpfile.so
+if [ ! -f "$lib" ]; then                  # built once per folder, and moved into place whole: two may start at once
+  cc -shared -fPIC -o "$lib.$$" "$here/tmpfile.c" && mv "$lib.$$" "$lib" || {
+    echo "ngspice cannot write to /tmp in this sandbox, and the C compiler that would fix it is missing." >&2; exit 1; }
+fi
+LD_PRELOAD=$lib exec "$real" "$@"

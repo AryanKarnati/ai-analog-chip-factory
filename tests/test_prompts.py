@@ -675,3 +675,11 @@ def test_the_council_reads_that_an_order_can_go_on_without_a_requested_lab_task(
 def test_the_checker_of_a_web_task_knows_what_a_maker_can_get_from_a_page():
     assert prompts.WEB_QUOTES in _checker(web=True)
     assert prompts.WEB_QUOTES not in _checker() and prompts.WEB_QUOTES not in _maker(web=True)
+
+
+def test_agents_learn_how_ngspice_loads_the_ihp_kit_only_when_both_are_here():
+    here = {**MACHINE, "programs": {"ngspice": "/usr/bin/ngspice"}, "pdks": {"ihp-sg13g2": "/pdk/IHP"}}
+    for text in (_maker(machine=here), _checker(machine=here)):
+        assert "`pre_osdi /pdk/IHP/libs.tech/ngspice/osdi/psp103.osdi`" in text
+    assert "pre_osdi" not in _maker(machine={**here, "programs": {"ngspice": None}})
+    assert "pre_osdi" not in _maker(machine={**here, "pdks": {"ihp-sg13g2": None}})

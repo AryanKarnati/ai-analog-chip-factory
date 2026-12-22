@@ -170,6 +170,13 @@ def _machine_lines(machine: dict) -> list[str]:
         "Process kits NOT installed: " + (", ".join(n for n, p in pdks.items() if not p) or "none") + ".",
         f"Cores: {machine.get('cpus', 'unknown')}. Memory: {machine.get('memory_gb', 'unknown')} GB.",
     ]
+    ihp = pdks.get("ihp-sg13g2")
+    if ihp and programs.get("ngspice"):         # tried here with ngspice 42 (DESIGN §5.8)
+        lines.append("The kit ihp-sg13g2 in ngspice: its MOS models are compiled files. Load each before the circuit, in a "
+                     f".control block, with a line such as `pre_osdi {ihp}/libs.tech/ngspice/osdi/psp103.osdi`. Never "
+                     "write `osdi` there: ngspice turns that path into small letters and does not find the file. Then "
+                     f".lib '{ihp}/libs.tech/ngspice/models/cornerMOSlv.lib' mos_tt, and a transistor is a subcircuit: "
+                     "XM1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1.")
     if machine.get("sandbox"):
         lines.append("Your shell has no network. It can write only in your folder. It can read your folder, the programs, "
                      "the Python, the process kits and the model named here. Your Read, Glob and Grep tools reach only "

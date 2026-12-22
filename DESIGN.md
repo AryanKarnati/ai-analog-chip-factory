@@ -838,6 +838,14 @@ it. These rules close what was missing. The blueprint's words come first.
   and the checker is told to compare numbers as numbers.
 - **What the web gives a maker.** (Third real trial.) The fetch tool returns short quotes and a summary, never a whole
   page. The checker of a web task is told so, and asks for the address, the short quote and the value.
+- **The kit's models in ngspice.** (Fourth real trial.) `osdi <path>` inside a netlist turns the path into small letters,
+  so no circuit on the IHP kit ran. THIS MACHINE now gives agents the line that works, `pre_osdi`.
+- **ngspice in the agents' shell.** (Fourth real trial.) ngspice opens a file in /tmp and stops when it cannot. The
+  sandbox shows /tmp read-only, so no maker could simulate anything. `factory/bin/ngspice` comes first on an agent's
+  PATH and starts the real program with a small helper (`tmpfile.c`, built on first use) that keeps the file in the
+  agent's own folder. A second sandbox around it is not allowed in there. Tests have a /tmp of their own.
+- **Real folders of the kits.** The SKY130 kit is a link, and the sandbox shows only what it points to. Agents now get
+  the real folder.
 - **Numbers in an order are numbers.** The form refuses anything else, in plain words.
 
 ## 6. Agents (backends/, prompts.py, council.py)
@@ -942,7 +950,8 @@ search_path() -> str                     PATH with .lab/bin and .tools/bin first
 which(name) -> str | None                shutil.which on search_path()
 lab_python() -> str                      $FACTORY_PYTHON, else .lab/bin/python, else sys.executable
 lab_packages() -> dict[str, str | None]  version of each LAB_PACKAGES in lab_python (None = not installed); cached
-agent_env() -> dict[str, str]            os.environ with search_path() as PATH, login-looking variables dropped (but
+AGENT_BIN                                factory/bin: launchers that come first on an agent's PATH (ngspice, §5.8)
+agent_env() -> dict[str, str]            os.environ with AGENT_BIN and search_path() as PATH, login-looking variables dropped (but
                                          Claude's own kept, and hidden from its shell), model libraries set to offline
 test_env() -> dict[str, str]             for tests and rulers: only the names an allow-list lists (§5.5 R)
 secret_paths() -> list[str]              the person's private files and folders that exist (.ssh, .aws, browser data, ...)

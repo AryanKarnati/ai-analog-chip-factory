@@ -89,7 +89,8 @@ def test_agent_env_drops_secrets_but_keeps_claude_and_anthropic(lab_dirs, monkey
     assert env["HOME_DIR"] == "keep"
     assert env["HF_HUB_OFFLINE"] == "1" and env["TRANSFORMERS_OFFLINE"] == "1"
     assert env["MPLBACKEND"] == "Agg" and env["PYTHONDONTWRITEBYTECODE"] == "1"
-    assert env["PATH"] == machine.search_path()
+    assert env["PATH"] == os.pathsep.join([str(machine.AGENT_BIN), machine.search_path()])
+    assert str(machine.AGENT_BIN) not in machine.test_env()["PATH"], "a test has a /tmp of its own"
 
 
 def _find(argv: list, *items) -> int:
@@ -582,3 +583,54 @@ def test_versions_leaves_out_a_program_that_prints_no_number(tmp_path, monkeypat
     monkeypatch.setattr(machine, "which", lambda name: prog if name == "netgen" else None)
     monkeypatch.setattr(machine, "_pdks", lambda: {})
     assert machine.versions() == {}
+
+
+def test_the_lines_agents_get_for_the_ihp_kit_simulate_a_transistor(tmp_path):
+    """The very lines of the prompt, on the real program and kit when this computer has them."""
+    import re
+    import shutil
+    import subprocess
+
+    from factory import prompts
+    kit, ngspice = machine._pdks().get("ihp-sg13g2"), shutil.which("ngspice")
+    if not kit or not ngspice:
+        pytest.skip("ngspice or the IHP kit is not installed")
+    text = "\n".join(prompts._machine_lines({"programs": {"ngspice": ngspice}, "pdks": {"ihp-sg13g2": kit}}))
+    load = re.search(r"`(pre_osdi [^`]+)`", text).group(1)
+    lib = re.search(r"\.lib '[^']+' mos_tt", text).group(0)
+    fet = re.search(r"XM1 .* m=1", text).group(0).replace("d g s b", "d g 0 0")
+    (tmp_path / "t.cir").write_text(f"* t\n{lib}\n{fet}\nVd d 0 1.2\nVg g 0 0.6\n.op\n.control\n{load}\nrun\n"
+                                    "print i(Vd)\nquit\n.endc\n.end\n", encoding="utf-8")
+    out = subprocess.run([ngspice, "-b", "t.cir"], cwd=tmp_path, capture_output=True, text=True, timeout=60).stdout
+    assert 1e-6 < -float(re.search(r"i\(vd\) = (\S+)", out).group(1)) < 1e-3, out[-500:]
+
+
+def test_an_agent_can_simulate_where_tmp_is_read_only(tmp_path):
+    """In the agents' sandbox ngspice stopped at once: "tmpfile(): Read-only file system". No maker could simulate."""
+    import shutil
+    import subprocess
+    bwrap = machine.which("bwrap")
+    if not (bwrap and machine.sandbox_available() and shutil.which("ngspice") and shutil.which("cc")):
+        pytest.skip("bubblewrap, ngspice or the C compiler is not installed")
+    (tmp_path / "t.cir").write_text("* t\nV1 a 0 1\nR1 a 0 1k\n.op\n.print op i(V1)\n.end\n", encoding="utf-8")
+    own = tmp_path / "own"
+    own.mkdir()
+
+    def simulate(path):
+        return subprocess.run(
+            [bwrap, "--dev-bind", "/", "/", "--ro-bind", "/tmp", "/tmp", "--bind", str(tmp_path), str(tmp_path),
+             "--chdir", str(tmp_path), "ngspice", "-b", "t.cir"], capture_output=True, text=True, timeout=60,
+            env={"PATH": path, "TMPDIR": str(own)})
+    assert "tmpfile()" in simulate(machine.search_path()).stderr, "the real program alone still needs the launcher"
+    for _ in range(2):                                   # built by the first run, used again by the second
+        done = simulate(machine.agent_env()["PATH"])
+        assert done.returncode == 0 and "-1.00000e-03" in done.stdout, done.stdout + done.stderr
+    assert [p.name for p in own.iterdir()] == ["ngspice-tmpfile.so"], "nothing else is left behind"
+
+
+def test_a_kit_that_is_a_link_is_named_by_its_real_folder(tmp_path, monkeypatch):
+    """volare makes such a link. The agents' sandbox shows only what it points to, so the kit "was not there"."""
+    (tmp_path / "versions" / "sky").mkdir(parents=True)
+    (tmp_path / "sky").symlink_to(tmp_path / "versions" / "sky")
+    monkeypatch.setenv("PDK_ROOT", str(tmp_path / "sky"))
+    assert machine._pdks()["PDK_ROOT"] == str(tmp_path / "versions" / "sky")
