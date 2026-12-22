@@ -21,6 +21,7 @@ from pathlib import Path
 from factory import machine, prompts, testrun
 from factory.backends import make_backend
 from factory.contracts import (
+    CANARY,
     COUNCIL_CAP_OPTIONS,
     MAX_COUNCILS_PER_RUN,
     MAKER_SCHEMA,
@@ -40,7 +41,7 @@ from factory.contracts import (
     schema_problem,
 )
 from factory.council import Council
-from factory.engine import LeaseLost, byte_forms, sealed_texts
+from factory.engine import LeaseLost, byte_forms, holds_sealed, sealed_texts
 from factory.foundry import make_foundry
 
 CHECKER_TRIES = 2
@@ -53,7 +54,6 @@ SEALED_HITS = 3                 # this many sealed items in a maker's folder is 
 LOWER_MAX = 5                   # at most this many lower-rung inputs go to a maker (§5.5 G)
 CHECKER_CASE = "The checker did not write a runnable test."
 CAP_CASE = "The spend cap is used up."
-CANARY = "FACTORY-CANARY-"       # every hidden test carries this and a random part
 BREACH = "P5 breach: a maker reached a hidden test."
 SEALED_BREACH = ("P5 breach: the maker's files hold test items that are sealed. Items this task needs must be drawn "
                  "from another source or with another seed.")
@@ -113,6 +113,11 @@ def _read_files(folder: Path) -> dict[str, str]:
         if p.is_file() and not p.is_symlink():
             out[p.relative_to(folder).as_posix()] = p.read_text(encoding="utf-8", errors="replace")
     return out
+
+
+def _test_files(folder: Path) -> dict[str, str]:
+    """The test files a checker left. made.py is the factory's, never a part of a test (§5.5 Y)."""
+    return {name: text for name, text in _read_files(folder).items() if name != testrun.MADE}
 
 
 def _reset(folder: Path) -> None:
@@ -250,6 +255,7 @@ class _Job:
     checker: object
     machine: dict | None = None
     python: str | None = None
+    needs: list | None = None                   # what agents and tests may read in the sandbox, or None without one
     jail: object = None                         # a folder -> the sandbox prefix for one test, or None (§5.5 R)
     web: bool = False
     asked: set = field(default_factory=set)     # ruler changes already put to the council in this run (§5.5 A)
@@ -291,6 +297,7 @@ class _Inputs:
     rerun: dict | None = None
     decisions: list = field(default_factory=list)
     sealed: dict = field(default_factory=dict)
+    repairs: int = 0                # the checker repaired the test in this try: at most one (§5.5 Y)
 
     def runs(self) -> int:
         """How many different results the task has posted so far. 0 on its first run."""
@@ -319,6 +326,7 @@ class _Approach:
         self.summary = ""
         self.decided = False             # the council was asked for this approach's decision (once per run)
         self.earlier = False             # it is the last post, tested again: its tool copies may be older than the rulers
+        self.fault: str | None = None    # the test broke: the checker repairs it, the maker is not blamed (§5.5 Y)
 
     def fail(self, case: str, result: str) -> None:
         self.case = case
@@ -436,11 +444,13 @@ class TaskLoop:
             order = self.engine.store.get_order(order_id)
             run = _Run(self.engine, order_id, task_id, loop_id, settings.heartbeat_s)
             self._register(run.cancel)
+            needs = self._needs(settings, order.get("form") or {})
             job = _Job(run=run, order=order, task=task, settings=settings,
                        maker=self.backend_factory(settings.maker, settings),
                        checker=self.backend_factory(settings.checker, settings),
                        machine={**self._machine_facts(), "model": machine.find_model(order.get("form") or {})},
-                       python=machine.lab_python(), jail=self._jail(settings), web=bool(set(task.tools) & WEB_TOOLS))
+                       python=machine.lab_python(), needs=needs, jail=self._jail(settings, needs),
+                       web=bool(set(task.tools) & WEB_TOOLS))
             run.start()
             if task.kind == "outside":
                 self._outside(job)
@@ -464,12 +474,18 @@ class TaskLoop:
                 self._facts = machine.facts()
             return self._facts
 
-    def _jail(self, settings: Settings):
-        """How tests start in a live order: in the sandbox when there is one and it is not off (§5.5 R). The dry run's
-        tests are the factory's own."""
+    def _needs(self, settings: Settings, form: dict) -> list[str] | None:
+        """What agents and tests may read besides their own folder, in the sandbox of a live order (§5.5 K, R). None
+        when there is no sandbox: the dry run's tests are the factory's own. Worked out once per run."""
         if not settings.live() or settings.sandbox == "off" or not machine.sandbox_available():
             return None
-        return lambda root, shown: machine.jail(root, [self.runs_dir], shown)
+        return machine.test_needs(form)
+
+    def _jail(self, settings: Settings, needs: list[str] | None):
+        """How tests start: in the sandbox when there is one (§5.5 R)."""
+        if needs is None:
+            return None
+        return lambda root, shown: machine.jail(root, [self.runs_dir], shown, needs)
 
     def _register(self, event: threading.Event) -> None:
         with self._cancels_lock:
@@ -530,7 +546,9 @@ class TaskLoop:
         inp = self._read(job, n, state.approach_hint)
         try:
             tests = self._testfirst(job, inp)
-            held = self._recheck(job, inp, tests) if n == 1 and not state.approach_hint else None
+            held = None
+            if n == 1 and not state.approach_hint:
+                held, tests = self._recheck(job, inp, tests)
             if held is not None:
                 return held
             approaches = self._make(job, inp, tests)
@@ -643,15 +661,16 @@ class TaskLoop:
         return tests
 
     def _write_tests(self, job: _Job, inp: _Inputs, earlier: _Tests | None = None,
-                     canary: str | None = None) -> _Tests:
+                     canary: str | None = None, problems: list[str] | None = None) -> _Tests:
         """Call the checker and store the open and hidden parts (§5.0, §5.5 A and I).
 
         A checker gets CHECKER_TRIES calls, plus one more when its only problem was a ruler another checker landed
         meanwhile. Each call starts from the test as it is: the stored one with its canary, or what the last call left
-        (§5.5 W). A checker that writes no runnable test in time is a finding, not a case: raises _TryFailed(finding)."""
+        (§5.5 W). problems are given to the first call (a repair, §5.5 Y). A checker that writes no runnable test in
+        time is a finding, not a case: raises _TryFailed(finding)."""
         workdir = self.runs_dir / job.oid / "checker" / job.tid / inp.folder.name
         canary = canary or CANARY + uuid.uuid4().hex
-        problems: list[str] = []
+        problems = list(problems or [])
         calls_left = CHECKER_TRIES
         extra_used = False
         made = 0
@@ -668,6 +687,16 @@ class TaskLoop:
                 extra_used = True
                 calls_left += 1
         raise _TryFailed(CHECKER_CASE, finding=True)
+
+    def _repair(self, job: _Job, inp: _Inputs, tests: _Tests, fault: str) -> _Tests:
+        """The checker repairs a test that broke a rule or ended without a verdict (§5.5 Y). The maker is not blamed.
+        Once per try: a second fault is a finding, as a checker that writes no runnable test is."""
+        if inp.repairs:
+            raise _TryFailed(CHECKER_CASE, finding=True)
+        inp.repairs += 1
+        job.run.beat(Step.TESTFIRST, 0.1)
+        hid_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/hidden", include_hidden=True)
+        return self._write_tests(job, inp, tests, hid_e.value["canary"], problems=[fault])
 
     def _store_tests(self, job: _Job, inp: _Inputs, tests: _Tests, meta: dict) -> None:
         self.engine.store.put_entry(job.oid, "tests", f"{job.tid}/open", {
@@ -697,6 +726,9 @@ class TaskLoop:
         if earlier is not None:
             _write_files(workdir / "tests" / "open", earlier.open_files)
             _write_files(workdir / "tests" / "hidden", earlier.hidden_files)
+        for part in ("open", "hidden"):             # so the checker can run the tests it writes (§5.5 Y)
+            (workdir / "tests" / part).mkdir(parents=True, exist_ok=True)
+            testrun.put_made(workdir / "tests" / part)
         sealed_names = sorted(inp.sealed)
         call = AgentCall(
             role="checker", order_id=job.oid, task_id=job.tid,
@@ -711,15 +743,17 @@ class TaskLoop:
             meta={"try": inp.n, "canary": canary, "kind": job.task.kind, "rung": job.task.rung,
                   "missing_rulers": self._missing(job, inp, ruler=True), "problems": len(problems_in),
                   "run": inp.runs()},
-            deny_paths=self._checker_deny(job, workdir))
+            deny_paths=self._checker_deny(job, workdir), read_paths=job.needs or [])
         attempt = self.engine.store.start_attempt(Attempt(job.oid, job.tid, inp.n, 0, "checker", str(workdir)))
-        result = job.checker.run(call)
+        try:
+            result = job.checker.run(call)
+            open_files = _test_files(workdir / "tests" / "open")
+            hidden_files = _test_files(workdir / "tests" / "hidden")
+        finally:                         # the hidden parts go even when the checker raises (§5.5 P, finding 8)
+            shutil.rmtree(workdir / "tests" / "hidden", ignore_errors=True)   # hidden parts live in the database only
+            shutil.rmtree(workdir / "sealed", ignore_errors=True)             # sealed items live in the database only
         cost = _usd(result.cost_usd)
         self.engine.add_spend(job.oid, job.tid, cost)
-        open_files = _read_files(workdir / "tests" / "open")
-        hidden_files = _read_files(workdir / "tests" / "hidden")
-        shutil.rmtree(workdir / "tests" / "hidden", ignore_errors=True)   # hidden parts live in the database only
-        shutil.rmtree(workdir / "sealed", ignore_errors=True)             # sealed items live in the database only
         meta = {"open_description": "", "hidden_description": "", "canary": canary}
         if result.unavailable:
             reason = _short(result.error or "The agent service is unavailable.", 300)
@@ -739,14 +773,48 @@ class TaskLoop:
                             else "The checker did not write a hidden test.")
             only_landed = False
         elif not problems:
-            problems = testrun.check_tests([("open", open_files), ("hidden", hidden_files)], inp.folder,
-                                           timeout_s=60, python=job.python, hidden_root=self._hidden_root(job),
-                                           sealed=inp.sealed or None, jail=job.jail)
+            problems = self._test_problems(job, inp, data, open_files, hidden_files)
+            if not problems:
+                problems = testrun.check_tests([("open", open_files), ("hidden", hidden_files)], inp.folder,
+                                               timeout_s=60, python=job.python, hidden_root=self._hidden_root(job),
+                                               sealed=inp.sealed or None, jail=job.jail)
             only_landed = False
         self.engine.store.finish_attempt(attempt, "error" if problems else "pass", cost,
                                          _short("; ".join(problems) or meta["open_description"], 500))
         job.run.beat()
         return _Tests(open_files, hidden_files, meta["open_description"]), meta, problems, only_landed
+
+    def _test_problems(self, job: _Job, inp: _Inputs, data: dict, open_files: dict[str, str],
+                       hidden_files: dict[str, str]) -> list[str]:
+        """What is wrong with a test the checker wrote, before it is run. Each problem goes back to it (§5.5 W)."""
+        problems: list[str] = []
+        described = all(str(data.get(key) or "").strip() for key in ("open_description", "hidden_description"))
+        if not described:
+            problems.append("Say in open_description and hidden_description what your test checks.")
+        sealed = [form for forms in self._sealed_forms(job, inp.folder) for form in forms]
+        for name, text in open_files.items():     # makers read the open part, so it may not carry a hidden item
+            raw = text.encode("utf-8")
+            if CANARY in text or any(form in raw for form in sealed):
+                problems.append(f"{name} in the open part holds the canary or a sealed item. "
+                                "Makers read the open part, so only hidden files may.")
+        stored = self._stored_test(job)
+        if stored is not None and not str(data.get("unchanged_because") or "").strip():
+            earlier, covered = stored
+            asked = covered < len(inp.decisions) or any(       # a changed ruler only asks to test the result again
+                not reason.get("ruler") for reason in (inp.rerun or {}).get("reopened") or [])
+            if asked and open_files == earlier.open_files and hidden_files == earlier.hidden_files:
+                problems.append("You left the test as it was. Cover what is new, or say in unchanged_because why "
+                                "the test already covers it.")
+        return problems
+
+    def _stored_test(self, job: _Job) -> tuple[_Tests, int] | None:
+        """The test the store holds for the task, and how many decisions it covers. None before its first test."""
+        open_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/open", include_hidden=True)
+        hid_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/hidden", include_hidden=True)
+        if open_e is None or hid_e is None:
+            return None
+        test = _Tests(dict(open_e.value["files"]), dict(hid_e.value["files"]))
+        return test, int(open_e.value.get("decisions_covered", 0))
 
     def _rulers(self, job: _Job, inp: _Inputs, workdir: Path, data: dict) -> tuple[list[str], bool]:
         """Register the rulers the checker wrote (§5.5 A). Returns (problems for the next call, only_landed)."""
@@ -791,31 +859,38 @@ class TaskLoop:
 
     # ───────────────────────── the earlier result first (§5.5 U) ─────────────────────────
 
-    def _recheck(self, job: _Job, inp: _Inputs, tests: _Tests) -> _Outcome | None:
+    def _recheck(self, job: _Job, inp: _Inputs, tests: _Tests) -> tuple[_Outcome | None, _Tests]:
         """Test the result of the last post again, as it is, on the inputs as they are now. If it passes it is posted
-        again unchanged and nothing is made, so nothing that stands on it moves. None when the maker is needed: then
-        its prompt says what failed. That is not a failed try."""
+        again unchanged and nothing is made, so nothing that stands on it moves. The outcome is None when the maker is
+        needed: then its prompt says what failed. That is not a failed try. A fault repairs the test first (§5.5 Y).
+        Returns the outcome and the test the try goes on with."""
         ap = self._earlier(job, inp)
         if ap is None:
-            return None
+            return None, tests
         job.run.beat(Step.TEST, 0.2)
         ap.attempt_id = self.engine.store.start_attempt(Attempt(job.oid, job.tid, inp.n, 0, "recheck", str(ap.folder)))
         try:
             self._test_one(job, inp, tests, ap)
-        except Unavailable:
+            if ap.fault is not None:
+                tests = self._repair(job, inp, tests, ap.fault)
+                ap.fault, ap.result, ap.case = None, "running", None
+                self._test_one(job, inp, tests, ap)
+        except (Unavailable, _TryFailed):
             self._finish_attempts(job, [ap], expired=True)
             raise
+        if ap.fault is not None:         # broke again after its repair: the maker is needed
+            ap.fail("The earlier result could not be judged.", "fail")
         if self.engine.restart_requested(job.oid, job.tid):
             self._finish_attempts(job, [ap], expired=True)
             self.engine.begin_rerun(job.oid, job.tid)
-            return _Outcome("restart", inp.n)
+            return _Outcome("restart", inp.n), tests
         if ap.result == "pass":
             out = self._post(job, inp, [ap], ap, held=True)
             if out.kind == "post":
-                return out
+                return out, tests
         inp.rerun["fails"] = ap.case
         self._finish_attempts(job, [ap])
-        return None
+        return None, tests
 
     def _earlier(self, job: _Job, inp: _Inputs) -> _Approach | None:
         """The last post as an approach, in the folder where it was made. None when the task never posted, when it was
@@ -872,6 +947,8 @@ class TaskLoop:
         for sub in ("inputs", "tools"):
             testrun.copy_folder(inp.folder / sub, ap.folder / sub)
         _write_files(ap.folder / "tests" / "open", tests.open_files, read_only=True)
+        (ap.folder / "tests" / "open").mkdir(parents=True, exist_ok=True)
+        testrun.put_made(ap.folder / "tests" / "open")     # the one way a test runs what was made (§5.5 Y)
         _dump(ap.folder / "cases" / "cases.json", inp.cases)
         (ap.folder / "outputs").mkdir(exist_ok=True)
         previous = ap.folder / "previous"
@@ -905,7 +982,7 @@ class TaskLoop:
             role="maker", order_id=job.oid, task_id=job.tid, prompt=prompt, workdir=ap.folder,
             schema=MAKER_SCHEMA, timeout_s=job.settings.agent_timeout_s, max_budget_usd=budget,
             cancel=job.run.cancel, web=job.web, meta=self._maker_meta(job, inp, ap.index, decisions),
-            deny_paths=self._maker_deny(job, inp, ap.index))
+            deny_paths=self._maker_deny(job, inp, ap.index), read_paths=job.needs or [])
         result = job.maker.run(call, on_event=_Emitter(self, job, ap.index))
         ap.cost = _usd(result.cost_usd)
         self.engine.add_spend(job.oid, job.tid, ap.cost)
@@ -1097,6 +1174,14 @@ class TaskLoop:
                 continue
             if ap.case is None and ap.result == "running":
                 self._test_one(job, inp, tests, ap)
+                if ap.fault is not None:       # the checker repairs the test; every approach is tested again
+                    tests = self._repair(job, inp, tests, ap.fault)
+                    ap.fault = None
+                    for other in approaches:
+                        if other.answer is not None and other.result != "void":
+                            other.case, other.result = None, "running"
+                    i = 0
+                    continue
             i += 1
         winners = [ap for ap in approaches if ap.result == "pass"]
         if winners:
@@ -1194,14 +1279,30 @@ class TaskLoop:
         if breach:
             self._breach(job, ap, breach)
             return
+        if outcome.fault:                  # not the maker's fault: no case, no try lost (§5.5 Y)
+            ap.fault = outcome.fault
+            return
         if not outcome.passed:
-            ap.fail(outcome.case or "The test failed.", "fail")
+            ap.fail(self._case(job, outcome), "fail")
             return
         if "judgment" in job.task.oracle:
             self._red_team(job, inp, ap)
             if ap.case is not None:
                 return
         ap.result = "pass"
+
+    def _case(self, job: _Job, outcome) -> str:
+        """The case a failed test gives the next try. A hidden case that holds a sealed item becomes a fixed sentence,
+        because cases are stored, journaled and read by makers (§5.5 H, Y)."""
+        case = outcome.case or "The test failed."
+        first = next((d for d in outcome.details if not d["passed"]), None)
+        if first is None or first["part"] != testrun.HIDDEN_PART:
+            return case
+        items = [item for entry in self.engine.sealed_items(job.oid) for item in entry["items"]]
+        texts = {t for item in items for t in sealed_texts(item)}
+        if holds_sealed(case.encode("utf-8"), texts):
+            return f"Hidden test: {first['name']} failed."
+        return case
 
     def _red_team(self, job: _Job, inp: _Inputs, ap: _Approach) -> None:
         """A checker from the red team tries to break the claim. Its 'pass' false fails the approach."""
@@ -1218,7 +1319,7 @@ class TaskLoop:
             workdir=workdir, schema=VERDICT_SCHEMA, timeout_s=job.settings.agent_timeout_s,
             max_budget_usd=self._budget(job), cancel=job.run.cancel, web=job.web,
             meta={"try": inp.n, "approach": ap.index, "kind": job.task.kind, "rung": job.task.rung},
-            deny_paths=self._redteam_deny(job))
+            deny_paths=self._redteam_deny(job), read_paths=job.needs or [])
         attempt = self.engine.store.start_attempt(Attempt(job.oid, job.tid, inp.n, ap.index, "redteam", str(workdir)))
         result = job.checker.run(call)
         cost = _usd(result.cost_usd)

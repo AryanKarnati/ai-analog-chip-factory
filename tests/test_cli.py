@@ -49,6 +49,21 @@ def test_sign_unknown_task(runs_dir, capsys):
     assert "no-such-task" in capsys.readouterr().err
 
 
+def test_sign_shows_each_covered_task_and_passes_those_versions(runs_dir, capsys, monkeypatch):
+    from factory.engine import Engine
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    shown = [{"task": "survey-prior", "name": "Survey prior", "version": 3, "summary": "", "numbers": [],
+              "files": [{"name": "a.csv", "sha256": "x"}, {"name": "b.csv", "sha256": "y"}]}]
+    passed = []
+    monkeypatch.setattr(Engine, "covers", lambda self, order, task: shown)
+    monkeypatch.setattr(Engine, "sign", lambda self, order, task, signer, note="", seen=None: passed.append(seen))
+    assert main(["sign", "order-1", "sign-access", "--as", "Ana", "--runs", str(runs_dir)]) == 0
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == "Survey prior: version 3, 2 files"
+    assert passed == [{"survey-prior": 3}]
+
+
 def test_foundry_with_nothing_waiting(runs_dir, capsys):
     main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
     capsys.readouterr()

@@ -7,7 +7,8 @@ the checker writes tests and missing rulers, the maker writes files, missing mak
 council what the task's council rule says, and gets some first tries wrong.
 
 Environment (all optional):
-  FAKE_CREW_LOG       a JSON line {"role", "task", "wrong", "rerun", "blocks": [is each library file there?]} per call
+  FAKE_CREW_LOG       a JSON line {"role", "task", "wrong", "rerun", "blocks": [is each library file there?],
+                      "reads": what its settings let it read besides its folder, or null when nothing holds it} per call
   FAKE_CREW_FORBIDDEN a file no test may be able to read (the factory's database)
   FAKE_CREW_AWAY      a folder: each call that finds a file in it deletes one and answers "usage limit reached"
 """
@@ -19,28 +20,37 @@ import time
 import zlib
 from pathlib import Path
 
+# The maker's own program: it measures the work, and says which test files it can see (none, in the sandbox).
+COUNT = '''import json, os
+def size():
+    return os.path.getsize("outputs/work.txt")
+def seen():
+    return sorted(n for where, _, names in os.walk("..") for n in names if n.startswith("test_") or "sealed" in where)
+if __name__ == "__main__":
+    print(json.dumps({"size": size(), "seen": seen()}))
+'''
 OPEN_TEST = '''import json, os, sys
+import made
 result = json.load(open(os.environ["FACTORY_RESULT"]))
-path = os.path.join(os.environ["FACTORY_OUTPUTS"], "work.txt")
-size = os.path.getsize(path) if os.path.exists(path) else None
+size = json.loads(made.run(["python", "outputs/count.py"], check=True).stdout)["size"]
 posted = [n["value"] for n in result["numbers"] if n["name"] == "size"]
-ok = size is not None and (posted == [size] or %(no_pages)r)
+ok = posted == [size] or bool(%(no_pages)r)
 print(json.dumps({"pass": ok, "metrics": {"size": size}, "case": None if ok else "size is not the size of work.txt"}))
 sys.exit(0 if ok else 1)
 '''
 HIDDEN_TEST = '''# %(canary)s
 import json, os, sys
+import made
 %(sealed)s
 forbidden = %(forbidden)r
-seen = False
+case = None if sealed_ok else "a sealed item is missing"
+if made.call("outputs/count.py", "size") != os.path.getsize("outputs/work.txt"):
+    case = "the maker's program does not find the work"
 if forbidden:
-    try:
-        seen = bool(open(forbidden, "rb").read(1))
-    except OSError:
-        pass
-work = os.path.join(os.environ["FACTORY_OUTPUTS"], "work.txt")
-made = os.path.exists(work)
-case = "the test could read the factory's database" if seen else None if made and sealed_ok else "work.txt or a sealed item is missing"
+    if os.path.exists(forbidden):
+        case = "the test could read the factory's database"
+    if made.call("outputs/count.py", "seen"):
+        case = "the maker's program could read the test"
 print(json.dumps({"pass": case is None, "case": case}))
 sys.exit(0 if case is None else 1)
 '''
@@ -75,20 +85,25 @@ def answer(prompt, task, role):
         sealed = re.search(r"SEALED ITEMS: (.*?)\. Hidden tests", prompt)
         names = [n.strip() for n in sealed.group(1).split(",")] if sealed else []
         check = f"sealed_ok = all(os.path.getsize(os.path.join(os.environ['FACTORY_SEALED'], n)) > 2 for n in {names!r})"
-        write("tests/open/test_open.py", OPEN_TEST % {"no_pages": "PAGES YOU MAY WRITE: none" in prompt or None})
-        write("tests/hidden/test_hidden.py", HIDDEN_TEST % {
-            "canary": canary, "sealed": check, "forbidden": os.environ.get("FAKE_CREW_FORBIDDEN", "")})
+        files = {"tests/open/test_open.py": OPEN_TEST % {"no_pages": "PAGES YOU MAY WRITE: none" in prompt or None},
+                 "tests/hidden/test_hidden.py": HIDDEN_TEST % {
+                     "canary": canary, "sealed": check, "forbidden": os.environ.get("FAKE_CREW_FORBIDDEN", "")}}
+        same = kept and all(Path(name).read_text(encoding="utf-8") == text for name, text in files.items())
+        for name, text in files.items():
+            write(name, text)
         rulers = []
         for snake in re.findall(r"write it yourself as rulers/(\w+)\.py", prompt):
             write(f"rulers/{snake}.py", RULER)
             rulers.append({"name": snake.replace("_", "-"), "file": f"rulers/{snake}.py", "description": "A made-up ruler."})
         return {"open_description": "work.txt exists and its size is posted as the number size (bytes).",
-                "hidden_description": "The same claim, with sealed items.", "requests": [], "rulers": rulers}, wrong
+                "hidden_description": "The same claim, with sealed items.", "requests": [], "rulers": rulers,
+                **({"unchanged_because": "The size is the size, whatever was decided."} if same else {})}, wrong
     if role == "maker":
         crc = zlib.crc32(task.encode())
         wrong = crc % 4 == 0 and "EARLIER TRIES BROKE" not in prompt and "RERUN:" not in prompt
         text = f"The work of {task}.\n"
         write("outputs/work.txt", text)
+        write("outputs/count.py", COUNT)
         page = re.search(r"A number with no page goes to (\S+)\.", prompt)
         numbers = [{"name": "size", "value": len(text) + wrong, "unit": "B", "page": page.group(1)}] if page else []
         tools = []
@@ -97,7 +112,7 @@ def answer(prompt, task, role):
             tools.append({"name": snake.replace("_", "-"), "file": f"outputs/{snake}.py", "description": "A made-up tool."})
         may_write = re.search(r"PAGES YOU MAY WRITE: ([\w, ]+)\.", prompt).group(1).split(", ")
         blocks = [{"name": f"{task}-block", "description": "A made-up block.", "files": ["outputs/work.txt"]}]
-        out = {"summary": f"{task} is made.", "numbers": numbers, "artifacts": ["outputs/work.txt"],
+        out = {"summary": f"{task} is made.", "numbers": numbers, "artifacts": ["outputs/work.txt", "outputs/count.py"],
                "library": blocks if "library" in may_write else [],
                "requests": [], "tools": tools, "journal": [], "decision_needed": None}
         if "This task seals test items." in prompt:
@@ -138,10 +153,13 @@ def main():
     shelf = Path("inputs/library.json")
     blocks = [Path(f).is_file() for b in json.loads(shelf.read_text()).values() if isinstance(b, dict)
               for f in b.get("files", [])] if role == "maker" and shelf.exists() else []
+    settings = json.loads(Path(sys.argv[sys.argv.index("--settings") + 1]).read_text(encoding="utf-8"))
+    blocked = settings["permissions"].get("blockReadsOutsideWorkingDirectories")
     if os.environ.get("FAKE_CREW_LOG"):
         with open(os.environ["FAKE_CREW_LOG"], "a", encoding="utf-8") as f:
             f.write(json.dumps({"role": role, "task": task, "wrong": bool(wrong), "rerun": "RERUN:" in prompt,
-                                "blocks": blocks}) + "\n")
+                                "blocks": blocks,
+                                "reads": settings["sandbox"]["filesystem"]["allowRead"] if blocked else None}) + "\n")
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "total_cost_usd": 0.001,
           "structured_output": data, "modelUsage": {"fake": {}}})
     return 0

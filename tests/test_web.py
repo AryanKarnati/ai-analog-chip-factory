@@ -91,6 +91,13 @@ def test_a_signature_says_what_it_waits_for_only_once_its_own_locks_are_open(cli
     assert said == "sign-tapeout waits: floorplan is being redone, and what it covers may still change."
 
 
+def test_the_sign_dialog_sends_back_the_versions_it_showed():
+    listed = "[{task: 'survey-prior', version: 3, name: 'Survey'}, {task: 'trace-ops', version: 0}]"
+    assert page(f"coversVersions({listed})") == {"survey-prior": 3, "trace-ops": 0}
+    assert page("coversVersions([])") == {}
+    assert page("coversVersions(null)") == {}
+
+
 def test_the_drawer_shows_a_tasks_result_once_and_in_plain_words(client, oid, tmp_path):
     eng = client.app.state.engine
     tid = make(eng, oid, tmp_path / "maker")

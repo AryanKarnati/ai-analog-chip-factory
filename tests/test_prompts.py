@@ -1,6 +1,10 @@
 """Tests for factory/prompts.py (DESIGN.md §6.2)."""
+import ast
+import inspect
 import json
+import re
 
+from factory import made, prompts, testrun
 from factory.contracts import BLUEPRINT_JSON, TaskDef
 from factory.prompts import (
     APPROACHES, checker_prompt, council_answer_prompt, council_context, council_rank_prompt, council_vote_prompt,
@@ -207,7 +211,8 @@ def test_maker_prompt_says_this_machine_in_full():
     assert "ngspice at /usr/bin/ngspice" in text and "Programs NOT installed: klayout." in text
     assert "sky130A at /pdk/sky130A" in text and "Process kits NOT installed: ihp." in text
     assert "Cores: 8. Memory: 31.5 GB." in text
-    assert "Your shell has no network, and it can write only in your folder." in text
+    assert "Your shell has no network. It can write only in your folder." in text
+    assert "use the shell to look into a process kit" in text, "the Read tool cannot reach one (DESIGN.md §5.5 K)"
     assert "The model's files are in /models/llama." in text
 
 
@@ -464,3 +469,34 @@ def test_a_maker_hears_what_its_earlier_result_failed_on():
 def test_a_checker_keeps_its_earlier_test():
     assert "YOUR EARLIER TEST is already in tests/open/ and tests/hidden/" in _checker(earlier=True)
     assert "YOUR EARLIER TEST" not in _checker()
+
+
+# ───────────────────────── made.py (DESIGN.md §5.5 Y) ─────────────────────────
+
+def test_the_checkers_prompt_explains_made_py_as_it_is():
+    """Every made.… name and argument in the prompt exists, and what it calls refused is refused."""
+    text = "\n".join(prompts._made_lines())
+    assert text in _checker()
+    named = set(re.findall(r"made\.(\w+)", text)) - {"py"}
+    assert named == {"run", "call", "calls", "Failed"} and all(hasattr(made, name) for name in named)
+    shown = [node for part in re.findall(r"made\.\w+\([^`]*?\)(?= gives|\.| \()", text) for node in ast.walk(ast.parse(part))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    assert len(shown) == 4
+    for node in shown:
+        inspect.signature(getattr(made, node.func.attr)).bind(*node.args, **{k.arg: k.value for k in node.keywords})
+    for word in ("subprocess", "multiprocessing", "importlib", "ctypes"):
+        assert word in text and testrun._not_allowed(f"import {word}")
+    for code in ("import os; os.system('x')", "import sys; sys.path", "exec('x')", "eval('x')", "import pickle",
+                 "f(allow_pickle=True)", "f(weights_only=False)"):
+        assert testrun._not_allowed(code), code
+
+
+def test_the_maker_is_told_how_to_try_the_open_test():
+    text = _maker()
+    assert "write your draft answer to result.json and run `python tests/open/made.py`" in text
+    assert "tests/hidden" not in text
+
+
+def test_a_checker_is_told_to_say_why_it_left_its_test():
+    said = "say in unchanged_because why it already covers what is new"
+    assert said in _checker(earlier=True) and said not in _checker()

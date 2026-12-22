@@ -210,8 +210,14 @@ def cmd_sign(args) -> int:
         if args.task not in engine.task_defs(args.order):
             print(f"There is no task named {args.task} in order {args.order}.", file=sys.stderr)
             return 1
+        # show what is signed, then sign exactly those versions: a need posted again in between is refused
+        covers = engine.covers(args.order, args.task)
+        for c in covers:
+            files = len(c["files"])
+            print(f"{c['name']}: version {c['version']}, {files} file{'' if files == 1 else 's'}")
         try:
-            engine.sign(args.order, args.task, args.as_name, args.note or "")
+            engine.sign(args.order, args.task, args.as_name, args.note or "",
+                        {c["task"]: c["version"] for c in covers})
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 1

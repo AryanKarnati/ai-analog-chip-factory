@@ -325,15 +325,18 @@ class DryRunBackend:
         run = m.get("run", 0)
         if run and self._rng(call).random() < self.sim.get("staleKeep", 0.5):
             run = 0
-        (open_dir / "test_open.py").write_text(_test_file(call.task_id, try_n, None, run), encoding="utf-8")
-        (hidden_dir / "test_hidden.py").write_text(
-            _test_file(call.task_id, try_n, m.get("canary") or "", run), encoding="utf-8"
-        )
+        files = {open_dir / "test_open.py": _test_file(call.task_id, try_n, None, run),
+                 hidden_dir / "test_hidden.py": _test_file(call.task_id, try_n, m.get("canary") or "", run)}
+        same = all(path.is_file() and path.read_text(encoding="utf-8") == text for path, text in files.items())
+        for path, text in files.items():
+            path.write_text(text, encoding="utf-8")
         data = {
             "open_description": "Checks that the dry-run number dryrun_ok is 1.",
             "hidden_description": "Checks the same number again, with a sealed part.",
             "requests": [],
         }
+        if same:
+            data["unchanged_because"] = "The dry run checks one number, whatever was decided."
         rulers = []
         for name in m.get("missing_rulers") or []:
             file = f"rulers/{_file_name(name)}"

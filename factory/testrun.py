@@ -2,12 +2,16 @@
 a ruler (§5.5 A).
 
 A test part is a list of ``(part_name, {filename: text})``. Each part runs in its own fresh temporary folder that
-holds a copy of the approach's outputs/, the answer as result.json, and the part's files. inputs/ and tools/ are the
-factory's own (``base_dir``), never the maker's copies: read-only in the sandbox, links without it.
+holds the approach's outputs/, the answer as result.json, and the part's files. inputs/ and tools/ are the factory's
+own (``base_dir``), never the maker's copies. In the sandbox all three are shown read-only. Without it outputs/ is a
+copy and the others are links. ``jail`` gives the sandbox prefix for a folder (machine.jail, §5.5 R).
+
+Tests start through made.py, which lies beside them: it keeps what agents made out of the test's own process (§5.5 Y).
+
 Every folder is made inside ``hidden_root`` when given (mode 0700, a place makers are denied) and deleted afterwards.
 The hidden part's output never reaches a maker: its details show "(hidden)" and its case text is prefixed
 "Hidden test: ". The sealed items are written to its sealed/ folder, named by FACTORY_SEALED. The open part never
-sees them. ``jail`` gives the sandbox prefix for a folder (machine.jail): a test runs code that agents wrote (§5.5 R).
+sees them.
 """
 from __future__ import annotations
 
@@ -25,21 +29,29 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
-from factory import machine
-from factory.contracts import TestOutcome
+from factory import machine, made
+from factory.contracts import CANARY, TestOutcome
 
 # (a folder, {folder in it: folder it shows read-only}) -> the command prefix that runs a program with only it writable
 Jail = Callable[[Path, dict], list[str]]
-SHOWN = ("inputs", "tools")
+MADE = "made.py"
 
 TAIL_LINES = 20
 HIDDEN_CASE_MAX = 300
+HIDDEN_LINE_MIN = 12                    # a line of a hidden file this long tells it apart from ordinary words
 HIDDEN_PART = "hidden"
 CHECK_JOBS = 4
 NOTHING_PASSES = "The test passes with nothing made, so it tests nothing."
-EMPTY_ANSWER = {"summary": "", "numbers": [], "artifacts": [], "library": [], "requests": [], "tools": [],
-                "journal": [], "seal": [], "decision_needed": None}
+LAST_LINE = '{"pass": true or false, "metrics": {...}, "case": "what broke"}'
 _MISSING_MODULE = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
+
+# What a test may not use: each is a way to run code or a program without made.py (§5.5 Y)
+NOT_IMPORTED = {"subprocess", "multiprocessing", "importlib", "imp", "runpy", "ctypes", "cffi", "pickle", "_pickle",
+                "cPickle", "dill", "cloudpickle", "joblib", "shelve", "marshal", "pty", "code"}
+NOT_CALLED = {"exec", "eval", "__import__"}
+NOT_REACHED = {"os": re.compile(r"system$|popen|exec|spawn|posix_spawn|fork|_exit$"), "sys": re.compile(r"path$"),
+               "yaml": re.compile(r"(full_|unsafe_)?load(_all)?$"), "": re.compile(r"ProcessPoolExecutor$|read_pickle$")}
+NOT_GIVEN = {"allow_pickle": True, "weights_only": False, "trust_remote_code": True}
 
 
 def _is_test_name(name: str) -> bool:
@@ -90,23 +102,39 @@ def copy_folder(src: Path, dst: Path) -> None:
         raise OSError(f"{src.name}/ could not be copied: {done.stderr.strip()[:300]}")
 
 
-def _prepare(root: Path, outputs: Path | None, base_dir: Path, answer: dict, files: dict[str, str], *,
-             hidden: bool = False, sealed: dict[str, str] | None = None, jailed: bool = False) -> None:
-    """Fill a test's folder. outputs None: nothing was made. jailed: the sandbox shows inputs/ and tools/ itself."""
-    if outputs is not None and outputs.is_dir():
-        copy_folder(outputs, root / "outputs")
-    else:
-        (root / "outputs").mkdir()
-    for sub in SHOWN:
-        if jailed or not (base_dir / sub).is_dir():
-            (root / sub).mkdir()
-        else:
-            (root / sub).symlink_to((base_dir / sub).resolve(), target_is_directory=True)
-    (root / "result.json").write_text(json.dumps(answer, indent=1), encoding="utf-8")
+def put_made(folder: Path) -> None:
+    """Put made.py beside the tests in this folder. The factory's own always replaces one that is there."""
+    (folder / MADE).unlink(missing_ok=True)      # never through a link
+    shutil.copyfile(made.__file__, folder / MADE)
+
+
+def _prepare(root: Path, work: dict[str, Path], answer: dict, files: dict[str, str], *, hidden: bool = False,
+             sealed: dict[str, str] | None = None, jailed: bool = False) -> None:
+    """Fill a test's folder. work: the folders outputs, inputs and tools that exist. jailed: the sandbox shows them."""
     _write_part(root, files)
+    for sub in made.WORK:
+        if jailed or sub not in work:
+            (root / sub).mkdir(exist_ok=True)
+        elif sub == "outputs":
+            copy_folder(work[sub], root / sub)
+        else:
+            (root / sub).symlink_to(work[sub].resolve(), target_is_directory=True)
+    (root / made.RESULT).write_text(json.dumps(answer, indent=1), encoding="utf-8")
+    put_made(root)
     if hidden:
         (root / "sealed").mkdir(exist_ok=True)
         _write_part(root / "sealed", dict(sealed or {}))
+
+
+def _link_out(outputs: Path) -> str | None:
+    """The first link in outputs/ that leads out of it: it could show a sealed file, and nothing is posted by it."""
+    base = outputs.resolve()
+    for folder, dirs, files in os.walk(base):
+        for name in (*dirs, *files):
+            path = Path(folder) / name
+            if path.is_symlink() and not path.resolve().is_relative_to(base):
+                return f"outputs/{path.relative_to(base)}"
+    return None
 
 
 def _could_not_start(exc: BaseException) -> TestOutcome:
@@ -134,18 +162,14 @@ def _folder(part_name: str, hidden_root: Path | None) -> Iterator[Path]:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _env(root: Path, hidden: bool) -> dict[str, str]:
+def _env(root: Path, hidden: bool, jailed: bool) -> dict[str, str]:
     env = machine.test_env()
-    env.pop("FACTORY_SEALED", None)
-    env.update({
-        "FACTORY_OUTPUTS": str(root / "outputs"),
-        "FACTORY_INPUTS": str(root / "inputs"),
-        "FACTORY_TOOLS": str(root / "tools"),
-        "FACTORY_RESULT": str(root / "result.json"),
-        "PYTHONDONTWRITEBYTECODE": "1",
-    })
+    env.update({f"FACTORY_{sub.upper()}": str(root / sub) for sub in made.WORK})
+    env.update({"FACTORY_RESULT": str(root / made.RESULT), "PYTHONDONTWRITEBYTECODE": "1"})
     if hidden:
         env["FACTORY_SEALED"] = str(root / "sealed")
+    if jailed:                          # what agents made runs in a second, narrower sandbox
+        env["FACTORY_JAIL"] = json.dumps(machine.inner_jail(root, [*made.WORK, made.RESULT, MADE]))
     return env
 
 
@@ -169,32 +193,48 @@ def _capture(argv: list[str], cwd: Path, env: dict[str, str], timeout_s: float) 
 
 
 def _run_one(name: str, root: Path, env: dict[str, str], timeout_s: float, python: str, prefix: list[str]) -> dict:
-    """Run one test file. Returns {"passed", "exit", "tail", "case", "metrics", "stderr", ...}."""
-    code, stdout, stderr, timed_out = _capture([*prefix, python, name], root, env, timeout_s)
+    """Run one test file. Returns {"passed", "exit", "tail", "json_case", "metrics", "stderr", "timed_out", "fault"}.
+    A pass needs exit code 0 and the test's own last line with "pass": true."""
+    code, stdout, stderr, timed_out = _capture([*prefix, python, MADE, name], root, env, timeout_s)
     if timed_out:
         return {"passed": False, "exit": None, "tail": _tail(stdout + stderr), "metrics": {}, "json_case": None,
-                "timed_out": True, "stderr": stderr}
-    obj = _last_json_object(stdout)
-    metrics = obj.get("metrics") if obj and isinstance(obj.get("metrics"), dict) else {}
-    passed = code == 0 and (obj is None or "pass" not in obj or obj["pass"] is True)
+                "timed_out": True, "stderr": stderr, "fault": None}
+    obj = _last_json_object(stdout) or {}
+    metrics = obj.get("metrics") if isinstance(obj.get("metrics"), dict) else {}
     tail = _tail(stdout + ("\n" + stderr if stderr else ""))
-    json_case = obj.get("case") if obj else None
-    if not (isinstance(json_case, str) and json_case.strip()):
-        json_case = None
-    return {"passed": passed, "exit": code, "tail": tail, "metrics": metrics,
-            "json_case": json_case.strip() if json_case else None, "timed_out": False, "stderr": stderr}
+    json_case = obj.get("case")
+    return {"passed": code == 0 and obj.get("pass") is True, "exit": code, "tail": tail, "metrics": metrics,
+            "json_case": json_case.strip() or None if isinstance(json_case, str) else None, "timed_out": False,
+            "stderr": stderr, "fault": _fault(code, obj.get("pass"), stderr)}
 
 
-def _case_text(name: str, res: dict, hidden: bool) -> str:
-    """The case for a failing file. A hidden file never contributes its output: only its JSON case or a fixed sentence."""
+def _fault(code: int | None, said, stderr: str) -> str | None:
+    """What the test itself did wrong, whatever was made: it broke a rule of made.py, or its verdict cannot be read."""
+    if code == made.FAULT_EXIT:
+        marked = [line for line in stderr.splitlines() if line.startswith(made.FAULT_MARK)]
+        return marked[-1][len(made.FAULT_MARK):] if marked else "It broke a rule of made.py."
+    if code == 0 and not isinstance(said, bool):
+        return f"It ended without its last line {LAST_LINE}."
+    if code != 0 and said is True:
+        return f'It said "pass": true and then ended with exit code {code}.'
+    return None
+
+
+def _gives_away(text: str, files: dict[str, str]) -> bool:
+    """Whether a text holds a line of a hidden file, or the canary. (The task loop looks for sealed items.)"""
+    lines = {line.strip() for body in files.values() for line in body.splitlines()}
+    return CANARY in text or any(len(line) >= HIDDEN_LINE_MIN and line in text for line in lines)
+
+
+def _case_text(name: str, res: dict, hidden: bool, files: dict[str, str]) -> str:
+    """The case for a failing file. A hidden file never contributes its output: only its JSON case, when that gives
+    nothing away, or a fixed sentence."""
     if hidden:
-        if res["json_case"]:
-            text = "Hidden test: " + res["json_case"]
-        elif res["timed_out"]:
-            text = f"Hidden test: {name} timed out after {res['timeout_s']:g} s."
-        else:
-            text = f"Hidden test: {name} failed (exit {res['exit']})."
-        return text[:HIDDEN_CASE_MAX]
+        if res["json_case"] and not _gives_away(res["json_case"], files):
+            return f"Hidden test: {res['json_case']}"[:HIDDEN_CASE_MAX]
+        if res["timed_out"]:
+            return f"Hidden test: {name} timed out after {res['timeout_s']:g} s."
+        return f"Hidden test: {name} failed."
     if res["json_case"]:
         return res["json_case"]
     if res["timed_out"]:
@@ -211,10 +251,12 @@ def _run_names(part_name: str, files: dict[str, str], names: list[str], outputs:
     cannot be prepared."""
     hidden = part_name == HIDDEN_PART
     results: dict[str, dict] = {}
+    work = {"outputs": outputs, "inputs": base_dir / "inputs", "tools": base_dir / "tools"}
+    work = {sub: folder for sub, folder in work.items() if folder is not None and folder.is_dir()}
     with _folder(part_name, hidden_root) as root:
-        _prepare(root, outputs, base_dir, answer, files, hidden=hidden, sealed=sealed, jailed=jail is not None)
-        env = _env(root, hidden)
-        prefix = jail(root, {s: base_dir / s for s in SHOWN if (base_dir / s).is_dir()}) if jail else []
+        _prepare(root, work, answer, files, hidden=hidden, sealed=sealed, jailed=jail is not None)
+        env = _env(root, hidden, jail is not None)
+        prefix = jail(root, work) if jail else []
         for name in names:
             res = _run_one(name, root, env, timeout_s, python, prefix)
             res["timeout_s"] = timeout_s
@@ -237,10 +279,14 @@ def run_tests(parts: list[tuple[str, dict[str, str]]], approach_dir: Path, answe
         return _could_not_start(exc)
     if problems:
         return TestOutcome(passed=False, case="A ruler was changed: " + "; ".join(str(p) for p in problems))
+    link = _link_out(approach_dir / "outputs")
+    if link:
+        return TestOutcome(passed=False, case=f"{link} is a link that leads out of outputs/. Put the file itself there.")
 
     metrics: dict = {}
     details: list[dict] = []
     case: str | None = None
+    fault: str | None = None
     ran = 0
     all_passed = True
 
@@ -261,8 +307,10 @@ def run_tests(parts: list[tuple[str, dict[str, str]]], approach_dir: Path, answe
                 metrics.update(res["metrics"])
             if not res["passed"]:
                 all_passed = False
+                if fault is None and res["fault"]:
+                    fault = f"{name}: {res['fault']}"
                 if case is None:
-                    case = _case_text(name, res, hidden)
+                    case = _case_text(name, res, hidden, files)
             details.append({
                 "name": name, "part": part_name, "passed": res["passed"], "exit": res["exit"],
                 "tail": "(hidden)" if hidden else res["tail"],
@@ -271,8 +319,7 @@ def run_tests(parts: list[tuple[str, dict[str, str]]], approach_dir: Path, answe
     if ran == 0:
         return TestOutcome(passed=False, metrics=metrics, case="No tests ran: no test_*.py files were given.",
                            details=details)
-    passed = all_passed
-    return TestOutcome(passed=passed, metrics=metrics, case=None if passed else case, details=details)
+    return TestOutcome(passed=all_passed, metrics=metrics, case=case, fault=fault, details=details)
 
 
 def _imported_modules(text: str) -> set[str]:
@@ -286,9 +333,42 @@ def _imported_modules(text: str) -> set[str]:
     return names
 
 
-def _imports_from_the_work(text: str) -> bool:
-    """True when a test changes its import path, so a missing module may be one the maker has yet to write."""
-    return "sys.path" in text
+def _not_allowed(text: str) -> list[str]:
+    """What a test file uses although it may not: ways to run code or a program without made.py (§5.5 Y)."""
+    def reached(owner: str, name: str) -> list[str]:
+        look = NOT_REACHED.get(owner)
+        if look is not None and look.match(name):
+            return [f"{owner}.{name}"]
+        return [name] if NOT_REACHED[""].match(name) else []
+
+    found: list[str] = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Import):
+            found += [a.name for a in node.names if a.name.split(".")[0] in NOT_IMPORTED]
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            if node.module.split(".")[0] in NOT_IMPORTED:
+                found.append(node.module)
+            found += [x for a in node.names for x in reached(node.module, a.name)]
+        elif isinstance(node, ast.Attribute):
+            found += reached(node.value.id if isinstance(node.value, ast.Name) else "?", node.attr)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in NOT_CALLED:
+                found.append(node.func.id)
+            found += [f"{k.arg}={k.value.value}" for k in node.keywords
+                      if k.arg in NOT_GIVEN and isinstance(k.value, ast.Constant) and k.value.value is NOT_GIVEN[k.arg]]
+    return list(dict.fromkeys(found))
+
+
+def _text_problems(name: str, files: dict[str, str]) -> list[str]:
+    """What is wrong with one Python file of a test, from reading it. Raises SyntaxError."""
+    text = files[name]
+    found = _not_allowed(text)
+    problems = [f"{name} uses {', '.join(found)}. A test runs programs and the maker's code only with made.run, "
+                "made.call or made.calls, and opens no pickles."] if found else []
+    helpers = [body for other, body in files.items() if not _is_test_name(other)]
+    if _is_test_name(name) and not any(re.search(r"""["']pass["']""", body) for body in (text, *helpers)):
+        problems.append(f"{name} never prints its last line {LAST_LINE}.")
+    return problems
 
 
 def check_tests(parts: list[tuple[str, dict[str, str]]], base_dir: Path, *, timeout_s: float = 60,
@@ -301,25 +381,26 @@ def check_tests(parts: list[tuple[str, dict[str, str]]], base_dir: Path, *, time
     problems: list[str] = []
     jobs: list[tuple[str, str, dict[str, str]]] = []
     for part_name, files in parts:
-        for name in sorted(n for n in files if _is_test_name(n)):
+        for name in sorted(n for n in files if n.endswith(".py")):
             try:
-                compile(files[name], name, "exec")
+                problems += _text_problems(name, files)
             except SyntaxError as exc:
                 problems.append(f"{name} has a syntax error on line {exc.lineno or '?'}: {exc.msg}.")
                 continue
-            jobs.append((part_name, name, files))
+            if _is_test_name(name):
+                jobs.append((part_name, name, files))
+    read_wrong = len(problems)
     if not jobs and not problems:
         return ["No test_*.py file was written, so nothing is tested."]
 
     def run_job(job: tuple[str, str, dict[str, str]]) -> tuple[str, str, dict, dict]:
         part_name, name, files = job
         try:
-            out = _run_names(part_name, files, [name], None, base_dir, EMPTY_ANSWER, timeout_s, python,
+            out = _run_names(part_name, files, [name], None, base_dir, made.EMPTY_ANSWER, timeout_s, python,
                              hidden_root, sealed, jail)
             return part_name, name, files, out[name]
         except Exception as exc:
-            return part_name, name, files, {"passed": False, "exit": None, "timed_out": False, "tail": "",
-                                            "metrics": {}, "json_case": None, "stderr": "",
+            return part_name, name, files, {"passed": False, "timed_out": False, "stderr": "", "fault": None,
                                             "error": " ".join(str(exc).split())[:200]}
 
     results: list[tuple[str, str, dict, dict]] = []
@@ -340,11 +421,15 @@ def check_tests(parts: list[tuple[str, dict[str, str]]], base_dir: Path, *, time
         if res["passed"]:
             continue
         all_passed = False
-        text = files[name]
+        if res["fault"]:
+            if not any(p.startswith(f"{name} ") for p in problems[:read_wrong]):     # not the same mistake twice
+                problems.append(f"{name}: {res['fault']}")
+            continue
         for module in _MISSING_MODULE.findall(res["stderr"]):
             top = module.split(".")[0]
-            if top in _imported_modules(text) and not _imports_from_the_work(text):
-                problems.append(f"{name} needs {top}, which is not installed for this Python.")
+            if top in _imported_modules(files[name]):
+                problems.append(f"{name} needs {top}, which is not installed for this Python. If it is something the "
+                                "maker makes, use made.call.")
                 break
     if all_passed and results:
         problems.append(NOTHING_PASSES)

@@ -1,6 +1,11 @@
 """Tests for factory/machine.py (DESIGN.md §7.4). No network, no model calls."""
+import os
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -87,6 +92,60 @@ def test_agent_env_drops_secrets_but_keeps_claude_and_anthropic(lab_dirs, monkey
     assert env["PATH"] == machine.search_path()
 
 
+def _find(argv: list, *items) -> int:
+    """Where the items come one after the other in argv; -1 when they do not."""
+    for i in range(len(argv) - len(items) + 1):
+        if argv[i:i + len(items)] == list(items):
+            return i
+    return -1
+
+
+def _environ(monkeypatch, env: dict) -> None:
+    """Replace the process environment for one test."""
+    monkeypatch.setattr(os, "environ", dict(env))
+
+
+def test_agent_env_drops_more_logins_and_keeps_proxies(lab_dirs, monkeypatch):
+    _environ(monkeypatch, {
+        "AWS_ACCESS_KEY_ID": "x", "MY_ACCESSKEY": "x", "SSH_KEY_PASSPHRASE": "x", "SSH_AUTH_SOCK": "x",
+        "GPG_AGENT_INFO": "x", "DBUS_SESSION_BUS_ADDRESS": "x", "WSL_INTEROP": "x",
+        "DATABASE_URL": "postgres://dbuser:pw@db.local/app",
+        "HTTPS_PROXY": "http://user:pw@proxy.local:3128", "http_proxy": "http://user:pw@proxy.local:3128",
+        "SITE_URL": "https://example.com/docs", "EDITOR": "vim",
+    })
+    env = machine.agent_env()
+    for name in ("AWS_ACCESS_KEY_ID", "MY_ACCESSKEY", "SSH_KEY_PASSPHRASE", "SSH_AUTH_SOCK", "GPG_AGENT_INFO",
+                 "DBUS_SESSION_BUS_ADDRESS", "WSL_INTEROP", "DATABASE_URL"):
+        assert name not in env
+    assert env["HTTPS_PROXY"] == "http://user:pw@proxy.local:3128"
+    assert env["http_proxy"] == "http://user:pw@proxy.local:3128"
+    assert env["SITE_URL"] == "https://example.com/docs" and env["EDITOR"] == "vim"
+
+
+def test_agent_env_asks_claude_code_to_scrub_only_when_a_key_is_set(lab_dirs, monkeypatch):
+    _environ(monkeypatch, {"PATH": "/bin"})
+    assert "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB" not in machine.agent_env()
+    for name in machine.CLAUDE_LOGIN_VARS:
+        _environ(monkeypatch, {"PATH": "/bin", name: "k"})
+        assert machine.agent_env()["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+
+
+def test_test_env_is_an_allow_list(lab_dirs, monkeypatch):
+    _environ(monkeypatch, {
+        "PATH": "/usr/bin", "HOME": "/home/x", "LANG": "C.UTF-8", "LC_ALL": "C", "TZ": "UTC", "TERM": "xterm",
+        "USER": "x", "LOGNAME": "x", "PDK": "p", "PDK_ROOT": "/pdk", "PDKPATH": "/pdk2", "OMP_NUM_THREADS": "4",
+        "MKL_NUM_THREADS": "4", "KLAYOUT_PATH": "/k", "NGSPICE_HOME": "/n", "SPICE_LIB": "/s",
+        "ANTHROPIC_API_KEY": "a", "CLAUDE_CODE_OAUTH_TOKEN": "b", "GITHUB_TOKEN": "c", "RANDOM_VAR": "d",
+        "PYTHONPATH": "/x", "LD_PRELOAD": "/y", "AWS_ACCESS_KEY_ID": "e",
+    })
+    env = machine.test_env()
+    kept = {"PATH", "HOME", "LANG", "LC_ALL", "TZ", "TERM", "USER", "LOGNAME", "PDK", "PDK_ROOT", "PDKPATH",
+            "OMP_NUM_THREADS", "MKL_NUM_THREADS", "KLAYOUT_PATH", "NGSPICE_HOME", "SPICE_LIB"}
+    assert set(env) == kept | set(machine.OFFLINE_VARS)
+    assert env["PATH"] == machine.search_path()
+    assert env["HOME"] == "/home/x" and env["LC_ALL"] == "C"
+
+
 def test_secret_paths_lists_only_existing_ones_under_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / ".ssh").mkdir()
@@ -130,6 +189,7 @@ def test_sandbox_checks_a_real_start_once_per_bwrap(lab_dirs, monkeypatch):
     assert machine.sandbox_available() is True
     assert len(calls) == 1
     assert calls[0][0] == "/fake/bwrap" and "--unshare-net" in calls[0]
+    assert calls[0].count("/fake/bwrap") == 2, "a test starts a second sandbox inside its own (DESIGN.md §5.5 Y)"
 
 
 def test_sandbox_false_when_bwrap_does_not_start(lab_dirs, monkeypatch):
@@ -187,6 +247,7 @@ def test_preflight_sandbox_off_is_ok_but_says_commands_are_not_isolated(lab_dirs
     items = {i["id"]: i for i in machine.preflight(_live_settings(sandbox="off"))}
     assert items["sandbox"]["ok"] is True
     assert "not isolated" in items["sandbox"]["why"]
+    assert "the tests they wrote" in items["sandbox"]["why"]
     assert "claude" in items and "model" not in items
 
 
@@ -207,18 +268,250 @@ def test_test_env_has_no_agent_login(monkeypatch):
     assert not {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GITHUB_TOKEN"} & set(machine.test_env())
 
 
-def test_jail_hides_private_files_and_binds_the_root_last(tmp_path, monkeypatch):
+def test_jail_hides_private_roots_and_home_and_binds_the_root_last(tmp_path, monkeypatch):
     home, root, runs = tmp_path / "home", tmp_path / "runs" / "t", tmp_path / "runs"
-    for d in (home / ".ssh", home / ".claude" / "projects", root):
+    secret = tmp_path / "secret.txt"
+    for d in (home / ".ssh", root):
         d.mkdir(parents=True)
-    (home / ".claude.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(machine.Path, "home", classmethod(lambda cls: home))
-    argv = machine.jail(root, [runs, tmp_path / "gone"])
-    pairs = list(zip(argv, argv[1:]))
-    for hidden in (home / ".ssh", home / ".claude", runs):
-        assert ("--tmpfs", str(hidden)) in pairs
-    assert str(home / ".claude" / "projects") not in argv          # its whole folder is hidden already
-    assert argv[argv.index(str(home / ".claude.json")) - 2:][:2] == ["--ro-bind", "/dev/null"]
+    secret.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    argv = machine.jail(root, [runs, tmp_path / "gone", secret])
+    for folder in machine._real_private_roots():
+        assert _find(argv, "--tmpfs", folder) >= 0
+    assert _find(argv, "--tmpfs", str(home)) >= 0     # the home folder is under /tmp, not a private root
+    assert _find(argv, "--tmpfs", str(runs)) >= 0
+    assert _find(argv, "--ro-bind", "/dev/null", str(secret)) >= 0
+    assert str(home / ".ssh") not in argv             # no mask of its own: the whole home is hidden
     assert str(tmp_path / "gone") not in argv
-    assert argv[-5:] == ["--bind", str(root), str(root), "--chdir", str(root)]
+    assert argv[-8:] == ["--bind", str(root), str(root), "--setenv", "HOME", "/tmp", "--chdir", str(root)]
     assert argv.index("--bind") > argv.index(str(runs))
+
+
+def test_jail_puts_needs_after_the_private_roots_and_before_hide(tmp_path, monkeypatch):
+    home, root, tool = tmp_path / "home", tmp_path / "run", tmp_path / "home" / "tools"
+    for d in (root, tool):
+        d.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    argv = machine.jail(root, hide=[tool / "keep"], needs=[tool, tmp_path / "missing"])
+    shown = _find(argv, "--ro-bind", str(tool), str(tool))
+    assert 0 <= _find(argv, "--tmpfs", str(home)) < shown < argv.index("--bind")
+    assert str(tmp_path / "missing") not in argv
+
+
+def test_jail_shows_a_linked_need_under_its_name_and_its_real_path(tmp_path, monkeypatch):
+    real, link, root = tmp_path / "store" / "py", tmp_path / "lab", tmp_path / "run"
+    real.mkdir(parents=True)
+    root.mkdir()
+    link.symlink_to(real)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    argv = machine.jail(root, needs=[link])
+    assert _find(argv, "--ro-bind", str(link), str(link)) >= 0
+    assert _find(argv, "--ro-bind", str(real), str(real)) >= 0
+
+
+def test_inner_jail_shows_the_named_files_read_only_and_writes_nothing(tmp_path):
+    root = tmp_path / "run"
+    (root / "outputs").mkdir(parents=True)
+    (root / "inputs").mkdir()
+    (root / "result.json").write_text("{}", encoding="utf-8")
+    argv = machine.inner_jail(root, shown=["outputs", "inputs", "result.json", "made.py"])   # made.py does not exist
+    assert _find(argv, "--tmpfs", str(root)) >= 0
+    for name in ("outputs", "inputs", "result.json"):
+        assert _find(argv, "--ro-bind", str(root / name), str(root / name)) >= 0
+    assert _find(argv, "--bind") < 0 and "--chdir" not in argv
+    assert not any(str(root / "made.py") in a for a in argv)
+    assert _find(argv, "--tmpfs", str(root)) < _find(argv, "--ro-bind", str(root / "outputs"), str(root / "outputs"))
+
+
+def test_inner_jail_shows_the_lab_again_when_the_repo_lies_in_tmp(tmp_path, monkeypatch):
+    root = tmp_path / "run"
+    root.mkdir()
+    monkeypatch.setattr(machine.contracts, "LAB_DIR", Path("/tmp/a-clone/.lab"))
+    monkeypatch.setattr(machine.contracts, "TOOLS_DIR", Path("/home/someone/repo/.tools"))
+    argv = machine.inner_jail(root)
+    lab = _find(argv, "--ro-bind-try", "/tmp/a-clone/.lab", "/tmp/a-clone/.lab")
+    assert _find(argv, "--tmpfs", "/tmp") < lab < _find(argv, "--tmpfs", str(root))
+    assert not any(".tools" in a for a in argv), "outside /tmp nothing hides it"
+
+
+def test_test_needs_lists_the_lab_and_a_home_program_but_never_the_home(lab_dirs, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    lab, local = home / ".lab", home / ".local"
+    (lab / "bin").mkdir(parents=True)
+    (lab / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    py = lab / "bin" / "python"
+    py.write_text("", encoding="utf-8")
+    (local / "bin").mkdir(parents=True)
+    ngspice = local / "bin" / "ngspice"
+    ngspice.write_text("", encoding="utf-8")
+    ngspice.chmod(0o755)
+    (local / "lib").mkdir()
+    (local / "share" / "ngspice").mkdir(parents=True)
+    (local / "share" / "other").mkdir()
+    (local / "etc").mkdir()
+    model = home / "models" / "x"
+    model.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(local / "bin"))
+    monkeypatch.setenv("FACTORY_PYTHON", str(py))
+    # a visible folder, and a folder that holds the home folder, must not be listed
+    monkeypatch.setattr(machine, "_pdks", lambda: {"ihp-sg13g2": str(home / "pdk"), "visible": "/usr/share",
+                                                   "parent": str(tmp_path)})
+    (home / "pdk").mkdir()
+    needs = machine.test_needs({"model_path": str(model)})
+    assert "/usr/share" not in needs
+    assert str(lab) in needs and str(lab / "bin") not in needs       # shown whole, so its bin is not repeated
+    assert str(local / "bin") in needs and str(local / "lib") in needs
+    assert str(local / "share" / "ngspice") in needs
+    assert str(local / "share" / "other") not in needs and str(local / "etc") not in needs
+    assert str(local) not in needs and str(home) not in needs and str(tmp_path) not in needs
+    assert str(model) in needs and str(home / "pdk") in needs
+    assert all(os.path.isabs(p) and os.path.exists(p) for p in needs)
+    assert len(needs) == len(set(needs))
+
+
+def test_test_needs_shows_only_the_prefix_of_a_real_python(lab_dirs, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    lab, real = home / ".lab", home / ".local" / "share" / "uv" / "py"
+    (lab / "bin").mkdir(parents=True)
+    (lab / "pyvenv.cfg").write_text("home = x\n", encoding="utf-8")
+    (real / "bin").mkdir(parents=True)
+    (real / "share" / "python3.12").mkdir(parents=True)
+    (real / "bin" / "python3.12").write_text("", encoding="utf-8")
+    (lab / "bin" / "python").symlink_to(real / "bin" / "python3.12")
+    (home / ".local" / "share" / "uv" / "other").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("FACTORY_PYTHON", str(lab / "bin" / "python"))
+    monkeypatch.setattr(machine, "_pdks", lambda: {})
+    needs = machine.test_needs()
+    assert str(real / "bin") in needs and str(real / "share" / "python3.12") in needs
+    assert str(home / ".local" / "share" / "uv") not in needs and str(real) not in needs
+    assert str(home / ".local" / "share" / "uv" / "other") not in needs
+
+
+def test_test_needs_never_lists_the_real_home_or_its_parents():
+    needs = machine.test_needs()
+    home = os.path.realpath(Path.home())
+    assert home not in needs
+    assert not any(home.startswith(p.rstrip("/") + "/") for p in needs)
+    assert "/home" not in needs and "/" not in needs
+
+
+@pytest.fixture
+def sandbox():
+    """Skip the real-bubblewrap tests where the sandbox does not start."""
+    if not machine.sandbox_available():
+        pytest.skip("bubblewrap and socat are not available here")
+
+
+@pytest.fixture
+def private_home(monkeypatch):
+    """A fake home under /var/tmp, not /tmp: /tmp is emptied in every jail, so only the jail's own rules hide it."""
+    home = Path(tempfile.mkdtemp(dir="/var/tmp", prefix="factory-home-"))
+    try:
+        monkeypatch.setenv("HOME", str(home))
+        yield home
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_real_jail_hides_private_files_and_shows_only_what_is_needed(sandbox, private_home, tmp_path):
+    secret = private_home / "secret.txt"
+    secret.write_text("private", encoding="utf-8")
+    tool = private_home / "tools"
+    tool.mkdir()
+    (tool / "hello.txt").write_text("tool-ran", encoding="utf-8")
+    root = tmp_path / "run"
+    root.mkdir()
+    argv = machine.jail(root, needs=[tool])
+
+    def sh(script):
+        return subprocess.run([*argv, "/bin/sh", "-c", script], capture_output=True, text=True, timeout=60)
+
+    assert sh(f"cat {secret}").returncode != 0
+    assert "secret.txt" not in sh(f"ls {private_home}").stdout
+    assert "tool-ran" in sh(f"cat {tool}/hello.txt").stdout
+    assert sh(f"echo x > {tool}/new.txt").returncode != 0
+    assert sh(f"echo ok > {root}/made.txt").returncode == 0
+    assert (root / "made.txt").read_text(encoding="utf-8").strip() == "ok"
+    for folder in ("/mnt", "/run", "/media"):
+        assert sh(f"ls -A {folder} | wc -l").stdout.strip() == "0", folder
+
+
+def test_real_inner_jail_writes_only_its_own_folder(sandbox, tmp_path):
+    root = tmp_path / "run"
+    (root / "outputs").mkdir(parents=True)
+    (root / "outputs" / "old.txt").write_text("old", encoding="utf-8")
+    (root / "inputs").mkdir()
+    (root / "inputs" / "a.json").write_text("{}", encoding="utf-8")
+    (root / "result.json").write_text("{}", encoding="utf-8")
+    (root / "test_plan.py").write_text("print('secret test')", encoding="utf-8")
+    (root / "sealed").mkdir()
+    (root / "sealed" / "hidden.json").write_text("{}", encoding="utf-8")
+    work = root / "work"
+    work.mkdir()
+    inner_script = " ; ".join([
+        f"if test -e {root}/test_plan.py; then echo visible-test-file; else echo hidden-test-file; fi",
+        f"if test -e {root}/sealed; then echo visible-sealed; else echo hidden-sealed; fi",
+        f"test -f {root}/outputs/old.txt && echo outputs-readable",
+        f"(echo bad > {root}/outputs/new.txt) 2>/dev/null || echo outputs-read-only",
+        f"test -f {root}/inputs/a.json && echo inputs-ok",
+        f"test -f {root}/result.json && echo result-ok",
+        f"echo made > {work}/out.txt && echo work-writable",
+        "echo sleeping: $(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n' | grep -cx '[s]leep')",
+    ])
+    # the caller adds the one folder that may be written, as made.py does
+    inner = [*machine.inner_jail(root, shown=["outputs", "inputs", "result.json"]),
+             "--bind", str(work), str(work), "--chdir", str(work), "/bin/sh", "-c", inner_script]
+    # a process of the outer jail, which the inner one must not see
+    outer = [*machine.jail(root, needs=machine.test_needs()), "/bin/sh", "-c",
+             f"sleep 30 & {shlex.join(inner)}; kill $!"]
+    res = subprocess.run(outer, capture_output=True, text=True, timeout=120)
+    out = res.stdout
+    for word in ("hidden-test-file", "hidden-sealed", "outputs-readable", "outputs-read-only", "inputs-ok",
+                 "result-ok", "work-writable", "sleeping: 0"):
+        assert word in out, res.stderr
+    assert "visible" not in out
+    assert (work / "out.txt").read_text(encoding="utf-8").strip() == "made"
+    assert not (root / "outputs" / "new.txt").exists()
+
+
+def test_real_lab_python_imports_json_in_the_jail(sandbox, tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    argv = machine.jail(root, needs=machine.test_needs())
+    res = subprocess.run([*argv, machine.lab_python(), "-c", "import json; print('json-ok')"],
+                         capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0 and "json-ok" in res.stdout, res.stderr
+
+
+@pytest.mark.parametrize("program, flag", [("ngspice", "--version"), ("klayout", "-v")])
+def test_installed_programs_run_in_the_jail(sandbox, tmp_path, program, flag):
+    exe = machine.which(program)
+    if exe is None:
+        pytest.skip(f"{program} is not installed")
+    root = tmp_path / "run"
+    root.mkdir()
+    argv = machine.jail(root, needs=machine.test_needs())
+    res = subprocess.run([*argv, exe, flag], capture_output=True, text=True, timeout=120, env=machine.test_env())
+    assert res.returncode == 0, res.stderr[-300:]
+
+
+WSL_EXE = Path("/mnt/c/Windows/System32/hostname.exe")
+
+
+@pytest.mark.skipif(not WSL_EXE.exists(), reason="Windows programs are only on WSL")
+def test_real_jail_cannot_start_a_windows_program(sandbox, tmp_path):
+    control = subprocess.run([str(WSL_EXE)], capture_output=True, timeout=60)
+    if control.returncode != 0:
+        pytest.skip("Windows programs do not start here, so there is nothing to block")
+    root = tmp_path / "run"
+    (root / "outputs").mkdir(parents=True)
+    copy = root / "outputs" / "hostname.exe"
+    shutil.copy(WSL_EXE, copy)
+    copy.chmod(0o755)
+    argv = machine.jail(root, needs=machine.test_needs())
+    for exe in (WSL_EXE, copy):
+        res = subprocess.run([*argv, str(exe)], capture_output=True, timeout=60)
+        assert res.returncode != 0, f"a Windows program started in the jail: {exe.name}"
+        assert not res.stdout.strip()

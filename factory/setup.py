@@ -89,7 +89,7 @@ def setup_sandbox(run=subprocess.run, say=print) -> bool:
         "export LD_LIBRARY_PATH\n"
         f"exec \"$here/{socat_rel}\" \"$@\"\n", encoding="utf-8")
     socat.chmod(0o755)
-    checks = {"bwrap": [str(link), *machine.SANDBOX_START], "socat": [str(socat), "-V"]}
+    checks = {"bwrap": [str(link), *machine.SANDBOX_START, "true"], "socat": [str(socat), "-V"]}
     for name, argv in checks.items():
         try:
             ok = run(argv, capture_output=True, text=True).returncode == 0

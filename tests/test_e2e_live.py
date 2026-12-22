@@ -5,6 +5,7 @@ computer has one), rulers written by checkers, sealed items, council decisions a
 """
 import contextlib
 import json
+import os
 import time
 from pathlib import Path
 
@@ -77,6 +78,10 @@ def test_a_live_order_runs_to_the_finish_with_a_fake_crew(tmp_path, monkeypatch)
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     roles = {c["role"] for c in calls}
     assert roles == {"maker", "checker", "redteam", "council"}
+    if machine.sandbox_available():         # every agent reads its folder, the lab, the kits and the model, no more
+        needs = {p for n in machine.test_needs(store.get_order(oid)["form"]) for p in (n, os.path.realpath(n))}
+        reads = {(c["role"], tuple(sorted(c["reads"] or ["no limit"]))) for c in calls if c["reads"] != []}
+        assert needs and reads == {(role, tuple(sorted(needs))) for role in ("maker", "checker", "redteam")}
     # a wrong first try is caught, journaled as a case, and put right
     wrong = {c["task"] for c in calls if c["wrong"]}
     assert wrong and all(store.entries(oid, "tests", prefix=f"{t}/case/") for t in wrong)

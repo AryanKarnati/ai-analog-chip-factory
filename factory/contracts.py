@@ -230,6 +230,7 @@ class AgentCall:
     meta: dict = field(default_factory=dict)   # e.g. {"try": 2, "approach": 1, "kind": "make", "canary": "..."}
     cancel: Any = None            # a threading.Event; when set, the backend stops the agent at once (lease lost)
     deny_paths: list = field(default_factory=list)  # absolute paths the agent may not read or edit (DB, checker folders)
+    read_paths: list = field(default_factory=list)  # what its shell may read besides its folder (machine.test_needs)
     web: bool = False             # the agent may search and read the web (tasks that must cite sources, see WEB_TOOLS)
 
 
@@ -346,6 +347,8 @@ MAKER_SCHEMA: dict = {
     },
 }
 
+CANARY = "FACTORY-CANARY-"       # every hidden test carries this and a random part (§5.5 A)
+
 TESTWRITER_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
@@ -354,6 +357,8 @@ TESTWRITER_SCHEMA: dict = {
         "open_description": {"type": "string", "description": "What the open part checks, in plain words."},
         "hidden_description": {"type": "string", "description": "What the hidden part checks, without revealing its cases."},
         "requests": MAKER_SCHEMA["properties"]["requests"],
+        "unchanged_because": {"type": "string", "description": "Only when you left every file of your earlier test as it "
+                              "was: why it already covers what is new."},
         "rulers": {"type": "array", "description": "Rulers marked missing that this test needs and you wrote.", "items": {
             "type": "object", "additionalProperties": False, "required": ["name", "file", "description"],
             "properties": {"name": _STR, "file": {"type": "string", "description": "path under your folder, e.g. rulers/check_em.py"},
@@ -392,6 +397,7 @@ class TestOutcome:
     passed: bool
     metrics: dict = field(default_factory=dict)
     case: str | None = None                       # the case that broke it, if it failed
+    fault: str | None = None                      # what the test itself did wrong: its checker repairs it (§5.5 Y)
     details: list[dict] = field(default_factory=list)  # one per test file: {"name","part","passed","exit","tail"}
 
 

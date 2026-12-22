@@ -823,13 +823,14 @@ def test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist(tmp_path, fake_c
     assert sent == {
         "permissions": {
             "allow": ["Bash", "Read", "Glob", "Grep", f"Edit(/{(tmp_path / 'work').resolve()}/**)"],
-            "deny": [f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)"]},
+            "deny": [f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)"],
+            "blockReadsOutsideWorkingDirectories": True},
         "sandbox": {
             "enabled": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
             "failIfUnavailable": True,
-            "filesystem": {"denyRead": [f]},
+            "filesystem": {"denyRead": [f, "/run"], "allowRead": []},
             "network": {"allowedDomains": ["pypi.org"]},
         },
     }
@@ -844,8 +845,29 @@ def test_auto_without_bwrap_sends_deny_rules_only(tmp_path, fake_claude, monkeyp
     res = backend.run(_call_with_deny(tmp_path / "work", [folder]))
     assert res.ok, res.error
     sent = _sent_settings(fake_claude)
-    assert "sandbox" not in sent
+    assert "sandbox" not in sent and "blockReadsOutsideWorkingDirectories" not in sent["permissions"]
     assert sent["permissions"]["deny"][0].startswith("Read(//")
+
+
+def test_in_the_sandbox_reading_is_an_allow_list(tmp_path, fake_claude, monkeypatch):
+    """DESIGN.md §5.5 K: besides its folder an agent's shell reads only what the call names, also through a link."""
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    kit, link = tmp_path / "kit", tmp_path / "link"
+    kit.mkdir()
+    link.symlink_to(kit)
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="auto"))
+    call = _cc_call(tmp_path / "work")
+    call.read_paths = [str(kit), str(link)]
+    assert backend.run(call).ok
+    sent = _sent_settings(fake_claude)
+    assert sent["permissions"]["blockReadsOutsideWorkingDirectories"] is True
+    assert sent["sandbox"]["filesystem"] == {"denyRead": ["/run"], "allowRead": [str(kit), str(link)]}
+    # a kit on a drive under /run stays readable: a denied folder would hide it for good
+    call = _cc_call(tmp_path / "work2")
+    call.read_paths = ["/run/media/disk/kit"]
+    assert backend.run(call).ok
+    assert _sent_settings(fake_claude)["sandbox"]["filesystem"]["denyRead"] == []
 
 
 def test_off_never_sends_the_sandbox_block(tmp_path, fake_claude, monkeypatch):
@@ -892,7 +914,7 @@ def test_secret_paths_join_the_deny_rules_and_the_sandbox_denial(tmp_path, fake_
     s_abs = str(secret.resolve())
     assert f"Read(/{s_abs}/**)" in sent["permissions"]["deny"]
     assert sent["permissions"]["deny"].count(f"Read(/{s_abs})") == 1, "a path given twice is denied once"
-    assert sent["sandbox"]["filesystem"]["denyRead"] == [str(folder.resolve()), s_abs]
+    assert sent["sandbox"]["filesystem"]["denyRead"] == [str(folder.resolve()), s_abs, "/run"]
 
 
 def test_command_backend_away_text_on_failure_is_unavailable(tmp_path):

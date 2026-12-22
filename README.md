@@ -19,7 +19,7 @@ This repository turns that description into a working system:
   earlier result on the new inputs, and calls the maker only if it fails;
 - a **council** of model seats for decisions no number can settle, and for tasks that reach their spend cap;
 - the **two signatures** (process-kit access and tapeout) and the **foundry**. Nothing is signed or sent while
-  anything before it is still being redone;
+  anything before it is still being redone, and nobody can sign files that changed after they looked;
 - a **dashboard** to place orders, watch the work graph move, sign, and read every page.
 
 The source of truth is `parallel/src/make_data.py`, which writes `parallel/src/data.json`. The factory reads that
@@ -79,11 +79,13 @@ What to know before you press Start:
 - **Usage limits.** When Claude's usage limit is reached, the order waits and goes on by itself when the limit
   resets. Waiting never counts as a failed try.
 - **Safety.** Live agents run shell commands on this computer.
-  - With the sandbox (step 1), their commands can write only in their own folder. They have no network, and they
-    can't see the factory's database, the checkers' folders or your private files, such as `~/.ssh`.
+  - With the sandbox (step 1), their commands have no network and can write only in their own folder. They can read
+    only that folder, the system's programs, the agents' Python, the process kits and the model's files. The rest of
+    your home folder and your other drives stay out of reach. (This needs Claude Code 2.1.257 or later. An older one
+    hides only a list of private places, such as `~/.ssh`.)
   - The agents' file tools may change only their own folder, with or without the sandbox.
-  - Tests run code that agents wrote, so with the sandbox they run in one too: no network, no private files, and only
-    the test's own temporary folder can be written.
+  - Tests run in the sandbox too, with the same short list of what they can see. What a maker made runs in a second
+    sandbox inside it, which does not show it the test. So its code cannot read the hidden test or fake a pass.
   - Without the sandbox the dashboard shows **No sandbox**: a determined agent with a shell could still get around the
     rules, so use a machine you are comfortable giving that access to. Set **Sandbox** to `required` to refuse live
     agents without it.

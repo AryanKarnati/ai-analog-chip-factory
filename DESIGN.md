@@ -368,9 +368,10 @@ approach-<a>/
                      "summary","artifacts":[paths under inputs/<dep>/]}), inputs/<dep>/<files> (read-only copies),
                      library.json, library/<block>/<files> (§5.5 X), requests.json, journal.json
   tools/             current tool scripts + tools.json ({name: {description, ruler, status, path}})
-  tests/open/        the open part of the test (read-only)
+  tests/open/        the open part of the test (read-only), with made.py beside it (§5.5 Y)
   cases/             cases.json: every case that broke an earlier try (each is also an open test)
   outputs/           the maker writes here
+  result.json        a draft of the answer, for trying the open test; the factory reads only the final answer
 ```
 
 ### 5.2 Running a test (testrun.py)
@@ -474,10 +475,11 @@ fallback". The task loop reads it from the state for the next try. It is cleared
   sandbox:
   ```
   {"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": true, "allowUnsandboxedCommands": false,
-               "failIfUnavailable": true, "filesystem": {"denyRead": deny_paths},
+               "failIfUnavailable": true, "filesystem": {"denyRead": deny_paths, "allowRead": read_paths},
                "network": {"allowedDomains": settings.sandbox_domains}}}
   ```
-  A sandboxed Bash command cannot reach the factory's server (no localhost) or read the database.
+  A sandboxed Bash command cannot reach the factory's server (no localhost) or read the database. What agents may read
+  with the sandbox on is an allow-list (§5.5 K).
 - With "required" and no `bwrap`/`socat`, the call fails with "The sandbox is required but bubblewrap and socat
   are not installed." That ends in `give_up`, which parks the order after 3.
 - "off" sends no sandbox.
@@ -561,6 +563,7 @@ raises it when it lacks a quorum because seats were unavailable. Then `engine.ho
 retry_at)`: frees the lease without counting a try or an error (`run_open` stays True), and holds the order: `claim`
 returns None until `retry_at`, or for 60 s, doubling to at most 900 s, when it is unknown. A successful post clears
 the doubling. One event per hold, kind `hold`: `"{reason} The factory waits until {HH:MM} and goes on by itself."`
+Holds live in memory only: a factory that is started again tries at once, and holds again if the service is still away.
 `engine.holding(order_id) -> {"until", "reason"} | None`; `clear_hold(order_id)` tries again now. A pause, a resume
 or a settings change clears it. The snapshot carries `"hold"`. The attempt that was cut short is closed as `expired`.
 A run that comes back with its tries or its cap already used up goes to the council first, not to another try.
@@ -602,9 +605,13 @@ makers are denied, never in `/tmp`.
 **K. Least privilege.** Claude Code runs with `--permission-mode dontAsk` and allow rules: `Bash`, `Read`, `Glob`,
 `Grep`, `Edit(//<workdir>/**)`, plus `WebSearch` and `WebFetch` when `call.web`. A tool or a path that is not allowed
 is refused without asking. (`bypassPermissions` let the Write tool write anywhere: the sandbox covers Bash only.)
-Deny rules and the sandbox's denyRead also cover `machine.secret_paths()`. Checked live on 2026-12-21 with Haiku: a
-Write outside the task folder was refused; inside the sandbox a script could not read a denied file by any path, reach
-a local server, reach the network, or write outside its folder.
+Deny rules and the sandbox's denyRead also cover `machine.secret_paths()`. In the sandbox reading is an allow-list as
+well (`blockReadsOutsideWorkingDirectories`, Claude Code 2.1.257 or later): the agent's tools read only its own folder,
+and its shell reads that folder, the system's programs and `call.read_paths` (`machine.test_needs`: the lab Python, the
+programs, the process kits, the order's model). Checked live on 2026-12-21 with Haiku: a Write outside the task folder
+was refused; inside the sandbox a script could not read a denied file by any path, read the rest of the home folder or
+`/mnt`, start a Windows program, reach a local server or the network, or write outside its folder. The lab Python,
+ngspice, KLayout and a process kit still worked.
 
 **L. Unlike approaches.** Each approach of a try gets its own steer (`prompts.APPROACHES[a]`), so they differ by
 design: the most direct proven route; a different topology, algorithm or source; a search or optimizer; backwards from
@@ -689,12 +696,19 @@ the hidden test and the verdict: it can print the test as its failing case, whic
 process with a false pass. So the factory puts `made.py` beside every test, and that is the only way a test runs what was
 made: `made.run(["python", "outputs/plan.py"])`, `made.call("outputs/plan.py", "settle", 3.0)`, or `made.calls(...)` for
 many calls in one process. The same goes for a program or a ruler that reads a maker's netlist or layout: a netlist can
-run commands. Each run is a process of its own. In the sandbox it gets a second, narrower one (`machine.inner_jail`)
-that shows `outputs/` (a copy), `inputs/`, `tools/` and `result.json`, but no test, no sealed item and no process of the
-test. It costs 10 ms.
-- `made.py` also starts the tests. It stops a test that loads code from `outputs/` or a maker's tool from `tools/` (a
-  Python audit hook), and `check_tests` reports such a test to its checker before any maker starts.
-- A pass needs the test's own last line with `"pass": true`. Exit code 0 alone is not a pass.
+run commands. Each run is a process of its own, in a new folder that holds a copy of `outputs/` as posted. In the sandbox
+it gets a second, narrower one (`machine.inner_jail`) that shows that folder, `inputs/`, `tools/` and `result.json`, but
+no test, no sealed item and no process of the test. It costs 10 ms.
+- The test itself reads `outputs/` read-only, exactly as it is posted. So a script that repairs a file while it is tested
+  repairs only its copy: the test judges the file that goes on the pages. What a run wrote is in `made.run(...).folder`.
+- `made.py` also starts the tests. It stops a test that loads code from `outputs/`, `inputs/` or `tools/`, starts a
+  program on them by itself, or opens a pickle (a Python audit hook). `check_tests` reads every test file for the same
+  mistakes, so the checker hears about them before any maker starts.
+- A pass needs exit code 0 and the test's own last line with `"pass": true`.
+- A test can still be wrong when it meets real work: it breaks a rule of `made.py`, or it ends without that last line.
+  That is the test's fault (`TestOutcome.fault`), not the maker's. Its checker repairs it, once per try, and the same
+  approaches are tested again. It is not a failed try, unless the repaired test is wrong again.
+- A link in `outputs/` that leads out of it fails the approach: it could point at a sealed file.
 - A hidden test's case reaches the makers, because a case that broke a try becomes a test. It is at most 300
   characters. If it holds a line of a hidden file, the canary or a sealed item, the makers read only "Hidden test: <file>
   failed."
@@ -798,16 +812,21 @@ search_path() -> str                     PATH with .lab/bin and .tools/bin first
 which(name) -> str | None                shutil.which on search_path()
 lab_python() -> str                      $FACTORY_PYTHON, else .lab/bin/python, else sys.executable
 lab_packages() -> dict[str, str | None]  version of each LAB_PACKAGES in lab_python (None = not installed); cached
-agent_env() -> dict[str, str]            os.environ with search_path() as PATH, secret-looking variables dropped (but
-                                         ANTHROPIC_* and CLAUDE_* kept), model libraries set to offline
+agent_env() -> dict[str, str]            os.environ with search_path() as PATH, login-looking variables dropped (but
+                                         Claude's own kept, and hidden from its shell), model libraries set to offline
+test_env() -> dict[str, str]             for tests and rulers: only the names an allow-list lists (§5.5 R)
 secret_paths() -> list[str]              the person's private files and folders that exist (.ssh, .aws, browser data, ...)
 model_folder(model_id) -> Path           models/<id with / as __>
 find_model(form) -> str | None           form["model_path"] if it is a folder, else model_folder(form["model"]) if it exists
-sandbox_available() -> bool              bwrap and socat are found by which() and bwrap really starts
+sandbox_available() -> bool              bwrap and socat are found by which() and a sandbox starts inside a sandbox
 facts() -> dict                          {"python","packages","programs","pdks","cpus","memory_gb","sandbox"} for the prompts
 preflight(settings, form=None) -> list   [{"id","ok","name","why","fix"}]: is this machine ready for this order?
-test_env() -> dict[str, str]             agent_env() without the agents' own login variables, for tests and rulers
-jail(root, hide=(), shown={}) -> list    the bubblewrap prefix that runs one test: only root can be written (§5.5 R)
+test_needs(form=None) -> list[str]       the folders outside the system's own that a test and an agent's shell may read:
+                                         lab Python, programs, process kits, the order's model (§5.5 K, R)
+jail(root, hide=(), shown=None, needs=()) -> list   the bubblewrap prefix that runs one test: it sees the system, needs
+                                         and root, minus hide; shown = {folder in root: what it shows}; only root is written
+inner_jail(root, shown=()) -> list       the narrower prefix inside it, for what a maker made: of root only the names in
+                                         shown, read-only; the caller adds the one folder that may be written (§5.5 Y)
 ```
 `python -m factory setup [--sandbox] [--lab] [--model HF_ID]` (setup.py; no flag = sandbox and lab) prepares it, all
 inside the repo and without root: it unpacks bubblewrap and socat from the Ubuntu or Debian archive into `.tools/`,

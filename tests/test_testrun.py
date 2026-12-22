@@ -165,7 +165,7 @@ def test_hidden_failure_without_json_case_never_leaks_output(tmp_path):
     script = f"print('{secret}')\nraise SystemExit(1)\n"
     out = run_tests([("hidden", {"test_hidden.py": script})], _approach(tmp_path), {}, timeout_s=30)
     assert out.passed is False
-    assert out.case == "Hidden test: test_hidden.py failed (exit 1)."
+    assert out.case == "Hidden test: test_hidden.py failed."
     assert secret not in out.case
     assert secret not in json.dumps(out.details)
 
@@ -182,13 +182,25 @@ def _alive(pid: int) -> bool:
 
 def test_dangling_symlink_in_outputs_fails_cleanly(tmp_path):
     approach = _approach(tmp_path)
-    (approach / "outputs" / "link.txt").symlink_to(tmp_path / "missing-target.txt")
+    (approach / "outputs" / "link.txt").symlink_to("missing-target.txt")
     script = ("import os\n"
               "open(os.path.join(os.environ['FACTORY_OUTPUTS'], 'link.txt')).read()\n")
     out = run_tests([("open", {"test_link.py": script})], approach, {}, timeout_s=30)
     assert out.passed is False
     assert isinstance(out.case, str) and out.case
     assert out.details[0]["exit"] == 1
+
+
+@pytest.mark.parametrize("case, told", [
+    ("the gain is 3 dB too low", "Hidden test: the gain is 3 dB too low"),
+    ("SEEDS = [8231, 77, 1904] broke it", "Hidden test: test_hidden.py failed."),
+    ("FACTORY-CANARY-1234", "Hidden test: test_hidden.py failed."),
+])
+def test_a_hidden_case_that_quotes_the_hidden_file_is_withheld(tmp_path, case, told):
+    script = ("import json, sys\nSEEDS = [8231, 77, 1904]\n# FACTORY-CANARY-1234\n"
+              f"print(json.dumps({{'pass': False,\n    'case': {case!r}}}))\nsys.exit(1)\n")
+    out = run_tests([("hidden", {"test_hidden.py": script})], _approach(tmp_path), {}, timeout_s=30)
+    assert out.case == told
 
 
 def test_hidden_metrics_are_not_in_the_outcome(tmp_path):
@@ -309,6 +321,11 @@ def test_python_argument_runs_the_tests(tmp_path):
 
 # check_tests (DESIGN.md §5.5 I)
 
+def _missing(file: str, package: str) -> str:
+    return (f"{file} needs {package}, which is not installed for this Python. If it is something the maker makes, use "
+            "made.call.")
+
+
 def _base(tmp_path: Path) -> Path:
     base = tmp_path / "base"
     (base / "inputs").mkdir(parents=True)
@@ -334,29 +351,77 @@ def test_check_tests_reports_a_syntax_error_with_file_and_line(tmp_path):
 
 
 def test_check_tests_reports_a_package_that_is_not_installed(tmp_path):
-    script = "import no_such_package_for_factory_tests\nprint('x')\n"
+    script = "import no_such_package_for_factory_tests\n" + _pass_script()
     problems = check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30)
-    assert problems == ["test_a.py needs no_such_package_for_factory_tests, which is not installed for this Python."]
-
-
-def test_check_tests_does_not_blame_a_package_the_test_fetches_itself(tmp_path):
-    script = ("import sys\nsys.path.insert(0, '.')\n"
-              "import no_such_package_for_factory_tests\n")
-    assert check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30) == []
+    assert problems == [_missing("test_a.py", "no_such_package_for_factory_tests")]
 
 
 def test_check_tests_reports_a_timeout(tmp_path):
-    problems = check_tests([("open", {"test_slow.py": "import time\ntime.sleep(10)\n"})], _base(tmp_path),
-                           timeout_s=0.5)
+    problems = check_tests([("open", {"test_slow.py": "import time\ntime.sleep(10)\n" + _pass_script()})],
+                           _base(tmp_path), timeout_s=0.5)
     assert problems == ["test_slow.py did not finish in 0.5 s with nothing made."]
+
+
+@pytest.mark.parametrize("line, named", [
+    ("import sys; sys.path.insert(0, 'outputs')", "sys.path"),
+    ("import subprocess", "subprocess"),
+    ("from subprocess import run", "subprocess"),
+    ("import importlib.util", "importlib.util"),
+    ("import os; os.system('true')", "os.system"),
+    ("from os import popen", "os.popen"),
+    ("import os; os.execv('/bin/true', ['true'])", "os.execv"),
+    ("import os; os._exit(0)", "os._exit"),
+    ("import pickle", "pickle"),
+    ("import ctypes", "ctypes"),
+    ("exec('x = 1')", "exec"),
+    ("eval('1')", "eval"),
+    ("from concurrent.futures import ProcessPoolExecutor", "ProcessPoolExecutor"),
+    ("load = lambda *a, **k: 0; load('outputs/a.npy', allow_pickle=True)", "allow_pickle=True"),
+    ("load = lambda *a, **k: 0; load('outputs/a.pt', weights_only=False)", "weights_only=False"),
+])
+@pytest.mark.parametrize("where", ["test_a.py", "helper.py"])
+def test_check_tests_refuses_ways_around_made_py(tmp_path, line, named, where):
+    """DESIGN.md §5.5 Y, before any maker starts. Also in a helper beside the test."""
+    failing = "import json, sys\nprint(json.dumps({'pass': False}))\nsys.exit(1)\n"
+    files = {"test_a.py": failing, **({"helper.py": line + "\n"} if where == "helper.py" else {})}
+    if where == "test_a.py":
+        files["test_a.py"] = line + "\n" + failing
+    (problem, *rest) = check_tests([("open", files)], _base(tmp_path), timeout_s=30)
+    assert problem.startswith(f"{where} uses {named}. ") and "made.run" in problem and not rest
+
+
+def test_check_tests_leaves_ordinary_code_alone(tmp_path):
+    script = ("import json, os, re, sys\n"
+              "class Model:\n    def eval(self): return self\n"
+              "Model().eval()\nre.compile('x')\nos.path.join('a', 'b')\n"
+              "def load(name, allow_pickle=None, weights_only=None): pass\n"
+              "load('outputs/a.npy', allow_pickle=False, weights_only=True)\n"
+              "print('never import subprocess', file=sys.stderr)\n"
+              "print(json.dumps({'pass': False}))\nsys.exit(1)\n")
+    assert check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30) == []
+
+
+def test_check_tests_wants_the_verdict_line(tmp_path):
+    asserts, base = "import os\nassert os.listdir(os.environ['FACTORY_OUTPUTS'])\n", _base(tmp_path)
+    (problem,) = check_tests([("open", {"test_a.py": asserts})], base, timeout_s=30)
+    assert problem.startswith('test_a.py never prints its last line {"pass": true or false')
+    helper = {"test_a.py": "from helper import say\nsay(False)\n",
+              "helper.py": "import json, sys\ndef say(ok):\n    print(json.dumps({'pass': ok}))\n    sys.exit(not ok)\n"}
+    assert check_tests([("open", helper)], base, timeout_s=30) == []
+
+
+def test_check_tests_says_when_a_test_ends_without_its_verdict(tmp_path):
+    script = "import json\nif False:\n    print(json.dumps({'pass': True}))\n"
+    (problem,) = check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30)
+    assert problem.startswith("test_a.py: It ended without its last line")
 
 
 def test_check_tests_hidden_problems_do_not_quote_the_hidden_text(tmp_path):
     secret = "SECRET_HIDDEN_CASE_TEXT_123"
-    script = f"# {secret}\nimport no_such_package_for_factory_tests\n"
+    script = f"# {secret}\nimport no_such_package_for_factory_tests\n" + _pass_script()
     problems = check_tests([("hidden", {"test_hidden.py": script})], _base(tmp_path), timeout_s=30,
                            hidden_root=tmp_path / "hidden")
-    assert problems == ["test_hidden.py needs no_such_package_for_factory_tests, which is not installed for this Python."]
+    assert problems == [_missing("test_hidden.py", "no_such_package_for_factory_tests")]
     assert secret not in " ".join(problems)
 
 
@@ -414,9 +479,9 @@ def test_selftest_ruler_times_out(tmp_path):
 
 
 def test_check_tests_reports_a_missing_package_even_when_the_test_reads_outputs(tmp_path):
-    text = "import os, no_such_package\nprint(os.environ['FACTORY_OUTPUTS'])\n"
+    text = "import os, no_such_package\nprint(os.environ['FACTORY_OUTPUTS'])\n" + _pass_script()
     problems = check_tests([("open", {"test_a.py": text})], _base(tmp_path), timeout_s=30)
-    assert problems == ["test_a.py needs no_such_package, which is not installed for this Python."]
+    assert problems == [_missing("test_a.py", "no_such_package")]
 
 
 def test_the_open_part_also_runs_under_the_given_root(tmp_path):
@@ -440,6 +505,13 @@ def test_tests_get_no_secrets_and_no_login(tmp_path, monkeypatch):
 
 needs_sandbox = pytest.mark.skipif(not machine.sandbox_available(), reason="bubblewrap does not start here")
 
+
+def _jailed(hidden: Path) -> dict:
+    """How the task loop starts a test in a live order: with the lab's Python, in the sandbox."""
+    needs = machine.test_needs()
+    return {"python": machine.lab_python(), "jail": lambda root, shown: machine.jail(root, [hidden], shown, needs)}
+
+
 JAIL_SCRIPT = """
 import json, os, socket
 def can(f):
@@ -449,11 +521,12 @@ def can(f):
         return False
 r = {
     "own": can(lambda: open("mine.txt", "w").write("x")),
-    "outside": can(lambda: open(%(outside)r, "w").write("x")),
+    "home": can(lambda: open(%(outside)r, "w").write("x")),
     "hidden": can(lambda: open(%(hidden)r).read()),
     "net": can(lambda: socket.create_connection(("127.0.0.1", %(port)d), 1)),
 }
-print(json.dumps({"pass": r == {"own": True, "outside": False, "hidden": False, "net": False}, "case": json.dumps(r)}))
+r.pop("home")       # the jail shows an empty home in memory: what is written there is gone with the test
+print(json.dumps({"pass": r == {"own": True, "hidden": False, "net": False}, "case": json.dumps(r)}))
 """
 
 
@@ -473,8 +546,7 @@ def test_a_test_in_the_jail_reaches_only_its_own_folder(tmp_path):
     try:
         free = run_tests(parts, _approach(tmp_path), {}, **args)
         (Path.home() / "factory-jail-probe").unlink(missing_ok=True)
-        jailed = run_tests(parts, _approach(tmp_path / "b"), {}, **args,
-                           jail=lambda root, shown: machine.jail(root, [runs], shown))
+        jailed = run_tests(parts, _approach(tmp_path / "b"), {}, **args, **_jailed(runs))
     finally:
         server.close()
     assert not free.passed                      # the same script does reach out without the jail
@@ -489,7 +561,7 @@ def test_a_ruler_selftest_runs_in_the_jail(tmp_path):
     ruler = runs / "my_ruler.py"
     ruler.write_text(f"import os, sys\nsys.exit(1 if os.listdir({str(runs)!r}) else 0)\n", encoding="utf-8")
     assert selftest_ruler(ruler, timeout_s=30) is not None
-    assert selftest_ruler(ruler, timeout_s=30, jail=lambda root, shown: machine.jail(root, [runs], shown)) is None
+    assert selftest_ruler(ruler, timeout_s=30, **_jailed(runs)) is None
 
 
 INPUT_SCRIPT = """
@@ -527,7 +599,7 @@ def test_tests_read_the_factorys_inputs_and_tools_not_the_makers_copies(tmp_path
 def test_the_jail_shows_the_inputs_read_only(tmp_path):
     base, approach = _base_and_edited_approach(tmp_path)
     out = run_tests([("open", {"test_a.py": INPUT_SCRIPT})], approach, {}, timeout_s=30, base_dir=base,
-                    jail=lambda root, shown: machine.jail(root, [tmp_path / "try"], shown))
+                    **_jailed(tmp_path / "try"))
     assert out.passed and out.metrics == {"wrote": False}, out.case
     assert json.loads((base / "inputs" / "dep.json").read_text()) == {"limit": 1}
 

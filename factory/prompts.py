@@ -152,7 +152,9 @@ def _machine_lines(machine: dict) -> list[str]:
         f"Cores: {machine.get('cpus', 'unknown')}. Memory: {machine.get('memory_gb', 'unknown')} GB.",
     ]
     if machine.get("sandbox"):
-        lines.append("Your shell has no network, and it can write only in your folder.")
+        lines.append("Your shell has no network. It can write only in your folder. It can read your folder, the programs, "
+                     "the Python, the process kits and the model named here. Your Read, Glob and Grep tools reach only "
+                     "your folder: use the shell to look into a process kit or the model.")
     else:
         lines.append("There is no sandbox on this machine: stay in your folder by the rules below.")
     model = machine.get("model")
@@ -277,9 +279,40 @@ def _folder_lines() -> list[str]:
         "decision set some); each dep's files under inputs/<dep>/ (read-only); library.json, and each block's files "
         "under inputs/library/<block>/; requests.json; journal.json",
         "tools/           the current tool scripts and tools.json; anything marked ruler is a ruler",
-        "tests/open/      the open part of the test (read-only)",
+        "tests/open/      the open part of the test (read-only). `python tests/open/made.py` runs it as the factory will",
         "cases/           cases.json: every case that broke an earlier try (each is also an open test)",
         "outputs/         you write here",
+        "result.json      a draft of your answer, the same JSON, for trying the open test. The factory reads only your "
+        "final answer",
+    ]
+
+
+def _made_lines() -> list[str]:
+    """How a test runs what was made (DESIGN.md §5.5 Y)."""
+    return [
+        "HOW YOUR TEST RUNS A PROGRAM",
+        "A test never loads or starts anything by itself: the maker's code could read the hidden test, or fake a pass. "
+        "The factory puts made.py beside your tests. `import made` and use it for every program: the maker's scripts, "
+        "the tools, ngspice, klayout.",
+        '- r = made.run(["python", "outputs/plan.py", "--seed", "3"], timeout=60) gives r.returncode, r.stdout, '
+        "r.stderr and r.folder. The program starts in a new folder with a copy of outputs/ as posted, inputs/, tools/ "
+        "and result.json, and nothing of your test. What it wrote is there, such as r.folder / \"outputs\" / \"x.json\".",
+        '- Hand it files of your own, such as a bench: made.run(["ngspice", "-b", "bench.cir"], files={"bench.cir": '
+        'text}). A file from an earlier run goes along the same way: files={"outputs/x.gds": r.folder / "outputs" / '
+        '"x.gds"}.',
+        '- made.call("outputs/plan.py", "settle", 3.0, corner="ss") gives the answer of one function. '
+        'made.calls("outputs/plan.py", "settle", [[3.0], [4.0]]) gives many answers from one process. Plain JSON '
+        "values go in and out.",
+        "- When the program breaks or takes too long, made.Failed ends your test with that as its case. Catch it only "
+        "where breaking is what you test.",
+        "- Read result.json and the files under outputs/ yourself, as data: they are exactly what is posted, read-only.",
+        "- Refused in a test: subprocess, os.system, multiprocessing, importlib, sys.path, exec, eval, ctypes and "
+        "pickles (also allow_pickle=True and weights_only=False).",
+        "- A netlist can run commands. Accept only circuit lines in the maker's netlist (no .control, no shell), and "
+        "put the analysis in a bench of your own.",
+        "- Try your tests before you answer: `python tests/open/made.py` and `python tests/hidden/made.py` run them as "
+        "the factory will. Nothing is made yet, so each must fail. To see them pass, put a made-up outputs/ and "
+        "result.json in your folder: the factory ignores those.",
     ]
 
 
@@ -357,6 +390,10 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
         "- Work only in this folder.",
         "- Never look for the hidden test.",
         "- Never edit tests/ or tools/ files: they are rulers. Put outputs under outputs/.",
+        "- The test gets outputs/ as you leave it, your answer, inputs/ and tools/, and nothing else of your folder. It "
+        "runs your scripts from a folder that holds just these, without a network. So write paths such as "
+        "inputs/order.json and outputs/plan.py, and no links that lead out of outputs/.",
+        "- Before you answer, write your draft answer to result.json and run `python tests/open/made.py`.",
         "- List every number you post with its rung. Report each number at the rung that was really reached, never "
         "higher.",
         "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\".",
@@ -429,7 +466,8 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
     if earlier:
         parts += ["", "YOUR EARLIER TEST is already in tests/open/ and tests/hidden/. Keep every part that is still right, "
                   "so that the work is always judged by the same ruler. Change or add only what a moved input, a new "
-                  "journal case, a council decision or a problem listed below asks for."]
+                  "journal case, a council decision or a problem listed below asks for. If you leave every file as it "
+                  "is, say in unchanged_because why it already covers what is new."]
     if problems:
         parts += ["", "WHAT WAS WRONG WITH YOUR LAST TEST"]
         parts += [f"- {p}" for p in problems]
@@ -449,19 +487,23 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
         "- inputs under inputs/. Their folder is FACTORY_INPUTS.",
         "- ruler tools under tools/, listed in tools.json. Their folder is FACTORY_TOOLS. The maker cannot change them.",
         "",
+        "\n".join(_made_lines()),
+        "",
         "WRITE",
         "- tests/open/test_*.py: the open part. The maker can read and run it.",
         "- tests/hidden/test_*.py: the hidden part. Held-out cases (other seeds, prompts, corners) that check the same "
         "claim. Put this canary in a comment in every hidden file: " + canary,
-        "- Every test file exits 0 on pass and prints a final JSON line: "
-        '{"pass": true or false, "metrics": {...}, "case": "what broke, in plain words"}.',
+        "- Every test file ends with one JSON line: "
+        '{"pass": true or false, "metrics": {...}, "case": "what broke, in plain words"}. '
+        "It passes only with that line and exit code 0.",
+        "- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. Never quote a "
+        "line of the hidden files or a sealed item.",
         "- Test at the task's rung: " + (task.rung or "as the blueprint says") + ".",
         "- Every journal case below becomes an open regression test.",
         "- Every number name, file name, unit and format the hidden part reads must also appear in the open part, so "
         "the maker can see the whole interface.",
         "- The test must fail on an empty result: no numbers and no outputs.",
         "- A limit that comes from an input is read from inputs/ when the test runs. Do not copy its value into the test.",
-        "- Run the maker's code as a separate process with a time limit, and judge what it writes.",
         "- Never loosen a pass band unless a council decision above says so.",
         "- Tests should finish in a few minutes.",
         "- " + _rulers_rule(),
@@ -472,7 +514,8 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
         parts += [f"{i}. {case}" for i, case in enumerate(cases, 1)]
     parts += [
         "",
-        "End with the JSON answer the schema describes: open_description, hidden_description, requests and rulers.",
+        "End with the JSON answer the schema describes: open_description, hidden_description, requests, rulers, and "
+        "unchanged_because when you left every file as it was.",
     ]
     return "\n".join(parts)
 

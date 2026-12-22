@@ -5,16 +5,17 @@ import json
 import re
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from factory import contracts, machine, testrun
 from factory.backends.dryrun import DryRunBackend
 from factory.blueprint import Blueprint
 from factory.contracts import WEB_TOOLS, AgentResult, Settings, Status
 from factory.engine import Engine
 from factory.store import Store
-from factory import testrun
 from factory.taskloop import (
     BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, SEALED_BREACH, TaskLoop, _Approach, _Inputs, _Job, _Tests, _bundle_rel,
     _answer_problem, _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch, _write_inputs,
@@ -1168,7 +1169,7 @@ def test_the_checker_starts_from_its_earlier_test(tmp_path, monkeypatch):
         if call.task_id != "fold-weights":
             return None
         files = {p.relative_to(call.workdir / "tests").as_posix(): p.read_text(encoding="utf-8")
-                 for p in (call.workdir / "tests").rglob("*.py")} if (call.workdir / "tests").is_dir() else {}
+                 for p in (call.workdir / "tests").rglob("*.py") if p.name != testrun.MADE}
         seen.append({"files": files, "canary": call.meta["canary"], "told": "YOUR EARLIER TEST" in call.prompt})
         return None
 
@@ -1210,3 +1211,277 @@ def test_no_rerun_of_a_ruler_change_needs_a_maker(tmp_path):
     env.store.save_state(st)
     run_task(env, oid, loop, "fold-weights")
     assert outcomes(env, oid, "fold-weights")[-1] == ("recheck", "pass")
+
+
+# ───────────────────────── P5: what makers and checkers may touch (§5.5 H, R, W, Y) ─────────────────────────
+
+SEALED_ITEM = "A sealed prompt that is long enough to be found, and no maker may read it."
+
+
+def _checker_hook_dry(backend, edit=None):
+    """A checker hook that runs the dry-run checker and then lets `edit` change its answer or its files."""
+    def hook(call):
+        result = backend.dry.run(call, None)
+        return edit(call, result) if edit is not None else result
+    return hook
+
+
+def test_the_checker_and_the_maker_get_made_py_beside_the_tests_and_it_is_never_stored(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    seen = {}
+
+    def record(role):
+        def hook(call):
+            seen.setdefault(role, []).append({p: (call.workdir / "tests" / p / testrun.MADE).is_file()
+                                              for p in ("open", "hidden")})
+            return None
+        return hook
+
+    backend.hooks["maker"], backend.hooks["checker"] = record("maker"), record("checker")
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    assert seen["maker"] == [{"open": True, "hidden": False}]
+    assert seen["checker"][0] == {"open": True, "hidden": True}
+    maker_open = try_dir(env, oid, tid, 1) / "approach-0" / "tests" / "open"
+    stored = env.store.latest(oid, "tests", f"{tid}/open").value["files"]
+    assert {p.relative_to(maker_open).as_posix() for p in maker_open.rglob("*") if p.is_file()} == set(stored) | {
+        testrun.MADE}
+    assert testrun.MADE not in stored, "made.py is the factory's, never a part of a test"
+
+
+def test_a_maker_cannot_change_the_inputs_or_tools_that_its_test_reads(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    fast_forward(env, oid, "profile-ranges")
+    spied = []
+    real = testrun.run_tests
+
+    def spy(parts, approach_dir, answer, **kwargs):
+        spied.append((kwargs["base_dir"], approach_dir))
+        return real(parts, approach_dir, answer, **kwargs)
+
+    def tamper(call):
+        for sub in ("inputs", "tools"):
+            for p in (call.workdir / sub).rglob("*"):
+                if p.is_file():
+                    p.unlink()                   # they are read-only, which stops a mistake but not a maker
+                    p.write_text("tampered", encoding="utf-8")
+        return None
+
+    monkeypatch.setattr(testrun, "run_tests", spy)
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=tamper)))
+    base, approach = spied[0]
+    own = try_dir(env, oid, tid, 1)
+    assert base.resolve() == own.resolve(), "the test reads the factory's copy, never the maker's"
+    copies = [p for sub in ("inputs", "tools") for p in (approach / sub).rglob("*") if p.is_file()]
+    factory_files = [p for sub in ("inputs", "tools") for p in (base / sub).rglob("*") if p.is_file()]
+    assert copies and factory_files, "the task has inputs and tools to check"
+    assert any(p.read_text(encoding="utf-8") == "tampered" for p in copies), "the maker did change its copy"
+    assert all(p.read_text(encoding="utf-8") != "tampered" for p in factory_files)
+
+
+def test_the_jail_gets_what_the_test_needs_worked_out_once_per_job(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    monkeypatch.setattr(env.settings, "live", lambda: True)
+    monkeypatch.setattr(machine, "sandbox_available", lambda: True)
+    asked, jailed = [], []
+    monkeypatch.setattr(machine, "test_needs", lambda form: asked.append(form) or ["lab-python"])
+    monkeypatch.setattr(machine, "jail",
+                        lambda root, hide=(), shown=None, needs=(): jailed.append(tuple(needs)) or ["sandbox"])
+    needs = loop._needs(env.settings, {"model": "m"})
+    assert needs == ["lab-python"]
+    prefix = loop._jail(env.settings, needs)
+    assert prefix(tmp_path / "a", {}) == ["sandbox"] and prefix(tmp_path / "b", {}) == ["sandbox"]
+    assert asked == [{"model": "m"}], "the needs are worked out once for the job, not once per test"
+    assert jailed == [("lab-python",), ("lab-python",)]
+
+
+def test_every_agent_call_names_what_its_shell_may_read(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    monkeypatch.setattr(TaskLoop, "_needs", lambda self, settings, form: ["lab-python", "kit"])
+    monkeypatch.setattr(TaskLoop, "_jail", lambda self, settings, needs: None)
+    backend = Scripted(env.settings)
+    claim_and_run(env, oid, loop_for(env, backend))
+    assert {c.role for c in backend.calls} >= {"maker", "checker"}
+    assert all(c.read_paths == ["lab-python", "kit"] for c in backend.calls), [(c.role, c.read_paths) for c in backend.calls]
+
+
+def test_a_checker_must_say_what_its_test_checks(tmp_path):
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    backend.hooks["checker"] = _checker_hook_dry(
+        backend, lambda call, result: replace(result, data={**result.data, "open_description": " "}))
+    tid = claim_and_run(env, oid, loop_for(env, backend, FakeCouncil("park the order")))
+
+    prompts_seen = [c.prompt for c in backend.role_calls("checker")]
+    assert len(prompts_seen) == 2
+    assert "Say in open_description and hidden_description what your test checks." in prompts_seen[1]
+    assert env.store.latest(oid, "tests", f"{tid}/open") is None, "a test that says nothing is not stored"
+
+
+def test_a_checker_that_leaves_its_test_as_it_was_for_a_new_decision_is_asked_again(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
+    open_files = env.store.latest(oid, "tests", f"{tid}/open").value["files"]
+    hidden_files = env.store.latest(oid, "tests", f"{tid}/hidden", include_hidden=True).value["files"]
+    loop = loop_for(env, Scripted(env.settings))
+    job = SimpleNamespace(oid=oid, tid=tid)
+    folder = tmp_path / "try"
+    folder.mkdir()
+    left = ("You left the test as it was. Cover what is new, or say in unchanged_because why the test already "
+            "covers it.")
+    data = {"open_description": "a", "hidden_description": "b"}
+
+    def check(decisions=(), rerun=None, answer=data, open_=open_files):
+        inp = _Inputs(n=2, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun,
+                      decisions=list(decisions))
+        return loop._test_problems(job, inp, answer, open_, hidden_files)
+
+    new = [{"choice": "a new choice"}]
+    assert check(new) == [left]
+    assert check(new, answer={**data, "unchanged_because": "The decision leaves the check as it was."}) == []
+    assert check(new, open_={**open_files, "extra.py": "print('{}')"}) == [], "a changed test is not left as it was"
+    assert check() == [], "a moved input or a new case alone does not ask for a change"
+    assert check(rerun={"reopened": [{"by": "floorplan"}]}) == [left]
+    assert check(rerun={"reopened": [{"by": "x", "ruler": "check-drc"}]}) == [], "a changed ruler changes no test"
+
+
+@pytest.mark.parametrize("leak", ["canary", "sealed"])
+def test_an_open_file_that_holds_the_canary_or_a_sealed_item_is_refused_and_not_stored(tmp_path, monkeypatch, leak):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    if leak == "sealed":
+        monkeypatch.setattr(env.eng, "sealed_items",
+                            lambda o: [{"task": "seal-tests", "name": "n", "items": [SEALED_ITEM]}])
+    backend = Scripted(env.settings)
+    calls = []
+
+    def leaky(call):
+        leaked = call.workdir / "tests" / "open" / "leak.py"
+        leaked.unlink(missing_ok=True)          # its next call starts with what this one left: it takes the leak out
+        result = backend.dry.run(call, None)
+        if not calls:                            # the first call leaks
+            text = call.meta["canary"] if leak == "canary" else SEALED_ITEM
+            leaked.write_text(f"# {text}\n", encoding="utf-8")
+        calls.append(call)
+        return result
+
+    backend.hooks["checker"] = leaky
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+    prompt = backend.role_calls("checker")[1].prompt
+    assert "leak.py in the open part holds the canary or a sealed item." in prompt
+    assert "Makers read the open part, so only hidden files may." in prompt
+    assert "leak.py" not in env.store.latest(oid, "tests", f"{tid}/open").value["files"]
+    assert SEALED_ITEM not in json.dumps(env.store.entries(oid, "journal", prefix=f"{tid}/"), default=str)
+
+
+def test_a_hidden_case_that_quotes_a_sealed_item_becomes_a_fixed_sentence(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    monkeypatch.setattr(env.eng, "sealed_items",
+                        lambda o: [{"task": "seal-tests", "name": "n", "items": [SEALED_ITEM]}])
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    job = SimpleNamespace(oid=oid)
+    hidden = [{"name": "test_hidden.py", "part": "hidden", "passed": False, "exit": 1, "tail": "(hidden)"}]
+    quoted = contracts.TestOutcome(passed=False, case=f"Hidden test: expected {SEALED_ITEM}", details=hidden)
+    assert loop._case(job, quoted) == "Hidden test: test_hidden.py failed."
+    plain = contracts.TestOutcome(passed=False, case="Hidden test: the gain was 3 dB.", details=hidden)
+    assert loop._case(job, plain) == plain.case
+    open_part = [{**hidden[0], "part": "open"}]
+    shown = contracts.TestOutcome(passed=False, case=f"open: {SEALED_ITEM}", details=open_part)
+    assert loop._case(job, shown) == shown.case, "only a hidden case is withheld"
+
+
+def test_the_hidden_folder_is_deleted_even_when_the_checker_raises(tmp_path):
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+
+    def crash(call):
+        (call.workdir / "tests" / "hidden").mkdir(parents=True, exist_ok=True)
+        (call.workdir / "tests" / "hidden" / "test_hidden.py").write_text("print(1)\n", encoding="utf-8")
+        (call.workdir / "sealed").mkdir(exist_ok=True)
+        raise RuntimeError("the checker crashed")
+
+    backend.hooks["checker"] = crash
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+    folder = try_dir(env, oid, tid, 1, where="checker")
+    assert not (folder / "tests" / "hidden").exists()
+    assert not (folder / "sealed").exists()
+
+
+def test_a_bundle_that_does_not_match_its_signature_is_never_submitted(tmp_path, monkeypatch):
+    env = make_env(tmp_path, foundry_fail=0.0)
+    oid = new_order(env)
+    fast_forward(env, oid, "finish-gdsii")
+    original = TaskLoop._build_bundle
+
+    def changed_after_signing(self, job, bundle):
+        signatures = original(self, job, bundle)
+        for p in (bundle / "finish-gdsii").rglob("*"):
+            if p.is_file():
+                p.write_text("changed after the signature", encoding="utf-8")
+        return signatures
+
+    monkeypatch.setattr(TaskLoop, "_build_bundle", changed_after_signing)
+    foundry = RejectOnceFoundry()
+    loop = loop_for(env, Scripted(env.settings), foundry_factory=lambda name, sim=None, seed=0: foundry)
+    assert drive(env, oid, loop, lambda: any(a.role == "foundry" for a in env.store.attempts(oid)))
+    assert foundry.bundles == [], "nothing is sent to the foundry"
+    (attempt,) = [a for a in env.store.attempts(oid) if a.role == "foundry"]
+    assert attempt.outcome == "fail"
+    assert attempt.summary.endswith(" does not match the signed checksum.")
+
+
+def test_a_test_that_breaks_is_repaired_by_its_checker_and_the_maker_is_not_called_again(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    real = testrun.run_tests
+    broke = []
+
+    def break_once(parts, approach_dir, answer, **kwargs):
+        if not broke:
+            broke.append(True)
+            return contracts.TestOutcome(passed=False, fault="test_open.py ended without its last line.")
+        return real(parts, approach_dir, answer, **kwargs)
+
+    monkeypatch.setattr(testrun, "run_tests", break_once)
+    backend = Scripted(env.settings)
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    assert len(backend.role_calls("maker")) == 1
+    assert len(backend.role_calls("checker")) == 2
+    assert "test_open.py ended without its last line." in backend.role_calls("checker")[1].prompt
+    assert all("ended without its last line" not in c.prompt for c in backend.role_calls("maker"))
+    assert env.eng.state(oid, tid).result_version == 1, "the task posts"
+    assert env.eng.state(oid, tid).tries == 1, "a repair is not a failed try"
+    assert env.store.entries(oid, "tests", prefix=f"{tid}/case/") == []
+
+
+def test_a_test_that_breaks_every_time_fails_the_try_as_a_finding(tmp_path, monkeypatch):
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+
+    broke = []
+
+    def always_breaks(parts, approach_dir, answer, **kwargs):
+        broke.append(True)
+        if len(broke) > 8:                       # without the rule this would never end: the count below fails instead
+            return contracts.TestOutcome(passed=True)
+        return contracts.TestOutcome(passed=False, fault="test_open.py ended without its last line.")
+
+    monkeypatch.setattr(testrun, "run_tests", always_breaks)
+    backend = Scripted(env.settings)
+    tid = claim_and_run(env, oid, loop_for(env, backend, FakeCouncil("park the order")))
+
+    finding = [e.value for e in env.store.entries(oid, "journal", prefix=f"{tid}/")
+               if e.value.get("text") == CHECKER_CASE]
+    assert finding and finding[0]["kind"] == "finding"
+    assert env.store.entries(oid, "tests", prefix=f"{tid}/case/") == []
+    assert len(backend.role_calls("checker")) == 2, "one repair, then the finding"

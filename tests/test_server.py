@@ -413,6 +413,34 @@ def test_sign_needs_a_name(client, oid):
     assert client.post(f"/api/orders/{oid}/sign/no-such-task", json={}).status_code == 404
 
 
+def test_sign_passes_covers_on_and_says_when_a_need_moved(app, client, oid, monkeypatch):
+    seen = []
+
+    def fake_sign(order_id, task_id, signer, note="", covers=None):
+        seen.append(covers)
+        if covers == {"survey-prior": 1}:
+            raise ValueError("survey-prior was posted again while you were reading. Look at what changed, then sign.")
+
+    monkeypatch.setattr(app.state.engine, "sign", fake_sign)
+    url = f"/api/orders/{oid}/sign/sign-access"
+    r = client.post(url, json={"signer": "Ana", "covers": {"survey-prior": 1}})
+    assert r.status_code == 409
+    assert r.json()["detail"] == ("survey-prior was posted again while you were reading. "
+                                  "Look at what changed, then sign.")
+    r = client.post(url, json={"signer": "Ana", "covers": {"survey-prior": 2}})
+    assert r.json() == {"ok": True, "task": "sign-access"}
+    assert client.post(url, json={"signer": "Ana"}).status_code == 200
+    assert seen == [{"survey-prior": 1}, {"survey-prior": 2}, None]
+
+
+@pytest.mark.parametrize("covers", ["survey-prior", [1], {"survey-prior": "1"}, {"survey-prior": 1.5},
+                                    {"survey-prior": True}, {"survey-prior": -1}, {"survey-prior": None}])
+def test_sign_covers_must_be_whole_versions(client, oid, covers):
+    r = client.post(f"/api/orders/{oid}/sign/sign-access", json={"signer": "Ana", "covers": covers})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "Covers must be an object that maps each task to a whole version number."
+
+
 # ───────────────────────── same-origin guard ─────────────────────────
 
 def test_cross_site_start_is_refused_and_changes_nothing(client, oid):

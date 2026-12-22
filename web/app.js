@@ -592,6 +592,28 @@
     }).join('');
   }
 
+  // The versions the dialog shows, as {task: version}. The signature sends them back so the server can check them.
+  function coversVersions(list) {
+    const out = {};
+    for (const c of list || []) out[c.task] = c.version;
+    return out;
+  }
+
+  let signSeen = {};
+
+  // Show what a signature would cover now, and remember the versions shown (DESIGN 5.5 P).
+  async function loadCovers(id) {
+    const dlg = $('#sign-dialog');
+    try {
+      const covers = await api('GET', base() + '/covers/' + enc(id));
+      if (dlg.dataset.task === id) { signSeen = coversVersions(covers); put('#sign-what', coversHTML(covers)); }
+    } catch (e) {
+      if (dlg.dataset.task !== id) return;
+      signSeen = null;
+      put('#sign-what', `<p class="d-notice-inline">${esc(e.message)}</p>`);
+    }
+  }
+
   // One sign dialog for the dashboard and the work graph: what is signed, the name (remembered), an optional note.
   async function openSign(id) {
     const dlg = $('#sign-dialog');
@@ -604,10 +626,8 @@
     $('#sign-form [name="note"]').value = '';
     dlg.dataset.task = id;
     if (!dlg.open) dlg.showModal();
-    try {
-      const covers = await api('GET', base() + '/covers/' + enc(id));
-      if (dlg.dataset.task === id) put('#sign-what', coversHTML(covers));
-    } catch (e) { if (dlg.dataset.task === id) put('#sign-what', `<p class="d-notice-inline">${esc(e.message)}</p>`); }
+    signSeen = null;
+    await loadCovers(id);
     if (!signer.value) signer.focus();
   }
 
@@ -616,13 +636,21 @@
     const err = $('#sign-error');
     const signer = f.elements.signer.value.trim();
     if (!signer) { err.textContent = 'Type your name to sign.'; err.hidden = false; f.elements.signer.focus(); return; }
+    if (signSeen === null) {
+      err.textContent = 'What is signed did not load. Wait for it to load, then sign.'; err.hidden = false; return;
+    }
     try {
-      await api('POST', base() + '/sign/' + enc(id), { signer, note: f.elements.note.value.trim() });
+      const body = { signer, note: f.elements.note.value.trim(), covers: signSeen };
+      await api('POST', base() + '/sign/' + enc(id), body);
       try { localStorage.setItem('acf-signer', signer); } catch (e) { /* private mode: fine */ }
       dlg.close();
       notice(''); ST.personErr = '';
       await pollOnce();
-    } catch (e) { err.textContent = e.message; err.hidden = false; }
+    } catch (e) {
+      err.textContent = e.message; err.hidden = false;
+      // A need was posted again: show the new content, keep the name and the note, and let the person sign again.
+      if (e.status === 409 && dlg.dataset.task === id) await loadCovers(id);
+    }
   }
 
 

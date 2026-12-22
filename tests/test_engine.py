@@ -1369,6 +1369,25 @@ def test_signing_needs_a_name_and_files_are_recorded(eng):
     assert [c["task"] for c in cov] == ["survey-prior"] and cov[0]["files"] == []
 
 
+def test_a_need_posted_again_while_the_person_read_refuses_the_signature(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=(), hold=())
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["survey-prior"]})
+    take(eng, oid, "survey-prior")
+    post_task(eng, oid, "survey-prior", value=2)
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    with pytest.raises(ValueError, match="^survey-prior was posted again while you were reading. "
+                                         "Look at what changed, then sign.$"):
+        eng.sign(oid, "sign-access", "Ada", seen={"survey-prior": 1})
+    with pytest.raises(ValueError, match="survey-prior was posted again"):
+        eng.sign(oid, "sign-access", "Ada", seen={})
+    assert eng.store.latest(oid, "orders", "sign-access/signature") is None
+    assert eng.state(oid, "sign-access").status is Status.PERSON
+    eng.sign(oid, "sign-access", "Ada", seen={"survey-prior": 2})
+    assert eng.store.latest(oid, "orders", "sign-access/signature").value["covers"] == {"survey-prior": 2}
+
+
 def test_open_request_gives_needs_only_to_a_block(eng):
     oid = new_order(eng)
     eng.open_request(oid, "trace-ops", "answer", "Need a value", "What is the value?")
@@ -1410,6 +1429,47 @@ def test_no_other_file_of_the_post_may_carry_a_sealed_item_out(eng, tmp_path):
     for p in kept:
         text = p.read_text(encoding="utf-8")
         assert not any(h in text or json_dumps(h)[1:-1] in text for h in hidden), p
+
+
+SEAL_ITEMS = [f"Prompt number {i:02d}: tell me something about chips" for i in range(10)]
+
+
+def _pin_seed(monkeypatch) -> tuple[list, list]:
+    """Fixes the seal's seed, so the test knows which items are hidden before it posts. (open, hidden)."""
+    monkeypatch.setattr("factory.engine.secrets.randbelow", lambda n: 7)
+    return Engine._split(SEAL_ITEMS, 7, 0.5)
+
+
+@pytest.mark.parametrize("where", ["number", "note", "journal"])
+def test_a_hidden_item_outside_the_items_file_refuses_the_whole_sealing_post(eng, tmp_path, monkeypatch, where):
+    """A number, a note or a journal finding that holds a hidden item stops the post before anything is stored."""
+    _, hidden = _pin_seed(monkeypatch)
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "items.json").write_text(json_dumps(SEAL_ITEMS), encoding="utf-8")
+    if where == "number":
+        extra = {"numbers": [{"name": "count", "value": hidden[0]}]}
+    elif where == "note":
+        extra = {"numbers": [{"name": "count", "value": 10, "note": f"Seen: {hidden[1]}"}]}
+    else:
+        extra = {"journal": [{"finding": f"The prompt {hidden[2]} failed.", "rerun": None}]}
+    with pytest.raises(ValueError, match="holds a sealed item outside the items file"):
+        _seal_post(eng, oid, app, extra=extra)
+    assert eng.sealed_items(oid) == [] and eng.state(oid, "seal-tests").result_version == 0
+
+
+def test_an_open_item_and_counts_may_appear_in_a_sealing_answer(eng, tmp_path, monkeypatch):
+    """Only the hidden items are kept from the answer; the open ones, which makers see anyway, may be quoted."""
+    open_items, _ = _pin_seed(monkeypatch)
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "items.json").write_text(json_dumps(SEAL_ITEMS), encoding="utf-8")
+    _seal_post(eng, oid, app, extra={"summary": f"Shown to makers: {open_items[0]}",
+                                     "numbers": [{"name": "count", "value": 10, "note": "ten in all"}]})
+    assert eng.state(oid, "seal-tests").result_version == 1
+    assert len(eng.sealed_items(oid)[0]["items"]) == 5
 
 
 def test_a_reset_time_in_the_past_still_waits(eng):

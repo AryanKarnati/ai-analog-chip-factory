@@ -883,7 +883,8 @@ class Engine:
 
         Files are hashed and copied before the engine lock is taken (the copies are content-addressed, so an
         unused copy is harmless). The lease is checked again under the lock, before anything is written.
-        ValueError when a task that seals test items hands over none, or a list that cannot be sealed.
+        ValueError when a task that seals test items hands over none, a list that cannot be sealed, or an answer
+        that holds a sealed item outside the items file (§5.5 H).
         """
         d = self.task_def(order_id, task_id)
         stashed = self._stash_answer(order_id, d, answer, approach_dir)
@@ -937,6 +938,7 @@ class Engine:
         """Split every items file the answer hands over. ValueError when there is none, or when one cannot be sealed:
         the tasks that count on the hidden items must not start without them."""
         out: dict = {}
+        hidden: set[str] = set()
         for seal in answer.get("seal") or []:
             file = str(seal.get("file", ""))
             info = self._seal_items(order_id, d, file, seal.get("hidden_share"), approach_dir)
@@ -944,8 +946,14 @@ class Engine:
                 raise ValueError(f"The test items could not be sealed: {info['error']}")
             out[("seal", file)] = info
             out[("artifact", info["name"])] = info["stored"]
+            hidden |= sealed_texts(info["items"]) - sealed_texts(info["open_items"])   # an open item may appear
         if not out:
             raise ValueError('The answer seals no test items. List the file that holds them under "seal".')
+        # The rest of the answer (summary, numbers, notes, journal, requests, tools) carries counts, never items.
+        rest = {key: value for key, value in answer.items() if key != "seal"}
+        if holds_sealed(json.dumps(rest).encode("utf-8"), hidden):
+            raise ValueError("The answer holds a sealed item outside the items file. "
+                             "Post counts and seeds, never the items.")
         return out
 
     def _refuse_sealed_copies(self, order_id: str, stashed: dict) -> None:
@@ -1004,7 +1012,7 @@ class Engine:
         open_data = (json.dumps(open_items, indent=2) + "\n").encode("utf-8")
         stored = self._stash_bytes(order_id, d.id, open_name, open_data)
         return {"name": open_name, "stored": stored, "sha256": hashlib.sha256(data).hexdigest(), "file": file,
-                "stem": stem, "items": hidden_items,
+                "stem": stem, "items": hidden_items, "open_items": open_items,
                 "seed": seed, "hidden_share": share, "count": n}
 
     @staticmethod
@@ -1562,8 +1570,10 @@ class Engine:
                             "files": self._need_files(order_id, need)})
             return out
 
-    def sign(self, order_id: str, task_id: str, signer: str, note: str = "") -> None:
-        """A person signs a person task, once its inputs are done (DESIGN §4.9). The signer's name is required."""
+    def sign(self, order_id: str, task_id: str, signer: str, note: str = "",
+             seen: dict[str, int] | None = None) -> None:
+        """A person signs a person task, once its inputs are done (DESIGN §4.9). The signer's name is required.
+        `seen` is {need: version} as the person read it; None skips the check (DESIGN 5.5 P)."""
         signer = (signer or "").strip()
         if not signer:
             raise ValueError("A signature needs a name.")
@@ -1582,6 +1592,12 @@ class Engine:
                                      else f"{n} has not posted yet. Sign once it has.")
                 raise ValueError(f"{task_id} is not waiting for a signature.")
             covers = self._current_versions(order_id, task_id)
+            if seen is not None:
+                # the person signs what they read: a need posted again since then stops the signature
+                for n in d.needs:
+                    if seen.get(n) != covers.get(n):
+                        raise ValueError(f"{n} was posted again while you were reading. "
+                                         "Look at what changed, then sign.")
             files = [f for n in d.needs for f in self._need_files(order_id, n)]
             prev = self.store.latest(order_id, "orders", f"{task_id}/signature")
             prev_v = prev.value if prev is not None and isinstance(prev.value, dict) else {}

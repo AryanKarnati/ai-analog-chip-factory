@@ -7,8 +7,8 @@ process has already exited, because a grandchild may still hold stdout open.
 
 Least privilege (DESIGN §5.5 K): every call runs with --permission-mode dontAsk and a private --settings file.
 Its allow rules name only the tools the role needs; its deny rules keep the agent out of the call's denied paths
-and the person's secret paths; the sandbox block (when bwrap and socat exist) covers the same paths for Bash.
-Anything not allowed is refused without asking.
+and the person's secret paths. With the sandbox (bwrap and socat) reading is an allow-list: the agent's own folder,
+the system's programs, and for its shell the call's read_paths. Anything not allowed is refused without asking.
 
 A service that cannot work (usage limit, login, outage, no network) is not a failed try: the result comes back
 with unavailable=True (DESIGN §5.5 E).
@@ -70,6 +70,7 @@ def _short(text: str, n: int = 120) -> str:
 
 
 SANDBOX_MISSING = "The sandbox is required but bubblewrap and socat are not installed."
+SOCKETS = "/run"            # where the computer's services listen; Claude Code's own read block leaves it open
 
 
 def sandbox_available() -> bool:
@@ -125,12 +126,17 @@ def _settings_for(call: AgentCall, mode: str, sandbox_domains: list[str]) -> dic
     denied = _denied(call)
     settings: dict = {"permissions": {"allow": _allow_rules(call), "deny": _deny_rules(denied)}}
     if mode != "off" and sandbox_available():
+        settings["permissions"]["blockReadsOutsideWorkingDirectories"] = True      # Claude Code 2.1.257 or later
+        readable = list(dict.fromkeys(p for raw in call.read_paths for p in (str(raw), _abs(raw))))
+        shut = [_abs(p) for p in denied]
+        if not any(Path(p).is_relative_to(SOCKETS) for p in (_abs(call.workdir), *readable)):
+            shut.append(SOCKETS)
         settings["sandbox"] = {
             "enabled": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
             "failIfUnavailable": True,
-            "filesystem": {"denyRead": [_abs(p) for p in denied]},
+            "filesystem": {"denyRead": shut, "allowRead": readable},
             "network": {"allowedDomains": list(sandbox_domains)},
         }
     return settings
