@@ -333,7 +333,6 @@ class DryRunBackend:
         data = {
             "open_description": "Checks that the dry-run number dryrun_ok is 1.",
             "hidden_description": "Checks the same number again, with a sealed part.",
-            "requests": [],
         }
         if same:
             data["unchanged_because"] = "The dry run checks one number, whatever was decided."
@@ -364,7 +363,9 @@ class DryRunBackend:
         options = list(m.get("options") or []) or ["none"]
         if step == "answer":
             choice = self._council_pick(rng, options)
-            data = {"choice": choice, "argument": f"Dry run: {choice} is the sensible pick."}
+            fallback = next((o for o in options if o != choice), "")
+            data = {"choice": choice, "argument": f"Dry run: {choice} is the sensible pick.", "second": fallback,
+                    "against": "Dry run: the other options cost more."}
         elif step == "rank":
             labels = list(m.get("labels") or [])
             rng.shuffle(labels)

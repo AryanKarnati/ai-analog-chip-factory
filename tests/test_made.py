@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import machine, made, testrun
+from factory import contracts, machine, made, testrun
 from factory.testrun import run_tests
 
 needs_sandbox = pytest.mark.skipif(not machine.sandbox_available(), reason="bubblewrap does not start here")
@@ -42,6 +42,36 @@ def judge(tmp_path: Path, test: str, outputs: dict[str, str], *, jailed: bool = 
                "jail": lambda root, shown: machine.jail(root, [tmp_path], shown, needs)}
     return run_tests([("hidden" if hidden else "open", {"test_a.py": START + test})], approach, {"numbers": []}, 60,
                      hidden_root=tmp_path / "checker", sealed=SEALED, **how)
+
+
+# ───────────────────────── links that a run leaves (DESIGN.md §5.5 Y) ─────────────────────────
+
+@pytest.mark.parametrize("jailed", SANDBOX)
+@pytest.mark.parametrize("name, target", [
+    ("model.txt", "../../test_a.py"), ("model.txt", "../../sealed/seal-tests-items.json"), ("all", "../.."),
+    ("model.txt", "/proc/self/environ"), ("model.txt", "/tmp/of-the-test.txt")])
+def test_a_link_to_what_only_the_test_can_read_fails_the_run(tmp_path, jailed, name, target):
+    """The program cannot follow it, but the test would, and hand the hidden file on to the next run."""
+    work = {"train.py": f"import os\nos.symlink({target!r}, 'outputs/{name}')\nprint('trained')\n",
+            "use.py": f"print(open('outputs/{name}').read())\n"}
+    test = (f"r = made.run('python outputs/train.py')\n"
+            f"r2 = made.run('python outputs/use.py', files={{'outputs/{name}': r.folder / 'outputs' / '{name}'}})\n"
+            "verdict(r2.returncode == 0)\n")
+    out = judge(tmp_path, test, work, jailed=jailed)
+    assert not out.passed and out.fault is None, "the maker's work is to blame, not the test"
+    assert out.case == f"outputs/train.py left a link that leads out of its folder: outputs/{name}"
+    out = judge(tmp_path, test, work, jailed=jailed, hidden=True)
+    assert out.case == "Hidden test: outputs/train.py left a link that leads out of its folder (in a hidden case)."
+
+
+@pytest.mark.parametrize("jailed", SANDBOX)
+def test_links_the_program_can_follow_itself_are_fine(tmp_path, jailed):
+    work = {"build.py": "import os\nopen('outputs/v2.txt', 'w').write('new')\nos.symlink('v2.txt', 'outputs/latest')\n"
+                        "os.symlink('../inputs', 'outputs/given')\nos.symlink('/usr/lib', 'outputs/kit')\n"
+                        "os.symlink('nowhere', 'outputs/gone')\n"}
+    out = judge(tmp_path, "r = made.run('python outputs/build.py')\n"
+                          "verdict((r.folder / 'outputs' / 'latest').read_text() == 'new')\n", work, jailed=jailed)
+    assert out.passed, (out.case, out.fault)
 
 
 # ───────────────────────── running a program ─────────────────────────
@@ -202,9 +232,11 @@ LOADED = "The test loads outputs/plan.py into itself. Use made.call or made.run.
      "The test starts a program by itself: true true outputs/.. Use made.run."),
     ("import pickle\npickle.loads(b'cos\\nsystem\\n(S\"true\"\\ntR.')",
      "The test opens a pickle (os.system), and a pickle can run code. Read JSON, or numpy and torch files without "
-     "pickles."),
+     "pickles, and give a DataLoader no workers."),
     ("made.run(['python', 'test_a.py'])",
      "test_a.py is not in the folder the program runs in. Hand it over with files={...}."),
+    ("made.run(['python', 'outputs/plan.py', os.environ['FACTORY_RESULT'][:-11] + 'more/cases.txt'])",
+     "more/cases.txt is not in the folder the program runs in. Hand it over with files={...}."),
     ("made.run(['no-such-program', 'x'])", "no-such-program is not installed here."),
     ("made.run(['python', 'outputs/plan.py'], files={'tools/ruler.py': 'print(1)'})",
      "files may not name tools/ruler.py: only its own files, and files under outputs/."),
@@ -212,6 +244,7 @@ LOADED = "The test loads outputs/plan.py into itself. Use made.call or made.run.
      "files may not name ../test_a.py: only its own files, and files under outputs/."),
 ])
 def test_a_test_that_reaches_the_work_by_itself_is_at_fault(tmp_path, test, fault, jailed):
+    test = "os.mkdir('more')\nopen('more/cases.txt', 'w').close()\n" + test
     out = judge(tmp_path, test + "\nverdict(True)\n", {"plan.py": "print('loaded')\n"}, jailed=jailed)
     assert not out.passed and out.fault == f"test_a.py: {fault}"
 
@@ -236,6 +269,20 @@ def test_programs_that_libraries_start_for_themselves_are_fine(tmp_path):
     assert out.passed, out.fault
 
 
+def test_honest_tests_are_not_stopped(tmp_path):
+    """What a reviewer's honest tests ran into: classes that Python builds from a text, while the test stands in a run's
+    folder, and a plain word that is also the name of a folder beside the test."""
+    out = judge(tmp_path, """
+from collections import namedtuple
+from dataclasses import make_dataclass
+r = made.run(["python", "outputs/plan.py", "--kind", "sealed"])
+os.chdir(r.folder)
+Point = namedtuple("Point", "x y")
+verdict(r.stdout.strip() == "sealed" and Point(1, 2).x == 1 and make_dataclass("P", ["x"])(3).x == 3, r.stdout)
+""", {"plan.py": "import sys\nprint(sys.argv[2])\n"}, hidden=True)
+    assert out.passed, (out.fault, out.case)
+
+
 @pytest.mark.parametrize("test, fault", [
     ("print('all good')\n", "It ended without its last line"),
     ("print(json.dumps({'pass': 'yes'}))\n", "It ended without its last line"),
@@ -245,6 +292,15 @@ def test_programs_that_libraries_start_for_themselves_are_fine(tmp_path):
 def test_a_verdict_that_cannot_be_read_is_the_tests_fault(tmp_path, test, fault):
     out = judge(tmp_path, test, {"plan.py": "x = 1\n"})
     assert not out.passed and out.fault.startswith(f"test_a.py: {fault}")
+
+
+def test_a_case_does_not_name_the_folder_of_the_test(tmp_path):
+    """It lies in the checker's folder: a maker that copies the path into a command would look like a breach."""
+    ask = "try:\n    open(os.path.join(os.environ['FACTORY_OUTPUTS'], 'plan.json'))\nexcept OSError as exc:\n    verdict(False, f'no plan: {exc}')\n"
+    out = judge(tmp_path, ask, {})
+    assert out.case == "no plan: [Errno 2] No such file or directory: 'outputs/plan.json'"
+    out = judge(tmp_path, "open(os.environ['FACTORY_OUTPUTS'] + '/plan.json')\n", {})
+    assert "plan.json" in out.case and str(tmp_path) not in out.case and str(tmp_path) not in json.dumps(out.details)
 
 
 @pytest.mark.parametrize("test", ["verdict(False)\n", "raise RuntimeError('odd')\n", "raise SystemExit('no')\n"])
@@ -328,6 +384,7 @@ def test_a_maker_can_run_the_open_tests_on_its_draft(tmp_path):
 answer = json.load(open(os.environ["FACTORY_RESULT"]))
 limit = json.load(open("inputs/limit.json"))["limit"]
 made.run(["python", "outputs/build.py"], check=True)
+assert answer["seal"] == [] and answer["library"] == [], "a part that is left out or null reads as empty"
 verdict(answer["numbers"] and answer["numbers"][0]["value"] < limit, "the number is too large")
 """)
     nothing = try_here(folder, "open")
@@ -337,13 +394,31 @@ verdict(answer["numbers"] and answer["numbers"][0]["value"] < limit, "the number
                                            "0 of 1 passed."]
     (folder / "outputs").mkdir()
     (folder / "outputs" / "build.py").write_text("open('outputs/x', 'w').write('x')\n", encoding="utf-8")
-    (folder / "result.json").write_text('{"numbers": [{"name": "n", "value": 5}]}', encoding="utf-8")
+    (folder / "result.json").write_text('{"numbers": [{"name": "n", "value": 5}], "seal": null}', encoding="utf-8")
     assert "the number is too large" in try_here(folder, "open", "test_a.py").stdout
     (folder / "result.json").write_text('{"numbers": [{"name": "n", "value": 2}]}', encoding="utf-8")
     before = sorted(p.relative_to(folder) for p in folder.rglob("*"))
     good = try_here(folder, "open")
     assert good.returncode == 0 and good.stdout.splitlines() == ["test_a.py: passed", "1 of 1 passed."]
     assert sorted(p.relative_to(folder) for p in folder.rglob("*")) == before, "it leaves nothing behind"
+
+
+def test_a_draft_with_a_word_the_factory_does_not_take_never_passes(tmp_path):
+    """A live checker tested for the rung "G". Its makers wrote "G" in the draft, passed there, and then failed in the
+    factory, where an answer can only say "guess"."""
+    assert made.WORDS == {"rung": contracts.RUNGS, "page": contracts.PAGES}
+    folder = agent_folder(tmp_path, "open", """
+n = json.load(open(os.environ["FACTORY_RESULT"]))["numbers"][0]
+verdict(n["rung"] == "G" and n["unit"] == "" and n["note"] == "", "the rung is not G")
+""")
+    (folder / "outputs").mkdir()
+    (folder / "result.json").write_text('{"numbers": [{"name": "n", "value": 5, "rung": "G"}]}', encoding="utf-8")
+    tried = try_here(folder, "open")
+    assert tried.returncode == 1 and "test_a.py: passed" in tried.stdout
+    assert ("result.json: the rung of n is 'G'. The factory takes only ref, guess, model, spice, layout. "
+            "A test that asks for another word is wrong.") in tried.stdout
+    (folder / "result.json").write_text('{"numbers": [{"name": "n", "value": 5, "rung": "guess"}]}', encoding="utf-8")
+    assert "The factory takes only" not in try_here(folder, "open").stdout
 
 
 def test_a_checker_can_run_its_hidden_tests_with_the_sealed_items(tmp_path):

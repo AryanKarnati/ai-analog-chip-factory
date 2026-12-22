@@ -1,24 +1,29 @@
 """Tests for factory/taskloop.py (DESIGN.md §5, §5.0, §5.1, §5.3). Dry-run backends only: no model call, no network."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from factory import contracts, machine, testrun
+from factory import contracts, machine, made, testrun
 from factory.backends.dryrun import DryRunBackend
 from factory.blueprint import Blueprint
 from factory.contracts import WEB_TOOLS, AgentResult, Settings, Status
 from factory.engine import Engine
 from factory.store import Store
 from factory.taskloop import (
-    BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, SEALED_BREACH, TaskLoop, _Approach, _Inputs, _Job, _Tests, _bundle_rel,
-    _answer_problem, _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch, _write_inputs,
+    BREACH, CAP_CASE, CHECKER_CASE, NO_VERDICT, P8_BREACH, P8_RED_BREACH, PREDICTIONS_CHANGED, REJECTED_AGAIN, SEALED_BREACH,
+    TaskLoop,
+    _Approach, _Inputs,
+    _Job, _Tests, _bundle_rel, _answer_problem, _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch,
+    _whole, _write_inputs,
 )
 from factory.tools import ToolRegistry
 
@@ -90,7 +95,7 @@ class FakeCouncil:
 
     def decide(self, order_id, task_id, question, options, context, seats, settings):
         self.asked.append({"question": question, "options": list(options), "context": context})
-        return {"choice": self.choice, "argument": self.argument, "reopen": [], "cost_usd": 0.0}
+        return {"question": question, "choice": self.choice, "argument": self.argument, "reopen": [], "cost_usd": 0.0}
 
 
 def loop_for(env, backend, council=None, foundry_factory=None):
@@ -263,7 +268,9 @@ def test_spend_cap_used_up_fails_the_try_with_its_case(tmp_path):
     loop_for(env, backend, council).run(oid, tid, LOOP)
 
     assert backend.role_calls("maker") == []
-    assert env.store.latest(oid, "tests", f"{tid}/case/1").value["case"] == CAP_CASE
+    assert env.store.latest(oid, "tests", f"{tid}/case/1") is None, "a used-up cap is no test case (§5.4, round 6)"
+    journal = [e.value for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    assert CAP_CASE in [j["text"] for j in journal if j["kind"] == "finding"]
     assert council.asked, "the spend cap goes to the council"
     assert env.store.get_order(oid)["status"] == "parked"
 
@@ -453,9 +460,12 @@ def test_invalid_maker_answer_fails_the_try_with_its_case(tmp_path, bad, problem
                        if call.meta["try"] == 1 else None)
     tid = claim_and_run(env, oid, loop_for(env, backend))
 
-    case1 = env.store.latest(oid, "tests", f"{tid}/case/1").value["case"]
-    assert problem in case1 and "not valid" in case1
+    assert env.store.latest(oid, "tests", f"{tid}/case/1") is None, "an invalid answer is no test case (round 6)"
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    assert any(problem in text and "not valid" in text for text in journal)
     assert len(backend.role_calls("maker")) == 2, "the invalid try is failed, not retried in a hot loop"
+    assert any(problem in line and "not valid" in line for line in
+               backend.role_calls("maker")[1].prompt.split("\n")), "the next maker is told why"
     assert env.eng.state(oid, tid).status is Status.DONE
     assert env.eng.state(oid, tid).errors == 0
 
@@ -476,7 +486,9 @@ def test_post_value_error_is_a_failed_try_with_the_error_as_its_case(tmp_path):
     tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
 
     assert refused["n"] == 2
-    assert env.store.latest(oid, "tests", f"{tid}/case/1").value["case"] == "The seal ring cannot be posted yet."
+    assert env.store.latest(oid, "tests", f"{tid}/case/1") is None, "a refused post is a finding, not a test case"
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    assert "The seal ring cannot be posted yet." in journal
     assert env.eng.state(oid, tid).status is Status.DONE
     assert env.eng.state(oid, tid).tries == 2
 
@@ -1338,8 +1350,8 @@ def test_a_checker_that_leaves_its_test_as_it_was_for_a_new_decision_is_asked_ag
             "covers it.")
     data = {"open_description": "a", "hidden_description": "b"}
 
-    def check(decisions=(), rerun=None, answer=data, open_=open_files):
-        inp = _Inputs(n=2, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun,
+    def check(decisions=(), rerun=None, answer=data, open_=open_files, cases=()):
+        inp = _Inputs(n=2, folder=folder, info={}, tools_index={}, expected={}, cases=list(cases), rerun=rerun,
                       decisions=list(decisions))
         return loop._test_problems(job, inp, answer, open_, hidden_files)
 
@@ -1347,7 +1359,9 @@ def test_a_checker_that_leaves_its_test_as_it_was_for_a_new_decision_is_asked_ag
     assert check(new) == [left]
     assert check(new, answer={**data, "unchanged_because": "The decision leaves the check as it was."}) == []
     assert check(new, open_={**open_files, "extra.py": "print('{}')"}) == [], "a changed test is not left as it was"
-    assert check() == [], "a moved input or a new case alone does not ask for a change"
+    assert check() == [], "a moved input alone does not ask for a change"
+    assert check(cases=["a broken case"]) == [left], "a new journal case asks for a change too (§5.5 W, round 6)"
+    assert check(cases=["a broken case"], answer={**data, "unchanged_because": "The case is covered already."}) == []
     assert check(rerun={"reopened": [{"by": "floorplan"}]}) == [left]
     assert check(rerun={"reopened": [{"by": "x", "ruler": "check-drc"}]}) == [], "a changed ruler changes no test"
 
@@ -1485,3 +1499,720 @@ def test_a_test_that_breaks_every_time_fails_the_try_as_a_finding(tmp_path, monk
     assert finding and finding[0]["kind"] == "finding"
     assert env.store.entries(oid, "tests", prefix=f"{tid}/case/") == []
     assert len(backend.role_calls("checker")) == 2, "one repair, then the finding"
+
+
+# ───────────────────────── round 6: the red team's folder, stopped tries, what a checker may send ─────────────────────────
+
+JUDGED = "survey-prior"              # a make task whose oracle is judgment, so a red team checks it
+
+
+def _judged_env(tmp_path, max_tries=3):
+    env = make_env(tmp_path, max_tries=max_tries)
+    return env, new_order(env)
+
+
+def _verdict(passed: bool, case: str = "") -> AgentResult:
+    return AgentResult(ok=True, data={"pass": passed, "findings": ["checked"], "case": case}, cost_usd=0.0)
+
+
+def test_a_red_team_that_opens_its_own_files_by_absolute_path_passes(tmp_path):
+    env, oid = _judged_env(tmp_path)
+    backend = Scripted(env.settings)
+
+    def red_team(call):
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        (call.workdir / "transcript.jsonl").write_text(
+            _stream(_tool_use(f"cat {call.workdir / 'result.json'}")), encoding="utf-8")
+        return _verdict(True)
+
+    backend.hooks["redteam"] = red_team
+    run_task(env, oid, loop_for(env, backend), JUDGED)
+
+    assert env.eng.state(oid, JUDGED).status is Status.DONE
+    assert ("redteam", "pass") in outcomes(env, oid, JUDGED)
+    assert (env.runs / oid / "redteam" / JUDGED / "1-0").is_dir(), "the red team works in redteam/<task>/<try>-<approach>"
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{JUDGED}/")]
+    assert P8_RED_BREACH not in journal
+    red = backend.role_calls("redteam")[0]
+    assert str(env.runs / oid / "checker") in red.deny_paths, "a red team is denied the whole checker folder"
+    assert str(env.runs / oid / "redteam") not in red.deny_paths, "a red team may use its own folder"
+    assert str(env.runs / oid / "redteam") in backend.role_calls("maker")[0].deny_paths, "makers are denied redteam/"
+
+
+def test_a_red_team_that_names_the_checker_folder_is_called_again_and_the_work_still_posts(tmp_path):
+    env, oid = _judged_env(tmp_path)
+    backend = Scripted(env.settings)
+    checker_root = str((env.runs / oid / "checker").resolve())
+
+    def red_team(call):
+        call.workdir.mkdir(parents=True, exist_ok=True)
+        if len(backend.role_calls("redteam")) == 1:
+            (call.workdir / "transcript.jsonl").write_text(_stream(_tool_use(f"ls {checker_root}")), encoding="utf-8")
+        return _verdict(True)
+
+    backend.hooks["redteam"] = red_team
+    run_task(env, oid, loop_for(env, backend), JUDGED)
+
+    assert env.eng.state(oid, JUDGED).status is Status.DONE, "the maker's work still posts"
+    assert len(backend.role_calls("redteam")) == 2
+    assert ("redteam", "void") in outcomes(env, oid, JUDGED)
+    assert ("maker", "void") not in outcomes(env, oid, JUDGED), "a red team's breach is not the maker's"
+    journal = [e.value for e in env.store.entries(oid, "journal", prefix=f"{JUDGED}/")]
+    found = [j for j in journal if j["text"] == P8_RED_BREACH]
+    assert found and found[0]["kind"] == "finding"
+    assert P8_BREACH not in [j["text"] for j in journal]
+
+
+def test_a_red_team_without_a_verdict_is_called_once_more_and_then_the_approach_fails(tmp_path):
+    env, oid = _judged_env(tmp_path)
+    backend = Scripted(env.settings)
+    backend.hooks["redteam"] = lambda call: (
+        AgentResult(ok=False, error="it stopped", cost_usd=0.0) if call.meta["try"] == 1 else None)
+    run_task(env, oid, loop_for(env, backend), JUDGED)
+
+    assert [a.outcome for a in env.store.attempts(oid, JUDGED) if a.role == "redteam"][:2] == ["error", "error"]
+    assert ("maker", "error") in outcomes(env, oid, JUDGED)
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{JUDGED}/")]
+    assert NO_VERDICT in journal
+    assert env.store.latest(oid, "tests", f"{JUDGED}/case/1") is None, "no verdict is no test case"
+    assert env.eng.state(oid, JUDGED).status is Status.DONE, "the next try goes on"
+
+
+def test_a_void_a_stopped_maker_and_an_invalid_answer_leave_no_case_and_the_next_maker_is_told(tmp_path):
+    env, oid = _judged_env(tmp_path, max_tries=5)
+    backend = Scripted(env.settings)
+
+    def maker(call):
+        n = call.meta["try"]
+        if n == 1:
+            return AgentResult(ok=False, error="the model ran out of time", cost_usd=0.0)
+        if n == 2:                                    # the hidden canary in its folder: a breach, a void
+            call.workdir.mkdir(parents=True, exist_ok=True)
+            (call.workdir / "transcript.txt").write_text(f"ran: {env.store.canaries(oid)[0]}\n", encoding="utf-8")
+            return AgentResult(ok=True, data=answer(1), text="scripted", cost_usd=0.0)
+        if n == 3:
+            return AgentResult(ok=True, data=_bad_answer(numbers="oops"), text="scripted", cost_usd=0.0)
+        return None
+
+    backend.hooks["maker"] = maker
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+    assert env.eng.state(oid, tid).status is Status.DONE
+
+    assert env.store.entries(oid, "tests", prefix=f"{tid}/case/") == [], "only a test's case becomes a test"
+    journal = [e.value["text"] for e in env.store.entries(oid, "journal", prefix=f"{tid}/")]
+    assert any("ran out of time" in text for text in journal)
+    assert BREACH in journal and "The maker's answer is not valid: numbers must be a list." in journal
+
+    makers = backend.role_calls("maker")
+    assert len(makers) == 4
+    told = makers[3].prompt
+    assert "WHAT STOPPED EARLIER TRIES (no test comes from these):" in told
+    for line in ("- The maker stopped: the model ran out of time", f"- {BREACH}",
+                 "- The maker's answer is not valid: numbers must be a list."):
+        assert line in told
+    for call in backend.role_calls("checker"):
+        assert "ran out of time" not in call.prompt and BREACH not in call.prompt, "no checker hears of a stop"
+
+
+@pytest.mark.parametrize("texts, told", [
+    # newest first: three, one, one (a repeat, left out), two: so the last three are two, one, three, oldest first
+    ({1: "two", 2: "one", 3: "one", 4: "three"}, ["two", "one", "three"]),
+    ({1: "a", 2: "b", 3: "c", 4: "d", 5: "e"}, ["c", "d", "e"]),
+])
+def test_the_next_maker_is_told_the_last_three_distinct_stops_oldest_first(tmp_path, texts, told):
+    env, oid = _judged_env(tmp_path, max_tries=9)
+    backend = Scripted(env.settings, maker=lambda call: AgentResult(
+        ok=False, error=texts[call.meta["try"]], cost_usd=0.0) if call.meta["try"] in texts else None)
+    claim_and_run(env, oid, loop_for(env, backend))
+
+    prompt = backend.role_calls("maker")[len(texts)].prompt
+    lines = [f"- The maker stopped: {text}\n" for text in told]
+    positions = [prompt.index(line) for line in lines]
+    assert positions == sorted(positions), "oldest first"
+    assert all(prompt.count(line) == 1 for line in lines), "each text once"
+    for text in set(texts.values()) - set(told):
+        assert f"- The maker stopped: {text}\n" not in prompt
+
+
+def test_a_checker_files_no_requests(tmp_path):
+    env, oid = _judged_env(tmp_path)
+    backend = Scripted(env.settings)
+
+    def checker(call):
+        res = backend.dry.run(call, None)
+        res.data["requests"] = [{"kind": "block", "title": "A block", "detail": "Needed."}]
+        return res
+
+    backend.hooks["checker"] = checker
+    claim_and_run(env, oid, loop_for(env, backend))
+    filed = [e for e in env.store.entries(oid, "requests") if "A block" in str(e.value)]
+    assert filed == [], "a checker's requests are not filed (round 6)"
+
+
+def test_a_checker_that_leaves_its_test_as_it_was_for_a_new_case_is_asked_again(tmp_path):
+    env, oid = _judged_env(tmp_path)
+    backend = Scripted(env.settings)
+    left = []                              # the first checker call of try 2 leaves its test as it was
+
+    def checker(call):
+        if call.meta["try"] == 2 and not left:
+            left.append(call)
+            return AgentResult(ok=True, data={"open_description": "a", "hidden_description": "b"}, cost_usd=0.0)
+        return None
+
+    backend.hooks["checker"] = checker
+    backend.hooks["maker"] = lambda call: wrong(call) if call.meta["try"] == 1 else None
+    tid = claim_and_run(env, oid, loop_for(env, backend))
+
+    second_try = [c for c in backend.role_calls("checker") if c.meta["try"] == 2]
+    assert len(second_try) == 2, "a checker that left its test as it was for a new case is asked again"
+    assert env.eng.state(oid, tid).status is Status.DONE
+
+
+def test_a_rerun_copies_the_offered_library_files_too(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    src = env.runs / oid / "pages" / "lib" / "block" / "model.bin"
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"model")
+    env.store.put_entry(oid, "library", "kv-block", {
+        "description": "a block", "task": "lib-task", "rung": "lab",
+        "files": [{"name": "spice/model.bin", "path": "pages/lib/block/model.bin", "sha256": "x", "bytes": 5}]},
+        author="lib-task")
+    folder = tmp_path / "try-1"
+    (folder / "inputs").mkdir(parents=True)
+    (folder / "tools").mkdir()
+    rerun = {"moved": [], "previous": {"numbers": [], "summary": "", "artifacts": []}}
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun)
+    ap = _Approach(0, folder / "approach-0")
+    loop._prepare(SimpleNamespace(oid=oid, tid="lib-task"), ap, inp, _Tests({}, {}))
+    copied = ap.folder / "previous" / "spice" / "model.bin"
+    assert copied.read_bytes() == b"model" and not copied.stat().st_mode & 0o222
+
+
+def test_a_rerun_tests_the_earlier_answer_whole_and_posts_it_with_what_it_asked_left_out(tmp_path, monkeypatch):
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0)
+    seen = []
+    real = testrun.run_tests
+
+    def record(parts, approach_dir, answer_, **kwargs):
+        seen.append(answer_)
+        return real(parts, approach_dir, answer_, **kwargs)
+
+    monkeypatch.setattr(testrun, "run_tests", record)
+    run_task(env, oid, loop, "fold-weights")
+    stored = env.eng.last_post(oid, "fold-weights")
+    earlier = json.loads((Path(stored.workdir) / "answer.json").read_text(encoding="utf-8"))
+    assert seen and seen[-1] == earlier, "the test reads the earlier answer as it was"
+
+
+def test_the_posted_earlier_answer_leaves_its_requests_library_tools_journal_and_decision_out(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    posted = {}
+
+    def post(order_id, task_id, loop_id, attempt_id, answer_, versions, folder, held=False):
+        posted.update(answer_)
+
+    monkeypatch.setattr(env.eng, "post", post)
+    job = SimpleNamespace(oid=oid, tid="fold-weights", loop=LOOP, run=SimpleNamespace(beat=lambda *a, **k: None))
+    full = {**answer(3), "requests": [{"kind": "block", "title": "t", "detail": "d"}], "library": [{"name": "b"}],
+            "tools": [{"name": "x"}], "journal": [{"finding": "f"}], "decision_needed": {"question": "q", "options": ["o"]}}
+    ap = _Approach(0, tmp_path / "approach-0")
+    ap.answer, ap.result = full, "pass"
+    inp = _Inputs(n=1, folder=tmp_path, info={"versions": {}}, tools_index={}, expected={}, cases=[])
+    loop._post(job, inp, [ap], ap, held=True)
+    assert posted["numbers"] == full["numbers"] and posted["summary"] == "scripted answer"
+    assert posted["requests"] == [] and posted["library"] == [] and posted["tools"] == []
+    assert posted["journal"] == [] and posted["decision_needed"] is None
+
+
+def test_a_rejected_maker_file_is_refused_before_any_test(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    folder = tmp_path / "try-1"
+    (folder / "approach-0" / "outputs").mkdir(parents=True)
+    (folder / "approach-0" / "outputs" / "chip.gds").write_bytes(b"same")
+    (folder / "inputs").mkdir(parents=True)
+    rerun = {"moved": [], "reopened": [{"by": "foundry-accept", "argument": "The seal ring is open."}],
+             "previous": {"numbers": [], "summary": "", "artifacts": [
+                 {"name": "chip.gds", "path": "pages/x/chip.gds", "sha256": hashlib.sha256(b"same").hexdigest()}]}}
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun)
+    ap = _Approach(0, folder / "approach-0")
+    ap.answer = {**answer(1), "artifacts": ["chip.gds"]}
+    assert loop._rejected_again(SimpleNamespace(oid=oid, tid="finish-gdsii"), inp, ap) == "The seal ring is open."
+    (folder / "approach-0" / "outputs" / "chip.gds").write_bytes(b"changed")
+    assert loop._rejected_again(SimpleNamespace(oid=oid, tid="finish-gdsii"), inp, ap) is None
+
+
+def test_whole_answers_take_every_missing_part_from_the_empty_answer():
+    whole = _whole({"summary": "s", "numbers": None, "library": [{"name": "b"}]})
+    assert whole["summary"] == "s" and whole["numbers"] == [] and whole["library"] == [{"name": "b"}]
+    assert whole["requests"] == [] and whole["decision_needed"] is None and whole["seal"] == []
+    assert set(made.EMPTY_ANSWER) <= set(whole)
+
+
+def _with_choices(context: str) -> bool:
+    return "WHAT EACH CHOICE DOES" in context
+
+
+def test_a_council_after_the_retries_gets_what_each_choice_does_and_the_last_report(tmp_path):
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    council = FakeCouncil("more budget")
+    backend = Scripted(env.settings, maker=lambda call: wrong(call) if call.meta["try"] == 1 else None)
+    claim_and_run(env, oid, loop_for(env, backend, council))
+
+    context = council.asked[0]["context"]
+    for line in ("- more budget: the task's spend cap doubles, and it gets two more tries.",
+                 "- park the order: everything stops until a person resumes it."):
+        assert line in context
+    assert context.index("WHAT EACH CHOICE DOES") < context.index("THE MAKER'S REPORT")
+    assert "scripted answer" in context.split("THE MAKER'S REPORT")[1], "the last maker's summary is the report"
+
+
+def test_a_council_on_a_makers_question_does_not_get_what_each_choice_does(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    council = FakeCouncil("go left")
+
+    def maker(call):
+        if call.meta["try"] != 1:
+            return None
+        return AgentResult(ok=True, data={**answer(1), "decision_needed": {
+            "question": "Which way?", "options": ["go left", "go right"]}}, cost_usd=0.0)
+
+    claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=maker), council))
+    assert council.asked and not any(_with_choices(c["context"]) for c in council.asked)
+
+
+def test_a_council_that_says_park_the_order_stops_the_order_at_once(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    council = FakeCouncil("park the order (tripwire)", "The tripwire came true.")
+
+    def maker(call):
+        if call.meta["try"] != 1:
+            return None
+        return AgentResult(ok=True, data={**answer(1), "decision_needed": {
+            "question": "Park, or loosen the rule?", "options": ["park the order (tripwire)", "go on"]}}, cost_usd=0.0)
+
+    backend = Scripted(env.settings, maker=maker)
+    tid = claim_and_run(env, oid, loop_for(env, backend, council))
+    order = env.store.get_order(oid)
+    assert order["status"] == "parked" and order.get("note") == "The tripwire came true."
+    assert len(backend.calls) == 2, "one checker and one maker, and no call after the council parked the order"
+    assert env.eng.state(oid, tid).status is not Status.DONE
+
+
+class WritesTheSameFiles:
+    """A maker that writes the same file again, and answers with it and without some parts (rules 10 and 11)."""
+
+    def run(self, call, on_event=None):
+        (call.workdir / "outputs").mkdir(parents=True, exist_ok=True)
+        (call.workdir / "outputs" / "chip.gds").write_bytes(b"same")
+        data = {"summary": "made again", "numbers": [], "artifacts": ["chip.gds"], "tools": [], "journal": [],
+                "requests": [], "decision_needed": None}
+        return AgentResult(ok=True, data=data, text="scripted", cost_usd=0.0)
+
+
+def test_a_maker_that_hands_the_foundry_the_same_rejected_files_fails_before_any_test(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    tid = "foundry-accept"
+    folder = env.runs / oid / "tasks" / tid / "try-1-abc123"
+    (folder / "approach-0").mkdir(parents=True)
+    rerun = {"moved": [], "reopened": [{"by": "foundry-accept", "argument": "The seal ring is open."}],
+             "previous": {"numbers": [], "summary": "", "artifacts": [
+                 {"name": "chip.gds", "path": "pages/x/chip.gds", "sha256": hashlib.sha256(b"same").hexdigest()}]}}
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun)
+    job = _Job(run=SimpleNamespace(beat=lambda *a, **k: None, cancel=threading.Event()),
+               order=env.store.get_order(oid), task=env.eng.task_def(oid, tid), settings=env.settings,
+               maker=WritesTheSameFiles(), checker=None)
+    ap = _Approach(0, folder / "approach-0")
+    TaskLoop(env.eng, env.tools, env.runs)._make_one(job, inp, ap, _Tests({}, {}), 1.0)
+
+    assert ap.result == "error" and ap.case == REJECTED_AGAIN + "The seal ring is open."
+    assert ap.answer is None, "the rejected files are not kept as an answer (round 6)"
+
+
+class OmitsParts:
+    """A maker whose answer leaves out parts and sets others to null (rule 11)."""
+
+    def run(self, call, on_event=None):
+        return AgentResult(ok=True, data={"summary": "made", "numbers": None, "artifacts": []}, cost_usd=0.0)
+
+
+def test_a_maker_answer_that_leaves_parts_out_is_filled_in_before_any_test(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    folder = env.runs / oid / "tasks" / "foundry-accept" / "try-1-abc123"
+    (folder / "approach-0").mkdir(parents=True)
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[])
+    job = _Job(run=SimpleNamespace(beat=lambda *a, **k: None, cancel=threading.Event()),
+               order=env.store.get_order(oid), task=env.eng.task_def(oid, "foundry-accept"), settings=env.settings,
+               maker=OmitsParts(), checker=None)
+    ap = _Approach(0, folder / "approach-0")
+    TaskLoop(env.eng, env.tools, env.runs)._make_one(job, inp, ap, _Tests({}, {}), 1.0)
+    assert ap.result == "running" and ap.answer["library"] == [] and ap.answer["seal"] == []
+    assert ap.answer["numbers"] == [] and ap.answer["requests"] == []
+
+
+def test_a_file_listed_as_an_artifact_and_in_a_library_block_is_copied_to_previous_once(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    art = env.runs / oid / "pages" / "a" / "x" / "chip.gds"
+    art.parent.mkdir(parents=True)
+    art.write_bytes(b"artifact")
+    lib = env.runs / oid / "pages" / "lib" / "y" / "chip.gds"
+    lib.parent.mkdir(parents=True)
+    lib.write_bytes(b"library")
+    env.store.put_entry(oid, "library", "chip-block", {
+        "description": "a block", "task": "lib-task", "rung": "lab",
+        "files": [{"name": "chip.gds", "path": "pages/lib/y/chip.gds", "sha256": "x", "bytes": 7}]}, author="lib-task")
+    folder = tmp_path / "try-1"
+    (folder / "inputs").mkdir(parents=True)
+    (folder / "tools").mkdir()
+    rerun = {"moved": [], "previous": {"numbers": [], "summary": "", "artifacts": [
+        {"name": "chip.gds", "path": "pages/a/x/chip.gds"}]}}
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun)
+    ap = _Approach(0, folder / "approach-0")
+    loop._prepare(SimpleNamespace(oid=oid, tid="lib-task"), ap, inp, _Tests({}, {}))
+    assert (ap.folder / "previous" / "chip.gds").read_bytes() == b"artifact", "the artifact comes first and wins"
+
+
+def test_a_void_in_front_does_not_hide_the_case_a_test_found_in_the_next_approach(tmp_path):
+    env = make_env(tmp_path, approaches=2)
+    oid = new_order(env)
+
+    def maker(call):
+        if call.meta["try"] != 1:
+            return None
+        if call.meta["approach"] == 0:                # a breach: void, and it comes first
+            call.workdir.mkdir(parents=True, exist_ok=True)
+            (call.workdir / "transcript.txt").write_text(f"ran: {env.store.canaries(oid)[0]}\n", encoding="utf-8")
+            return AgentResult(ok=True, data=answer(1), text="scripted", cost_usd=0.0)
+        return wrong(call)                            # a real case: the test fails it
+
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=maker)))
+    case = env.store.latest(oid, "tests", f"{tid}/case/1")
+    assert case is not None and BREACH not in case.value["case"], "the real case of the next approach is kept"
+    assert env.eng.state(oid, tid).status is Status.DONE
+
+
+# ───────────────────────── round 7: the closing council, predict-lock ─────────────────────────
+
+class ReopeningCouncil(FakeCouncil):
+    """Like FakeCouncil, and it names a task to reopen with its vote."""
+
+    def decide(self, order_id, task_id, question, options, context, seats, settings):
+        record = super().decide(order_id, task_id, question, options, context, seats, settings)
+        return {**record, "reopen": ["assemble-chip"]}
+
+
+def _closing_job(env, oid, tid="predict-lock"):
+    task = env.eng.task_def(oid, tid)
+    return SimpleNamespace(oid=oid, tid=tid, task=task, order=env.store.get_order(oid), settings=env.settings,
+                           run=SimpleNamespace(beat=lambda *a, **k: None))
+
+
+def _closing_question(env, oid) -> str:
+    return ("The result passed its test. The blueprint says: " + env.eng.task_def(oid, "predict-lock").council
+            + " What do you recommend?")
+
+
+def test_the_closing_council_sits_once_and_the_result_is_posted_either_way(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    fast_forward(env, oid, "predict-lock")
+    council = FakeCouncil("change something first")
+    loop = loop_for(env, Scripted(env.settings), council)
+    assert drive(env, oid, loop, lambda: env.eng.state(oid, "predict-lock").status is Status.DONE)
+    asked = [c for c in council.asked if c["question"].startswith("The result passed its test.")]
+    assert len(asked) == 1 and asked[0]["options"] == ["recommend tapeout", "change something first"]
+    assert "To change something first, vote for that and list the tasks to reopen." in asked[0]["context"]
+    assert [d["choice"] for d in env.eng.decisions(oid, "predict-lock")] == ["change something first"]
+
+
+def test_a_task_the_closing_council_named_calls_it_back_when_it_posts(tmp_path, monkeypatch):
+    """What it named may come back the same, and then nothing else makes predict-lock stale. The signer must not read
+    "change something first" when that has been done."""
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    called = []
+    monkeypatch.setattr(env.eng, "post", lambda *a, **k: None)
+    monkeypatch.setattr(env.eng, "sit_again", lambda order_id, task_id: called.append(task_id))
+    job = _closing_job(env, oid, tid="assemble-chip")
+    job.loop = LOOP
+    winner = SimpleNamespace(answer=answer(1), folder=tmp_path, attempt_id=None)
+    for by, choice in (("predict-lock", "recommend tapeout"), ("pick-plan", "change something first"),
+                       ("predict-lock", "change something first")):
+        rerun = {"reopened": [{"by": by, "question": "q", "choice": choice, "argument": "", "ruler": None}]}
+        inp = SimpleNamespace(n=1, info={"versions": {}}, rerun=rerun)
+        assert loop._post(job, inp, [], winner).kind == "post"
+    assert called == ["predict-lock"], "only what its own council wanted changed calls it back"
+
+
+def test_an_earlier_result_that_still_holds_goes_past_the_closing_council_too(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    ap = SimpleNamespace(folder=tmp_path, attempt_id=None, fault=None, result="pass", case=None, cost=0.0, summary="")
+    sat, posted, answers = [], [], [True, False]
+    monkeypatch.setattr(loop, "_earlier", lambda job, inp: ap)
+    monkeypatch.setattr(loop, "_test_one", lambda *a: None)
+    monkeypatch.setattr(loop, "_post", lambda *a, **k: posted.append(k) or SimpleNamespace(kind="post"))
+    monkeypatch.setattr(loop, "_closed_by_council", lambda job, winner, held: sat.append(held) or answers.pop(0))
+    inp = SimpleNamespace(n=1, rerun={})
+    assert loop._recheck(_closing_job(env, oid), inp, None)[0].kind == "post"
+    assert loop._recheck(_closing_job(env, oid), inp, None)[0].kind == "stop"      # the council parked the order
+    assert sat == [True, True] and posted == [{"held": True}]
+    answers.append(True)
+    loop._recheck(_closing_job(env, oid, tid="survey-prior"), inp, None)
+    assert len(sat) == 2, "only a closing task has this council"
+
+
+def test_a_held_result_keeps_a_recommendation_but_sits_again_after_a_change(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    winner = SimpleNamespace(summary="s", answer={"numbers": []})
+    question = _closing_question(env, oid)
+    env.eng.apply_decision(oid, "predict-lock", {"question": question, "choice": "recommend tapeout", "argument": "ok"})
+    council = FakeCouncil("recommend tapeout")
+    loop.council = council
+    assert loop._closed_by_council(_closing_job(env, oid), winner, held=True) is True
+    assert council.asked == [], "a recommendation that still holds is not asked again"
+    env.eng.apply_decision(oid, "predict-lock", {"question": question, "choice": "change something first", "argument": "x"})
+    assert loop._closed_by_council(_closing_job(env, oid), winner, held=True) is True
+    assert len(council.asked) == 1, "after a change the council sits again"
+
+
+def test_from_the_fourth_council_that_reopened_tasks_on_the_reopen_list_is_empty(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    question = _closing_question(env, oid)
+    for _ in range(3):
+        env.store.add_council(oid, "predict-lock", {"question": question, "choice": "change something first",
+                                                    "reopen": ["assemble-chip"]})
+    applied = []
+    monkeypatch.setattr(env.eng, "apply_decision", lambda o, t, record: applied.append(record))
+    loop = TaskLoop(env.eng, env.tools, env.runs, council=ReopeningCouncil("change something first"))
+    winner = SimpleNamespace(summary="s", answer={"numbers": []})
+    assert loop._closed_by_council(_closing_job(env, oid), winner, held=False) is True
+    assert applied and applied[0]["reopen"] == [], "the fourth council is stored and shown, but reopens nothing"
+
+
+def test_a_dependency_shows_the_band_of_its_numbers_and_only_those(tmp_path):
+    def e(author, key, value, unit=None, rung=None, page="orders"):
+        return SimpleNamespace(author=author, key=key, value=value, unit=unit, rung=rung, page=page)
+
+    entries = [e("a", "a/n", 3, "mm", "model"), e("a", "a/m", 4, "mm", "model"),
+               e("a", "a/bands", {"n": [2.0, 5.0]})]
+    doc = _dep_doc("a", 1, entries, tmp_path, tmp_path, [])
+    assert doc["numbers"]["n"]["band"] == [2.0, 5.0]
+    assert "band" not in doc["numbers"]["m"], "a number with no band shows none"
+    assert set(doc["numbers"]) == {"n", "m"}, "the bands entry is not a number"
+
+
+def test_a_task_that_reads_the_orders_page_sees_every_other_number_but_not_its_own_or_its_deps(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    env.store.put_entry(oid, "orders", "other/alpha", 1.0, author="other", rung="model")
+    env.store.put_entry(oid, "orders", "mine/beta", 2.0, author="mine", rung="model")
+    env.store.put_entry(oid, "orders", "dep/gamma", 3.0, author="dep", rung="model")
+    env.store.put_entry(oid, "orders", "other/summary", "text", author="other")
+    env.store.put_entry(oid, "orders", "other/delta", 4.0, author="other", rung="model", hidden=True)
+    others = TaskLoop(env.eng, env.tools, env.runs)._others(SimpleNamespace(oid=oid, tid="mine"), ["dep"])
+    assert others == {"other/alpha": {"value": 1.0, "unit": None, "rung": "model"}}
+
+
+def test_all_numbers_is_written_only_when_there_are_other_numbers(tmp_path):
+    info = {"entries": [], "versions": {}}
+    _write_inputs(tmp_path / "none", {"form": {}}, info, tmp_path, others={})
+    assert not (tmp_path / "none" / "all_numbers.json").exists()
+    _write_inputs(tmp_path / "some", {"form": {}}, info, tmp_path, others={"a/x": {"value": 1, "unit": None, "rung": None}})
+    assert json.loads((tmp_path / "some" / "all_numbers.json").read_text(encoding="utf-8")) == {
+        "a/x": {"value": 1, "unit": None, "rung": None}}
+
+
+def test_the_cap_council_reads_the_runner_up_and_its_stage_money(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    env.eng.apply_decision(oid, "survey-prior", {"question": "Which way?", "choice": "x", "argument": "a",
+                                                 "runner_up": "the second way"})
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    job = _closing_job(env, oid, tid="survey-prior")
+    stage = job.task.stage
+    monkeypatch.setattr(env.eng, "stage_money", lambda order_id: {stage: {"spent": 2.0, "cap": 5.0}})
+    context = loop._context(job, note="", choices=True)
+    assert "The runner-up kept earlier: the second way (for survey-prior: Which way?)." in context
+    assert "Its stage has spent $2.00 of its $5.00 cap." in context
+    assert "The runner-up kept earlier" not in loop._context(job, note="")
+
+
+def test_a_task_spends_no_more_than_its_money_left(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    job = _closing_job(env, oid, tid="survey-prior")
+    monkeypatch.setattr(env.eng, "money_left", lambda order_id, task_id: 0.5)
+    assert loop._budget(job) == 0.5
+    monkeypatch.setattr(env.eng, "money_left", lambda order_id, task_id: 0.0)
+    assert loop._budget(job) == 0.01, "a call is never sent with less than a cent"
+
+
+def test_the_measure_council_sets_the_margin_once_before_any_test_and_only_for_its_cards(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    fast_forward(env, oid, "set-targets")
+    council = FakeCouncil("10%")
+    backend = Scripted(env.settings)
+    loop = loop_for(env, backend, council)
+    assert drive(env, oid, loop, lambda: env.eng.state(oid, "set-targets").status is Status.DONE)
+    asked = [c for c in council.asked if "the council's margin" in c["question"]]
+    assert len(asked) == 1 and asked[0]["options"] == list(("5%", "10%", "20%", "30%", "50%", "100%"))
+    assert asked[0]["question"].startswith('The blueprint\'s test for this task says: "Every target clears')
+    assert any("10%" in c.prompt for c in backend.role_calls("checker")), "the checker's prompt holds the number"
+
+    job = _closing_job(env, oid, tid="set-targets")
+    loop._measure_council(job, SimpleNamespace(decisions=env.eng.decisions(oid, "set-targets")))
+    assert len([c for c in council.asked if "the council's margin" in c["question"]]) == 1, "a rerun does not ask again"
+
+
+def test_a_card_without_the_council_words_has_no_such_council(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    council = FakeCouncil("10%")
+    loop = loop_for(env, Scripted(env.settings), council)
+    assert loop._measure_council(_closing_job(env, oid, tid="survey-prior"), SimpleNamespace(decisions=[])) is True
+    assert council.asked == []
+
+
+def test_a_measure_council_without_quorum_stops_the_run(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = loop_for(env, Scripted(env.settings), FakeCouncil(choice=None))
+    assert loop._measure_council(_closing_job(env, oid, tid="allow-round"), SimpleNamespace(decisions=[])) is False
+
+
+def test_the_bundle_carries_the_locked_predictions_in_its_manifest(tmp_path):
+    env = make_env(tmp_path, foundry_fail=0.0)
+    oid = new_order(env)
+    fast_forward(env, oid, "foundry-accept")
+    job = _Job(run=None, order={"id": oid}, task=env.eng.task_def(oid, "foundry-accept"), settings=env.settings,
+               maker=None, checker=None)
+    bundle = env.runs / oid / "tasks" / "foundry-accept" / "bundle-pred"
+    TaskLoop(env.eng, env.tools, env.runs)._build_bundle(job, bundle)
+
+    predictions = json.loads((bundle / "predictions.json").read_text(encoding="utf-8"))
+    assert "predict-lock" in predictions and predictions["predict-lock"]["task"] == "predict-lock"
+    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+    assert "predictions.json" in manifest
+
+
+def test_predictions_that_moved_after_the_signature_are_not_sent(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    job = _Job(run=None, order={"id": oid}, task=env.eng.task_def(oid, "foundry-accept"), settings=env.settings,
+               maker=None, checker=None)
+    moved = [{"task": "predict-lock", "version": 9, "summary": "", "numbers": {}}]
+    monkeypatch.setattr(env.eng, "covers", lambda order_id, task_id: moved)
+    signed = {"sign-tapeout": {"covers": {"predict-lock": 3}}}
+    predictions, changed = TaskLoop(env.eng, env.tools, env.runs)._predictions(job, signed, set())
+    assert predictions == {} and changed is True, "a prediction that moved after the signature is not sent"
+    assert PREDICTIONS_CHANGED == "The predictions changed after the signature."
+
+
+def test_a_bundle_whose_predictions_moved_after_the_signature_is_never_submitted(tmp_path, monkeypatch):
+    env = make_env(tmp_path, foundry_fail=0.0)
+    oid = new_order(env)
+    fast_forward(env, oid, "foundry-accept")
+    real_covers = env.eng.covers
+
+    def moved(order_id, task_id):                  # predict-lock was given a new version after the signature
+        return [{**entry, "version": entry["version"] + 1} if entry["task"] == "predict-lock" else entry
+                for entry in real_covers(order_id, task_id)]
+
+    monkeypatch.setattr(env.eng, "covers", moved)
+    foundry = RejectOnceFoundry()
+    loop = loop_for(env, Scripted(env.settings), foundry_factory=lambda name, sim=None, seed=0: foundry)
+    assert drive(env, oid, loop, lambda: any(a.role == "foundry" for a in env.store.attempts(oid)))
+    assert foundry.bundles == [], "nothing is sent to the foundry"
+    (attempt,) = [a for a in env.store.attempts(oid) if a.role == "foundry"]
+    assert attempt.outcome == "fail" and attempt.summary == PREDICTIONS_CHANGED
+
+
+def test_a_try_of_a_task_that_reads_the_orders_page_gets_all_numbers_in_its_inputs(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    env.store.put_entry(oid, "orders", "other/alpha", 1.5, author="other", rung="model")
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    inp = loop._read(_closing_job(env, oid, tid="cost-schedule"), 1, None)
+    assert json.loads((inp.folder / "inputs" / "all_numbers.json").read_text(encoding="utf-8")) == {
+        "other/alpha": {"value": 1.5, "unit": None, "rung": "model"}}
+
+
+# ───────────────────────── round 8: what the second live trial showed ─────────────────────────
+
+def _lab_job(env, oid) -> str:
+    """A lab task that trace-ops asked for, on this loop's lease, out of money."""
+    key = env.eng.open_request(oid, "trace-ops", "tool", "A GPU", "To measure tokens/J.")
+    lab = env.store.latest(oid, "requests", key).value["lab_task"]
+    while (tid := env.eng.claim(oid, LOOP)) != lab:
+        assert tid is not None
+    st = env.store.get_state(oid, lab)
+    st.cap_usd = 0.0                       # the budget is used up: every try fails at once
+    env.store.save_state(st)
+    return lab
+
+
+def test_a_council_that_chooses_the_fallback_lets_a_requested_lab_task_go(tmp_path):
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    lab = _lab_job(env, oid)
+    council = FakeCouncil("the fallback", argument="There is no GPU here.")
+    loop, goes_on = loop_for(env, Scripted(env.settings), council), []
+    ask = loop._council_cap
+    loop._council_cap = lambda job, out: goes_on.append(ask(job, out)) or goes_on[-1]
+    loop.run(oid, lab, LOOP)
+    assert goes_on == [False], "the run ends: the lab task has no lease any more"
+    assert env.eng.state(oid, lab).status is Status.DONE
+    assert env.store.get_order(oid)["status"] == "running" and len(council.asked) == 1
+    assert "- the fallback: the order goes on without this lab task." in council.asked[0]["context"]
+
+
+def test_a_requested_lab_task_never_parks_the_order(tmp_path):
+    """The blueprint: no request goes to a person."""
+    from factory.contracts import MAX_COUNCILS_PER_RUN
+    env = make_env(tmp_path, max_tries=1)
+    oid = new_order(env)
+    lab = _lab_job(env, oid)
+    council = FakeCouncil("another approach")          # never adds money, never lets it go
+    loop_for(env, Scripted(env.settings), council).run(oid, lab, LOOP)
+    assert len(council.asked) == MAX_COUNCILS_PER_RUN
+    assert env.eng.state(oid, lab).status is Status.DONE and env.store.get_order(oid)["status"] == "running"
+
+
+def test_every_number_a_test_reads_has_its_unit_rung_page_and_note():
+    """The live checker tested for a "note" and a "rung" that the schema lets a maker leave out."""
+    whole = _whole({"summary": "s", "numbers": [{"name": "a", "value": 1}, {"name": "b", "value": None, "unit": None,
+                    "rung": "model", "page": "tests", "note": "n", "band": [0, 1]}]}, "spice", "orders")
+    assert whole["numbers"] == [
+        {"name": "a", "value": 1, "unit": "", "rung": "spice", "page": "orders", "note": ""},
+        {"name": "b", "value": None, "unit": "", "rung": "model", "page": "tests", "note": "n", "band": [0, 1]}]
+
+
+def test_a_makers_numbers_are_filled_in_with_the_tasks_own_rung_and_page(tmp_path, monkeypatch):
+    from factory import taskloop
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    seen, real = [], taskloop._whole
+    monkeypatch.setattr(taskloop, "_whole", lambda *a: seen.append(a[1:]) or real(*a))
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
+    assert (env.eng.task_def(oid, tid).rung, env.eng.home_page(oid, tid)) in seen

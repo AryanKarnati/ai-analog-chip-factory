@@ -26,6 +26,12 @@ SECRET_HOME_PATHS = (
     ".claude/projects", ".claude/history.jsonl", ".claude/.credentials.json", ".claude.json",
 )
 PROGRAMS = ("ngspice", "klayout", "magic", "netgen")
+# What makes each program print its version and stop. Seen on this computer: ngspice and KLayout. The other two are from
+# their documentation; a program that answers in another way is left out.
+VERSION_ARGS = {"ngspice": ("-v",), "klayout": ("-v",), "magic": ("--version",), "netgen": ("-batch", "quit")}
+VERSION_CALL_S = 10.0                # the longest a version call may take (DESIGN 7.4)
+_NUMBER = re.compile(r"\d+(?:\.\d+)*")
+_COMMIT = re.compile(r"[0-9a-f]{40}")
 SETUP = ".venv/bin/python -m factory setup"   # the command the fixes name
 SANDBOX_START = ("--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-net", "--unshare-pid")
 # Folders a test cannot see at all (§5.5 R). /tmp is always emptied too.
@@ -302,11 +308,12 @@ def sandbox_available() -> bool:
 
 
 def _pdks() -> dict:
-    """PDK folders as ToolRegistry.health() finds them (not copied here)."""
+    """PDK folders as ToolRegistry.health() finds them (not copied here). $PDK_ROOT counts only when it is set."""
     from factory.blueprint import Blueprint
     from factory.tools import ToolRegistry
 
-    return ToolRegistry(Blueprint.load()).health()["pdks"]
+    found = ToolRegistry(Blueprint.load()).health()["pdks"]
+    return {name: path for name, path in found.items() if path or name != "PDK_ROOT"}
 
 
 def _memory_gb() -> float | None:
@@ -317,6 +324,45 @@ def _memory_gb() -> float | None:
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def versions() -> dict[str, str]:
+    """What this computer runs, to notice when it changes (DESIGN 7.4): each installed program's version number, and
+    each installed process kit's real path (with its git commit when it has one). Never raises.
+
+    Every program is asked with its own VERSION_ARGS, so none opens a window. Each call has VERSION_CALL_S seconds; one
+    that is too slow or fails is left out.
+    """
+    out: dict[str, str] = {}
+    try:
+        for name in PROGRAMS:
+            path = which(name)
+            found = _NUMBER.search(_run([path, *VERSION_ARGS[name]])) if path else None
+            if found:
+                out[name] = found.group(0)
+        for name, path in _pdks().items():
+            if path:
+                out[name] = _kit_version(path)
+    except Exception:    # a version check must never stop an order from starting
+        return out
+    return out
+
+
+def _run(argv: list[str]) -> str:
+    """The text a program prints (stdout and stderr), or "" when it cannot run or does not finish in time."""
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              timeout=VERSION_CALL_S, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return done.stdout + done.stderr
+
+
+def _kit_version(path: str) -> str:
+    """A process kit's real path, and its git commit when the kit is a git checkout."""
+    real = os.path.realpath(path)
+    commit = _run(["git", "-C", real, "rev-parse", "HEAD"]).strip()
+    return f"{real} (git {commit})" if _COMMIT.fullmatch(commit) else real
 
 
 def facts() -> dict:

@@ -6,6 +6,12 @@ from pathlib import Path
 
 from factory.contracts import LIVE_PRESET, Settings
 
+# The blueprint's factory: 10 maker loops, and several unlike approaches at once. "Several" is read as 3, the least.
+BLUEPRINT_LOOPS = 10
+BLUEPRINT_APPROACHES = 3
+FEWER_NOTE = ("The blueprint's factory runs 10 loops with several approaches at once. Fewer cost less and take longer. "
+              "Change this in Settings.")
+
 GIVE_UP_ORDER = ["users per chip", "tokens/J", "context length", "tokens/s"]
 
 ORDER1: dict = {
@@ -104,3 +110,13 @@ def order_form(body: dict) -> dict:
         form["name"] = base["name"]
     form["notes"] = form["notes"] or ""
     return form
+
+
+def start_lines(settings: Settings) -> list[str]:
+    """What the Start box of a live order says: the loops, the approaches, and the spend limits, in plain sentences."""
+    lines = [f"Loops working at once: {settings.pool_size}. Approaches each try makes: {settings.approaches}."]
+    if settings.pool_size < BLUEPRINT_LOOPS or settings.approaches < BLUEPRINT_APPROACHES:
+        lines.append(FEWER_NOTE)
+    limit = f"${settings.order_cap_usd:.2f}" if settings.order_cap_usd > 0 else "no limit (none is set)"
+    lines.append(f"Each task run may spend ${settings.cap_usd:.2f}. The whole order may spend {limit}.")
+    return lines

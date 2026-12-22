@@ -515,3 +515,70 @@ def test_real_jail_cannot_start_a_windows_program(sandbox, tmp_path):
         res = subprocess.run([*argv, str(exe)], capture_output=True, timeout=60)
         assert res.returncode != 0, f"a Windows program started in the jail: {exe.name}"
         assert not res.stdout.strip()
+
+
+def _fake_program(folder: Path, name: str, text: str, delay: float = 0.0) -> str:
+    """A program that prints text (after delay seconds) and exits 0."""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / name
+    path.write_text(f"#!/bin/sh\nsleep {delay}\necho '{text}'\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def test_versions_reads_each_installed_program_and_kit_with_its_commit(tmp_path, monkeypatch):
+    """Part 5 (DESIGN 7.4). Only what is installed: a program's version number, a kit's real path and git commit."""
+    bin_dir = tmp_path / "bin"
+    progs = {"ngspice": _fake_program(bin_dir, "ngspice", "ngspice-42 : Circuit level simulation"),
+             "klayout": _fake_program(bin_dir, "klayout", "KLayout 0.30.5")}
+    kit = tmp_path / "sky130A"
+    kit.mkdir()
+    subprocess.run(["git", "init", "-q", str(kit)], check=True)
+    subprocess.run(["git", "-C", str(kit), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                    "--allow-empty", "-m", "kit"], check=True)
+    commit = subprocess.run(["git", "-C", str(kit), "rev-parse", "HEAD"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    monkeypatch.setattr(machine, "which", lambda name: progs.get(name))
+    monkeypatch.setattr(machine, "_pdks", lambda: {"sky130A": str(kit), "ihp-sg13g2": None})
+    assert machine.versions() == {"ngspice": "42", "klayout": "0.30.5",
+                                  "sky130A": f"{os.path.realpath(kit)} (git {commit})"}
+
+
+def test_pdk_root_is_a_kit_only_when_it_is_set(tmp_path, monkeypatch):
+    """The prompts said "Process kits NOT installed: PDK_ROOT", which is the name of a variable."""
+    monkeypatch.delenv("PDK_ROOT", raising=False)
+    assert "PDK_ROOT" not in machine._pdks()
+    monkeypatch.setenv("PDK_ROOT", str(tmp_path))
+    assert machine._pdks()["PDK_ROOT"] == str(tmp_path)
+
+
+def test_each_program_is_asked_in_its_own_way(tmp_path, monkeypatch):
+    """Magic opens a window when it gets a flag it does not know, so each program has its own words."""
+    assert set(machine.VERSION_ARGS) == set(machine.PROGRAMS)
+    magic = tmp_path / "magic"
+    magic.write_text('#!/bin/sh\n[ "$*" = "--version" ] && echo 8.3.460\n', encoding="utf-8")
+    magic.chmod(0o755)
+    monkeypatch.setattr(machine, "which", lambda name: str(magic) if name == "magic" else None)
+    monkeypatch.setattr(machine, "_pdks", lambda: {})
+    assert machine.versions() == {"magic": "8.3.460"}
+
+
+def test_versions_leaves_out_a_program_that_is_too_slow_and_never_raises(tmp_path, monkeypatch):
+    slow = _fake_program(tmp_path, "magic", "8.3", delay=5)
+    monkeypatch.setattr(machine, "which", lambda name: slow if name == "magic" else None)
+    monkeypatch.setattr(machine, "VERSION_CALL_S", 0.5)
+    monkeypatch.setattr(machine, "_pdks", lambda: {})
+    assert machine.versions() == {}
+
+    def broken():
+        raise RuntimeError("no PDK folder list")
+    monkeypatch.setattr(machine, "which", lambda name: None)
+    monkeypatch.setattr(machine, "_pdks", broken)
+    assert machine.versions() == {}
+
+
+def test_versions_leaves_out_a_program_that_prints_no_number(tmp_path, monkeypatch):
+    prog = _fake_program(tmp_path, "netgen", "no version here")
+    monkeypatch.setattr(machine, "which", lambda name: prog if name == "netgen" else None)
+    monkeypatch.setattr(machine, "_pdks", lambda: {})
+    assert machine.versions() == {}

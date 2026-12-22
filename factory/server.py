@@ -6,11 +6,11 @@ supervisor, and starts the pool and supervisor in a lifespan handler (unless sta
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import re
 import tempfile
+import threading
 import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
@@ -28,9 +28,8 @@ from factory.contracts import FOUNDRY_LEASE, PAGES, SANDBOX_MODES, Settings, Sta
 from factory.engine import Engine
 from factory.loops import LoopPool, Supervisor
 from factory.store import Store
+from factory.taskloop import TaskLoop
 from factory.tools import ToolRegistry
-
-log = logging.getLogger("factory.server")
 
 WEB = contracts.REPO_ROOT / "web"
 BLUEPRINT_DIR = contracts.REPO_ROOT / "parallel"
@@ -50,24 +49,13 @@ AGENT_TYPES = ("dryrun", "claude-code", "command")
 FOUNDRIES = ("dryrun", "local-precheck", "manual")
 POOL_MIN, POOL_MAX = 1, 32
 CHECKER_TRANSCRIPT = "Checker transcripts are not shown: they hold the sealed test."
-
-
-class _MissingTaskLoop:
-    """Used only while factory/taskloop.py is not there: each claimed task is logged as an error, not run."""
-
-    def run(self, order_id: str, task_id: str, loop_id: str) -> None:
-        raise RuntimeError("The task loop is not installed yet (factory/taskloop.py is missing).")
-
-
-def _make_taskloop(engine, tools, runs: Path):
-    try:
-        from factory.taskloop import TaskLoop  # lazy: the task loop is built separately
-    except ImportError as e:
-        if getattr(e, "name", None) != "factory.taskloop":
-            raise
-        log.warning("factory/taskloop.py is missing; loops will log errors instead of running tasks")
-        return _MissingTaskLoop()
-    return TaskLoop(engine, tools, runs)
+# What agents made is data. A browser must never run it as a page with the dashboard's rights, so the files route
+# sends these on every answer, and a file a browser would run is sent as a download instead.
+AGENT_FILE_ROUTE = re.compile(r"^/api/orders/[^/]+/files/")
+AGENT_FILE_HEADERS = {"X-Content-Type-Options": "nosniff",
+                      "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'; "
+                                                 "img-src 'self' data:"}
+DOWNLOAD_SUFFIXES = (".html", ".htm", ".xhtml", ".xml", ".svg", ".js")
 
 
 def check_settings(raw: dict) -> None:
@@ -163,6 +151,8 @@ def same_origin_problem(method: str, headers, allowed: tuple) -> str | None:
 def _settings_view(settings: Settings) -> dict:
     d = settings.to_dict()
     d["p5_ok"] = settings.p5_ok()
+    # rule P5 for the council: how many model families its seats come from (one family is a warning with more seats)
+    d["council_families"] = len({c.family for c in settings.council})
     return d
 
 
@@ -219,7 +209,7 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     blueprint = Blueprint.load()
     tools = ToolRegistry(blueprint, runs_dir=runs)
     engine = Engine(store, blueprint, runs, settings=settings, tools=tools)
-    taskloop = _make_taskloop(engine, tools, runs)
+    taskloop = TaskLoop(engine, tools, runs)
     pool = LoopPool(engine, taskloop, size=engine.settings.pool_size)
     supervisor = Supervisor(engine)
 
@@ -227,6 +217,9 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     async def lifespan(app: FastAPI):
         if hasattr(engine, "recover"):
             engine.recover()          # leases held by a previous run go back to the ready list
+        for o in store.list_orders():
+            if o["status"] == "running":
+                check_in_background(o["id"])      # the computer may have changed while the factory was off
         if start_loops:
             pool.start()
             supervisor.start()
@@ -251,7 +244,9 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         if problem:
             return JSONResponse({"detail": problem}, status_code=403)
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"   # no other site may frame the page
+        if AGENT_FILE_ROUTE.match(request.url.path):
+            response.headers.update(AGENT_FILE_HEADERS)      # what agents made is data, never a page (round 6)
+        response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")   # no other site may frame it
         return response
 
     # ───────────────────────── helpers ─────────────────────────
@@ -341,6 +336,19 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     def get_order(oid: str):
         return order_view(oid)
 
+    @app.put("/api/orders/{oid}/form")
+    def change_order_form(oid: str, body: dict = Body(...)):
+        need_order(oid)
+        try:
+            form = presets.order_form(body)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        try:
+            changed = engine.change_order(oid, form)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True, "changed": changed}
+
     @app.put("/api/orders/{oid}/settings")
     def put_order_settings(oid: str, body: dict = Body(...)):
         need_order(oid)
@@ -399,6 +407,17 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         items = machine.preflight(settings, form)
         return {"items": items, "ready": all(bool(i.get("ok")) for i in items)}
 
+    def check_in_background(oid: str) -> None:
+        """Checks this computer once an order starts. It runs in a thread so nobody waits, and an error in it never
+        stops the start."""
+        def run() -> None:
+            try:
+                engine.check_machine(oid, machine.versions())
+            except Exception:
+                pass          # the check is information for the person; the order runs without it
+
+        threading.Thread(target=run, daemon=True).start()
+
     def set_status(oid: str, status: str) -> dict:
         o = need_order(oid)
         if o["status"] != status:
@@ -406,6 +425,8 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
                 engine.set_order_status(oid, status)
             except ValueError as e:
                 raise HTTPException(409, str(e))
+            if status == "running":
+                check_in_background(oid)
         return {"id": oid, "status": store.get_order(oid)["status"]}
 
     @app.post("/api/orders/{oid}/start")
@@ -505,6 +526,8 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
             raise HTTPException(403, "Only files inside the order's pages folder can be read.")
         if not target.is_file():
             raise HTTPException(404, f"There is no file at {path}.")
+        if target.suffix.lower() in DOWNLOAD_SUFFIXES:
+            return FileResponse(target, filename=target.name)     # Content-Disposition: attachment
         return FileResponse(target)
 
     # ───────────────────────── people, the foundry, council, loops ─────────────────────────
@@ -531,12 +554,19 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         need_order(oid)
         if not isinstance(body.get("accepted"), bool):
             raise HTTPException(422, "Say whether the foundry accepted the files (true or false).")
+        checksums = body.get("checksums")
+        if checksums is not None and not isinstance(checksums, str):
+            raise HTTPException(422, "The checksums are text, one SHA-256 checksum per line.")
+        none_shown = body.get("none_shown", False)
+        if not isinstance(none_shown, bool):
+            raise HTTPException(422, "Say whether the foundry shows no checksums (true or false).")
         waiting = [s.task_id for s in store.list_states(oid)
                    if s.status is Status.ACTIVE and s.lease == FOUNDRY_LEASE]
         if not waiting:
             raise HTTPException(409, FOUNDRY_NONE)
         try:
-            engine.foundry_result(oid, waiting[0], body["accepted"], str(body.get("report") or ""))
+            engine.foundry_result(oid, waiting[0], body["accepted"], str(body.get("report") or ""),
+                                  checksums=checksums, none_shown=none_shown)
         except ValueError as e:
             raise HTTPException(409, str(e))
         return {"ok": True, "task": waiting[0]}

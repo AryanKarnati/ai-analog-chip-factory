@@ -69,7 +69,8 @@ def test_maker_prompt_has_rung_oracles_and_stage_names():
 def test_maker_prompt_lists_inputs_and_guessed_deps_with_guess_text():
     text = _maker()
     assert "trace-ops: result_version 3" in text
-    assert "physics-budget: not on the pages yet — use an estimate" in text
+    assert "physics-budget: not on the pages yet. That task makes it now, and this one runs again when it posts. " \
+        "Use an estimate" in text
     assert GUESS in text
 
 
@@ -500,3 +501,171 @@ def test_the_maker_is_told_how_to_try_the_open_test():
 def test_a_checker_is_told_to_say_why_it_left_its_test():
     said = "say in unchanged_because why it already covers what is new"
     assert said in _checker(earlier=True) and said not in _checker()
+
+
+# ───────────────────────── round 6: what the makers and checkers are told ─────────────────────────
+
+def test_made_lines_say_the_model_is_given_by_path_and_the_refused_list_and_file_names():
+    text = "\n".join(prompts._made_lines())
+    assert "- It can read the model and the process kits at the paths named above. Give it the path; never copy them." in text
+    assert "multiprocessing (also DataLoader workers)" in text
+    assert ("- A file name written in the maker's files can point anywhere. Open it only when it stays under outputs/: "
+            "no / in front and no .. in it.") in text
+    assert text.index("- It can read the model") > text.index("made.run(")
+
+
+def test_checker_prompt_has_the_hidden_case_rule_and_the_three_new_lines():
+    text = _checker()
+    assert ("- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. Never quote a "
+            "line of the hidden files, a sealed item, or what a program printed or gave back: that can hold the hidden input "
+            "in other words.") in text
+    assert ("- Makers also read open_description and what you write about a ruler. Never say there what the hidden part "
+            "checks.") in text
+    assert "- Do not test the shape of the answer: the factory checks it against the schema before your test runs." in text
+    assert ("- Everything the maker must hand over goes in the open part, also what lets others check it, such as the text "
+            "of a cited source.") in text
+
+
+def test_checker_prompt_asks_for_no_requests():
+    text = _checker()
+    assert "open_description, hidden_description, rulers, and" in text
+    assert "hidden_description, requests" not in text
+
+
+def test_the_checker_schema_has_no_requests():
+    from factory.contracts import TESTWRITER_SCHEMA
+    assert "requests" not in TESTWRITER_SCHEMA["properties"]
+    assert TESTWRITER_SCHEMA["required"] == ["open_description", "hidden_description"]
+
+
+def test_maker_prompt_asks_for_requests_only_for_what_the_factory_lacks():
+    text = _maker()
+    assert "- What the factory itself is missing (a block, a tool, an answer or a test) goes into requests, not into a " \
+        "silent guess." in text
+    assert "Never ask for your own work, and never ask again for something you asked before, also not in other words." in text
+    assert "- Put what is missing into requests instead of guessing silently." not in text
+
+
+def test_maker_prompt_lists_what_it_asked_for_before():
+    assert "YOU ASKED FOR THESE BEFORE:" not in _maker()
+    text = _maker(asked=["Q-24: Real shuttle dates (lab-q24, done)"])
+    assert "YOU ASKED FOR THESE BEFORE:\n- Q-24: Real shuttle dates (lab-q24, done)" in text
+
+
+def test_maker_prompt_lists_the_stopped_tries_after_the_cases_and_says_no_test_comes_from_them():
+    text = _maker(stopped=["The maker stopped: the model ran out of time.", "P5 breach: a maker reached a hidden test."])
+    assert ("WHAT STOPPED EARLIER TRIES (no test comes from these):\n- The maker stopped: the model ran out of time.\n"
+            "- P5 breach: a maker reached a hidden test.") in text
+    assert text.index("EARLIER TRIES BROKE ON THESE CASES") < text.index("WHAT STOPPED EARLIER TRIES")
+    assert "WHAT STOPPED" not in _maker()
+
+
+def test_maker_prompt_says_how_to_let_the_council_stop_the_order():
+    assert ('To let the council stop everything, offer the option "park the order".') in _maker()
+
+
+def test_council_context_gives_what_each_choice_does_before_the_report_only_when_asked():
+    text = council_context(_task(), ORDER, report="The last maker tried a fit.", choices=True)
+    lines = [
+        "WHAT EACH CHOICE DOES",
+        "- more budget: the task's spend cap doubles, and it gets two more tries.",
+        "- another approach: two more tries. The next maker starts afresh and reads your argument as its direction.",
+        "- the fallback: two more tries with the runner-up that an earlier decision kept or, when there is none, with the "
+        "plainest known way to do this task. The next maker reads your argument, so name what the fallback is.",
+        "- park the order: everything stops until a person resumes it.",
+    ]
+    for line in lines:
+        assert line in text
+    assert text.index("WHAT EACH CHOICE DOES") < text.index("THE MAKER'S REPORT") < text.index("The last maker tried a fit.")
+    assert "WHAT EACH CHOICE DOES" not in council_context(_task(), ORDER, report="x")
+
+
+def test_the_maker_is_told_about_bands_and_the_checker_about_checks():
+    text = _maker()
+    assert ('- Give an estimate that later tasks will measure a "band": the lowest and the highest value your result '
+            "can bear.") in text
+    assert ('names it in "checks", as "<task>/<name>". When it falls outside the band of that estimate, the task that made '
+            "the estimate runs again.") in text
+    assert ("- When an input number has a band and this task measures the same thing, the open part checks that the "
+            'answer\'s number names it in "checks".') in _checker()
+
+
+def test_the_folder_list_names_all_numbers_only_for_a_task_that_reads_the_orders_page():
+    assert not any("all_numbers.json" in line for line in prompts._folder_lines())
+    text = "\n".join(prompts._folder_lines(orders=True))
+    assert ("inputs/all_numbers.json: every other number of this order. Compare with them, but do not build on one: "
+            "when it moves, nobody tells this task.") in text
+
+
+def test_a_cap_council_states_the_runner_up_or_that_there_is_none():
+    text = council_context(_task(), ORDER, choices=True, runner_up={"task": "t", "question": "Q?", "runner_up": "B"})
+    assert "The runner-up kept earlier: B (for t: Q?)." in text
+    assert "No earlier decision kept a runner-up." in council_context(_task(), ORDER, choices=True)
+    assert "The runner-up kept earlier" not in council_context(_task(), ORDER, runner_up={"task": "t", "question": "Q?",
+                                                                                       "runner_up": "B"})
+
+
+def test_a_decision_line_shows_its_runner_up():
+    decisions = [{"question": "Which?", "choice": "x", "argument": "a", "runner_up": "y"}]
+    assert "  Runner-up, kept as the fallback: y" in "\n".join(prompts._decision_lines(decisions))
+
+
+def test_cost_schedule_is_told_its_stage_caps_and_only_it():
+    text = _maker(task=_task(id="cost-schedule"))
+    assert ("- Post each stage's spend cap as a number named spend_cap_<stage>_usd, for these stages: spec, arch, blocks, "
+            "chip. It is what the factory's agents may spend in that stage, in US dollars. At the cap the council "
+            "decides.") in text
+    assert "spend_cap_<stage>_usd" not in _maker()
+
+
+def test_a_library_block_from_an_earlier_order_is_only_used_when_proven_in_the_process():
+    text = _maker(task=_task(reads=["library"]))
+    assert ('A block with "from" comes from an earlier order: use it only when it was proven in your process.') in text
+
+
+def test_a_lab_task_asked_for_a_tool_is_told_to_write_one():
+    from types import SimpleNamespace
+    asked = SimpleNamespace(page="requests", value={"kind": "tool", "lab_task": "lab-q5", "title": "t"})
+    info = {**INFO, "entries": [asked]}
+    lab = _task(id="lab-q5", kind="lab")
+    text = _maker(task=lab, info=info)
+    assert ('- You were asked for a tool. Write it as outputs/<name>.py: a program that takes its inputs as arguments and '
+            'prints JSON. List it under "tools" with a name of its own, in lower-case words joined by dashes. When it '
+            "passes, it joins the Tools page, and the task that asked for it gets it.") in text
+    assert 'The maker\'s tool is the file its answer lists under "tools". Run it with made.run.' in _checker(task=lab, info=info)
+    assert "You were asked for a tool" not in _maker()
+    assert "The maker's tool is the file" not in _checker()
+
+
+# ───────────────────────── round 8: what the second live trial showed ─────────────────────────
+
+def test_the_rung_is_written_as_answers_write_it():
+    """A live checker read "Rung: guess (G)" and tested for "G", which no answer may hold."""
+    for text in (_maker(), _checker()):
+        assert "Rung: guess — \"An estimate" in text and "guess (G)" not in text
+    assert "lowest to highest: ref, guess, model, spice, layout. Test these numbers." in _checker()
+
+
+def test_another_order_than_the_blueprints_example_reads_its_numbers_as_its_own():
+    from factory.presets import ORDER1, PILOT
+    for prompt in (_maker, _checker):
+        assert prompts.OTHER_ORDER not in prompt(order={"id": "order-1", "form": ORDER1})
+        assert prompts.OTHER_ORDER in prompt(order={"id": "order-1", "form": PILOT})
+        slower = {**ORDER1, "targets": {**ORDER1["targets"], "tokens_per_s": 5000}}
+        assert prompts.OTHER_ORDER in prompt(order={"id": "order-1", "form": slower})
+
+
+def test_the_maker_learns_how_to_dispute_a_test_and_whom_to_ask():
+    tasks = [_task(), _task(id="define-evals", name="Define what good means"),
+             _task(id="sign-access", name="Sign", kind="person")]
+    text = _maker(tasks=tasks)
+    assert 'with the options "write the test again" and "keep the test"' in text
+    assert 'THE ORDER\'S OTHER TASKS, for "made_by" in a request: define-evals (Define what good means).' in text
+    assert "never ask for what the computer lacks, such as a GPU" in text
+    assert "OTHER TASKS" not in _maker()
+
+
+def test_the_council_reads_that_an_order_can_go_on_without_a_requested_lab_task():
+    assert prompts.WITHOUT_IT in council_context(_task(), ORDER, choices=True, optional=True)
+    plain = council_context(_task(), ORDER, choices=True)
+    assert prompts.WITHOUT_IT not in plain and "- the fallback: two more tries" in plain

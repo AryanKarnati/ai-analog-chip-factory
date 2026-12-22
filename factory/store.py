@@ -98,7 +98,7 @@ CREATE INDEX IF NOT EXISTS attempts_by_task ON attempts (order_id, task_id);
 CREATE INDEX IF NOT EXISTS council_by_task ON council (order_id, task_id);
 """
 
-_ORDER_UPDATABLE = ("status", "settings", "finished_at", "note")
+_ORDER_UPDATABLE = ("status", "settings", "finished_at", "note", "name", "form")
 
 
 def _dump(value) -> str:
@@ -261,7 +261,7 @@ class Store:
         assignments, args = [], []
         for k, v in fields.items():
             v = _enum_value(v)
-            if k == "settings":
+            if k in ("settings", "form"):
                 v = _dump(v)
             assignments.append(f"{k} = ?")
             args.append(v)
@@ -291,6 +291,14 @@ class Store:
             self._conn.execute(
                 "INSERT INTO order_tasks (order_id, task_id, seq, def, dynamic) VALUES (?, ?, ?, ?, ?)",
                 (order_id, task.id, seq, _dump(task.to_dict()), int(task.dynamic)))
+
+    def update_order_task(self, order_id: str, task: TaskDef) -> None:
+        """Change the order's own copy of a task. KeyError when the order has no such task."""
+        with self.transaction():
+            done = self._conn.execute("UPDATE order_tasks SET def = ? WHERE order_id = ? AND task_id = ?",
+                                      (_dump(task.to_dict()), order_id, task.id))
+            if not done.rowcount:
+                raise KeyError(task.id)
 
     # ───────────────────────── task states ─────────────────────────
 

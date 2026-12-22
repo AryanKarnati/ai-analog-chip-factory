@@ -47,7 +47,9 @@ class FakeBackend:
                                unavailable=True, retry_at=self.b.get("retry_at"))
         if step == "answer":
             choice, argument = self.b["answer"]
-            return AgentResult(ok=True, data={"choice": choice, "argument": argument}, cost_usd=cost)
+            data = {"choice": choice, "argument": argument, "second": self.b.get("second", ""),
+                    "against": self.b.get("against", "")}
+            return AgentResult(ok=True, data=data, cost_usd=cost)
         if step == "rank":
             prio = self.b.get("prio", {})
             labels = list(call.meta["labels"])
@@ -337,7 +339,8 @@ def test_record_is_stored_and_returned_with_id(runs_dir):
     assert set(stored) >= {"question", "options", "answers", "rankings", "votes", "choice", "argument",
                            "tripwire", "reopen", "cost_usd"}
     assert {a["family"] for a in stored["answers"]} == {"fam-1", "fam-2", "fam-3"}
-    assert all(set(a) == {"label", "seat", "family", "choice", "argument", "failed"} for a in stored["answers"])
+    keys = {"label", "seat", "family", "choice", "argument", "second", "against", "failed"}   # round 7: second, against
+    assert all(set(a) == keys for a in stored["answers"])
     assert all(a["failed"] is False for a in stored["answers"])
     assert len(stored["rankings"]) == 3
     assert "id" not in stored
@@ -419,3 +422,69 @@ def test_web_is_off_for_every_seat_call(runs_dir):
     council, _, calls = _council(behaviour, runs_dir)
     _decide(council, _seats(3))
     assert calls and all(c.web is False for _, c in calls)
+
+
+def test_each_answer_keeps_its_second_and_against(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("y-option", "a"), "vote": "y-option", "second": "x-option", "against": "too slow"},
+        "fam-2": {"answer": ("y-option", "b"), "vote": "y-option"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option", "second": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    by_seat = {a["seat"]: a for a in rec["answers"]}
+    assert by_seat[1]["second"] == "x-option" and by_seat[1]["against"] == "too slow"
+    assert by_seat[2]["second"] == "" and by_seat[2]["against"] == ""
+    assert by_seat[3]["second"] == "", "a second that is the seat's own choice is no fallback"
+
+
+def test_with_no_losing_answer_the_tripwire_is_the_against_of_a_backer(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "against": "the objection of seat one"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] == "x-option"
+    assert rec["tripwire"] == "the objection of seat one"
+
+
+def test_the_runner_up_is_the_losing_option_with_the_most_votes(runs_dir):
+    behaviour = {f"fam-{i}": {"answer": ("x-option", str(i)), "vote": "x-option"} for i in range(1, 5)}
+    behaviour["fam-5"] = {"answer": ("z-option", "5"), "vote": "z-option"}
+    behaviour["fam-6"] = {"answer": ("y-option", "6"), "vote": "y-option"}
+    behaviour["fam-7"] = {"answer": ("y-option", "7"), "vote": "y-option"}
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(7))
+    assert rec["choice"] == "x-option"
+    assert rec["runner_up"] == "y-option", "two votes beat one"
+
+
+def test_with_no_losing_option_the_runner_up_is_the_second_of_a_backer(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "second": "y-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "second": "y-option"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option", "second": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    assert _decide(council, _seats(3))["runner_up"] == "y-option"
+
+
+def test_a_second_that_is_the_winner_or_not_an_option_gives_no_runner_up(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "second": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "second": "a made-up option"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, _, _ = _council(behaviour, runs_dir)
+    assert _decide(council, _seats(3))["runner_up"] == ""
+
+
+def test_a_council_without_quorum_has_no_runner_up(runs_dir):
+    behaviour = {"fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "fail": ("answer",)},
+                 "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "fail": ("answer",)},
+                 "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"}}
+    council, _, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] is None and rec["runner_up"] == ""

@@ -367,6 +367,9 @@ def test_check_tests_reports_a_timeout(tmp_path):
     ("import subprocess", "subprocess"),
     ("from subprocess import run", "subprocess"),
     ("import importlib.util", "importlib.util"),
+    ("from importlib import util", "importlib.util"),
+    ("import os, sys\nHERE = os.path.dirname(__file__)\nsys.path.insert(0, os.path.join(HERE, 'outputs'))", "sys.path"),
+    ("import importlib.metadata; importlib.import_module('plan')", "importlib.import_module"),
     ("import os; os.system('true')", "os.system"),
     ("from os import popen", "os.popen"),
     ("import os; os.execv('/bin/true', ['true'])", "os.execv"),
@@ -392,6 +395,9 @@ def test_check_tests_refuses_ways_around_made_py(tmp_path, line, named, where):
 
 def test_check_tests_leaves_ordinary_code_alone(tmp_path):
     script = ("import json, os, re, sys\n"
+              "import importlib.metadata\nfrom importlib import metadata\nfrom importlib.metadata import version\n"
+              "from pathlib import Path\nsys.path.insert(0, os.path.dirname(__file__))\n"
+              "HERE = Path(__file__).resolve().parent\nsys.path.append(str(HERE))\n"
               "class Model:\n    def eval(self): return self\n"
               "Model().eval()\nre.compile('x')\nos.path.join('a', 'b')\n"
               "def load(name, allow_pickle=None, weights_only=None): pass\n"

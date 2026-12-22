@@ -14,14 +14,15 @@ APP_JS = Path(__file__).resolve().parents[1] / "web" / "app.js"
 pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
 
 
-def page(expr: str, **state):
+def page(expr: str, dom: bool = False, **state):
     """The value of expr inside app.js, with the page's state ST holding `state`. The page itself is not started: every
-    element it looks for is EL."""
+    element it looks for is EL. With dom=True, each selector has its own element in EL, keyed by the selector."""
     src, boot = APP_JS.read_text(encoding="utf-8"), "  boot().catch(fail);\n"
     assert src.count(boot) == 1
     src = src.replace(boot, "  Object.assign(ST, STATE);\n  console.log(JSON.stringify(eval(EXPR)));\n")
-    head = (f"const STATE = {json.dumps(state)}, EXPR = {json.dumps(expr)}, EL = {{}};\n"
-            "globalThis.document = { querySelector: () => EL, querySelectorAll: () => [] };\n")
+    head = (f"const STATE = {json.dumps(state)}, EXPR = {json.dumps(expr)}, EL = {{}}, DOM = {json.dumps(dom)};\n"
+            "globalThis.document = { querySelector: s => (DOM ? (EL[s] = EL[s] || {}) : EL),"
+            " querySelectorAll: () => [] };\n")
     done = subprocess.run(["node", "-"], input=head + src, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -141,3 +142,160 @@ def test_only_agents_with_a_log_that_may_be_read_offer_one():
     logs = page("['maker', 'redteam', 'checker', 'recheck', 'foundry'].map(role => attemptLog({role, id: 7}, 't'))")
     assert ["data-aid=" in x for x in logs] == [True, True, False, False, False]
     assert "sealed" in logs[2] and logs[3:] == ["", ""]
+
+
+def words(html: str) -> str:
+    return " ".join(re.sub(r"<[^>]+>", " ", html).split())
+
+
+def test_the_finish_line_says_what_the_engine_says_and_offers_files_only_for_a_live_order():
+    dry = page("overBanner({finished: true, finish_text: 'The foundry accepted the files.', live: false},"
+               " {status: 'finished'})", orderId="o")
+    assert "Finished. The foundry accepted the files." in words(dry)
+    assert "Download the signed files" not in dry and "/bundle" not in dry
+    live = page("overBanner({finished: true, finish_text: 'Done.', live: true}, {status: 'finished'})", orderId="o")
+    assert 'href="/api/orders/o/bundle"' in live and "Download the signed files" in live
+
+
+def test_a_step_reads_by_its_blueprint_name_and_a_redo_says_so(client):
+    bp = client.get("/api/blueprint").json()
+    assert page("[stepName('testfirst'), stepName('unlock'), stepName('no-such')]", bp=bp) == [
+        "Write the test", "Unlock", "no-such"]
+    chips = page("[redoChip({result_version: 1, status: 'ready'}),"
+                 " redoChip({result_version: 1, status: 'done'}),"
+                 " redoChip({result_version: 0, status: 'ready'})]")
+    assert "redo" in chips[0] and "It posted before. Something it stands on moved" in chips[0]
+    assert chips[1:] == ["", ""]
+
+
+def test_the_task_table_names_the_step_and_marks_a_redo(client, oid):
+    spec = client.get(f"/api/orders/{oid}/spec").json()
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    tid = spec["tasks"][0]["id"]
+    snap["tasks"][tid].update(status="ready", step="testfirst", result_version=1)
+    bp = client.get("/api/blueprint").json()
+    html = page(f"(updateTaskRows(), EL['#t-body'].innerHTML)", dom=True, bp=bp, spec=spec, snap=snap)
+    row = next(r for r in html.split("</tr>") if f">{tid}</button>" in r)
+    assert "Write the test" in words(row) and "redo" in row and "testfirst" not in row
+    snap["tasks"][tid].update(status="done")
+    html = page(f"(updateTaskRows(), EL['#t-body'].innerHTML)", dom=True, bp=bp, spec=spec, snap=snap)
+    assert "redo" not in html
+
+
+def test_the_start_box_says_loops_approaches_and_the_limits_and_when_they_are_below_the_blueprint(client):
+    bp = client.get("/api/blueprint").json()
+    below = page("startLines({pool_size: 3, approaches: 1, cap_usd: 5, order_cap_usd: 50})", bp=bp)
+    assert below[0] == "Loops working at once: 3. Approaches each try makes: 1."
+    assert below[1].startswith("The blueprint's factory runs 10 loops with several approaches at once.")
+    assert below[1].endswith("Change this in Settings.")
+    assert below[2] == "Each task run may spend $5.00. The whole order may spend $50.00."
+    full = page("startLines({pool_size: 10, approaches: 3, cap_usd: 5, order_cap_usd: 0})", bp=bp)
+    assert full == ["Loops working at once: 10. Approaches each try makes: 3.",
+                    "Each task run may spend $5.00. The whole order may spend no limit (none is set)."]
+
+
+def test_rule_p5_names_the_checker_or_the_council_in_plain_words():
+    checker = page("[checkerProblem({p5_ok: false}), checkerProblem({p5_ok: true})]")
+    assert "same model family as the maker" in checker[0] and checker[1] == ""
+    seats = page("[councilProblem({council: [{}, {}], council_families: 1}),"
+                 " councilProblem({council: [{}], council_families: 1}),"
+                 " councilProblem({council: [{}, {}], council_families: 2})]")
+    assert "one model family" in seats[0] and seats[1:] == ["", ""]
+    both = page("familyNote({p5_ok: false, council: [{}, {}], council_families: 1})")
+    assert "same model family" in both and "one model family" in both
+    fine = page("familyNote({p5_ok: true, council: [{}, {}], council_families: 2})")
+    assert fine == ("The checker comes from another model family than the maker. "
+                    "The council seats come from more than one model family.")
+
+
+def test_the_p5_badge_is_for_live_orders_only_and_its_title_says_which_problem():
+    live = {"maker": {"type": "claude-code"}, "checker": {"type": "claude-code"},
+            "council": [{"type": "claude-code"}] * 2}
+    good = {**live, "p5_ok": True, "council_families": 2}
+    checker_case = json.dumps({**live, "p5_ok": False, "council_families": 2})
+    council_case = json.dumps({**live, "p5_ok": True, "council_families": 1})
+    dry = {"maker": {"type": "dryrun"}, "checker": {"type": "dryrun"}, "council": [], "p5_ok": False,
+           "council_families": 1}
+    shown = page("[{p5: 'checker', s: %s}, {p5: 'council', s: %s}, {p5: 'dry', s: %s}, {p5: 'fine', s: %s}]"
+                 ".map(x => { ST.order = {status: 'running', settings: x.s}; renderTop();"
+                 " return [x.p5, EL['#p5-badge'].hidden, EL['#p5-badge'].title]; })"
+                 % (checker_case, council_case, json.dumps(dry), json.dumps(good)), dom=True)
+    assert shown[0][0] == "checker" and shown[0][1] is False
+    assert "checker comes from the same model family" in shown[0][2]
+    assert shown[1][0] == "council" and shown[1][1] is False
+    assert "Every council seat comes from one model family" in shown[1][2]
+    assert shown[2][1] is True and shown[3][1] is True
+
+
+def test_the_foundry_answer_has_three_steps_the_checksum_fields_and_keeps_what_was_typed(client, oid):
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    snap["waiting"] = [{"task": "finish-gdsii", "kind": "foundry", "label": "Record the foundry's answer"}]
+    state = {"orderId": oid, "spec": {"tasks": [], "stages": []}, "snap": snap,
+             "foundryDraft": {"report": "Die 1 open", "checksums": "ab12", "none_shown": True},
+             "foundryErr": "The checksums do not match the signed files."}
+    html = page("peopleHTML()", **state)
+    text = words(html)
+    assert '<ol class="d-steps">' in html and f'href="/api/orders/{oid}/bundle" download>Download the files</a>' in html
+    assert "Upload them to the foundry or the shuttle yourself: the factory sends nothing." in text
+    assert "Record the answer here." in text
+    assert "Checksums the foundry shows (SHA-256, one per file)" in text
+    assert 'id="fd-sums" rows="3">ab12</textarea>' in html and ">Die 1 open</textarea>" in html
+    assert 'id="fd-none" checked' in html and "The foundry shows no checksums" in text
+    assert "The checksums do not match the signed files." in text
+
+
+def test_a_signature_says_what_the_council_chose_and_what_to_watch_for():
+    listed = [{"task": "survey-prior", "name": "Survey", "version": 2, "summary": "", "numbers": [], "files": [],
+               "decision": {"question": "Which plan?", "choice": "charge", "argument": "It fits", "tripwire": "leak"}},
+              {"task": "trace-ops", "name": "Trace", "version": 0, "summary": "", "numbers": [], "files": [],
+               "decision": None}]
+    text = words(page(f"coversHTML({json.dumps(listed)})"))
+    assert "Survey · version 2" in text and "survey-prior" not in text
+    assert "The council chose: charge. It fits. Watch for: leak." in text.replace("</p>", " ")
+    assert text.count("The council chose") == 1 and "Trace · version 0" in text
+
+
+def test_a_stage_says_what_it_spent_against_its_cap():
+    shown = page("[stageSpend({spent: 1.2, cap: 40}), stageSpend({spent: 1.2, cap: null}),"
+                 " stageSpend({spent: 0, cap: 12.5})]")
+    assert shown == ["$1.20 of $40", "$1.20", "$0.00 of $12.5"]
+
+
+def test_the_foundry_holds_its_task_on_its_own_lease_and_reads_as_the_foundry(client, oid):
+    spec = client.get(f"/api/orders/{oid}/spec").json()
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    snap["leases"] = [{"loop": "foundry", "task": "finish-gdsii", "step": "foundry", "progress": 0, "since": 0},
+                      {"loop": "loop-02", "task": "trace-ops", "step": "make", "progress": 0.5, "since": 0}]
+    order = {"name": "Order", "status": "running", "form": {"targets": {}}}
+    html = page("(updateOverview(), EL['#ov-loops'].innerHTML)", dom=True, bp=client.get("/api/blueprint").json(),
+                spec=spec, snap=snap, order=order, orderId=oid, loops=[], events=[])
+    text = words(html)
+    assert "the foundry finish-gdsii · waiting for its answer" in text
+    assert "loop-02 trace-ops · Make" in text
+
+
+@pytest.mark.parametrize("live, shown", [(False, False), (True, True)])
+def test_a_stage_shows_its_spend_only_for_a_live_order(client, oid, live, shown):
+    spec = client.get(f"/api/orders/{oid}/spec").json()
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    snap.update(live=live, stages={**snap["stages"], "spec": {"spent": 1.2, "cap": 40.0}})
+    order = {"name": "Order", "status": "running", "form": {"targets": {}}}
+    html = page("(updateOverview(), EL['#ov-stages'].innerHTML)", dom=True, bp=client.get("/api/blueprint").json(),
+                spec=spec, snap=snap, order=order, orderId=oid, loops=[], events=[])
+    assert ("$1.20 of $40" in words(html)) is shown
+
+
+@pytest.mark.parametrize("status, shown", [("running", True), ("paused", True), ("finished", False)])
+def test_the_change_button_is_hidden_once_the_order_is_finished(client, oid, status, shown):
+    spec = client.get(f"/api/orders/{oid}/spec").json()
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    order = {"name": "Order", "status": status, "form": {"targets": {}}}
+    html = page("(updateOverview(), EL['#ov-order'].innerHTML)", dom=True, bp=client.get("/api/blueprint").json(),
+                spec=spec, snap=snap, order=order, orderId=oid, loops=[], events=[])
+    assert ('data-act="change"' in html) is shown
+
+
+def test_the_council_tab_shows_the_runner_up_only_when_there_is_one():
+    assert page("runnerUpLine({runner_up: 'the <second> way'})") == \
+        "<p><b>Runner-up, kept as the fallback:</b> the &lt;second&gt; way</p>"
+    assert page("runnerUpLine({runner_up: ''})") == ""

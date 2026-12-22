@@ -96,7 +96,7 @@ def answer(prompt, task, role):
             write(f"rulers/{snake}.py", RULER)
             rulers.append({"name": snake.replace("_", "-"), "file": f"rulers/{snake}.py", "description": "A made-up ruler."})
         return {"open_description": "work.txt exists and its size is posted as the number size (bytes).",
-                "hidden_description": "The same claim, with sealed items.", "requests": [], "rulers": rulers,
+                "hidden_description": "The same claim, with sealed items.", "rulers": rulers,
                 **({"unchanged_because": "The size is the size, whatever was decided."} if same else {})}, wrong
     if role == "maker":
         crc = zlib.crc32(task.encode())
@@ -128,7 +128,8 @@ def answer(prompt, task, role):
     if "Give the ranking" in prompt:
         return {"ranking": labels}, wrong
     if "Give your choice and your argument" in prompt:
-        return {"choice": options[0], "argument": "It is the simplest."}, wrong
+        return {"choice": options[0], "argument": "It is the simplest.",
+                "second": options[1] if len(options) > 1 else "", "against": "It may be too simple."}, wrong
     return {"choice": options[0], "reopen": []}, wrong
 
 

@@ -129,7 +129,8 @@ class ToolRegistry:
         return list(self._names)
 
     def is_ruler(self, name: str) -> bool:
-        return name not in self._makers
+        """A tool that a lab task added (DESIGN.md §7.2) is not in the blueprint, so it is no ruler."""
+        return name in self._names and name not in self._makers
 
     def builders(self, name: str) -> list[str]:
         """The tasks that may build or change the tool: blueprint toolBuilders[name] (DESIGN §5.5 A)."""
@@ -200,7 +201,7 @@ class ToolRegistry:
                 src = self.builtin_path(name)
             ruler = self.is_ruler(name)
             rec = {"description": value.get("description") or self.description(name), "ruler": ruler,
-                   "builders": self.builders(name), "maker_tool": not ruler, "agent": False,
+                   "builders": self.builders(name) or value.get("builders") or [], "maker_tool": not ruler, "agent": False,
                    "status": "missing", "path": None, "sha256": None, "file": None}
             if src is not None:
                 folder = dest / name

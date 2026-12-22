@@ -10,13 +10,22 @@ import json
 from pathlib import Path
 from typing import Any
 
-from factory.contracts import BLUEPRINT_JSON, RESERVED_NAMES, TaskDef
+from factory.contracts import BLUEPRINT_JSON, RESERVED_NAMES, RUNGS, TaskDef
+from factory.presets import ORDER1
 
 _BLUEPRINT_CACHE: dict | None = None
 FORM_VALUE_MAX = 200
 VALUE_MAX = 200          # long numbers and values in a rerun are shortened to this many characters
 COUNCIL_CONTEXT_MAX = 8000
 SEAL_TOOL = "seal-tests"
+
+# The cards speak of the blueprint's example order. On any other order its numbers stand for that order's own (§6.2).
+OTHER_ORDER = (
+    "The blueprint's words below were written for its example order, Llama 3.1 8B at 20,000 tokens/s: 32 layers, 4,096 "
+    "values per token, 128,256 tokens, a 128K context and 50 µs per token. Where they name these, use what this order "
+    "and its model have instead. When that leaves this task nothing to do, such as layers the model does not have, the "
+    "answer is one number named nothing_to_do with the value 1 and the reason in its note. The test checks that the "
+    "reason is true, and passes nothing_to_do only then.")
 
 # The four steers of unlike approaches (DESIGN.md §5.5 L). Approach n of a try gets APPROACHES[n].
 APPROACHES: list[str] = [
@@ -59,7 +68,16 @@ def _order_lines(order: dict) -> list[str]:
         if len(text) > FORM_VALUE_MAX:
             text = text[:FORM_VALUE_MAX] + "…"
         lines.append(f"- {key}: {text}")
+    if not _is_example(order.get("form") or {}):
+        lines.append(OTHER_ORDER)
     return lines
+
+
+def _is_example(form: dict) -> bool:
+    """True for the blueprint's own example order: its model, its speed and its context length."""
+    asked, example = form.get("targets") or {}, ORDER1["targets"]
+    return form.get("model") == ORDER1["model"] and all(
+        asked.get(key) == example[key] for key in ("tokens_per_s", "context_len"))
 
 
 def _task_card(task: TaskDef, bp: dict) -> list[str]:
@@ -83,7 +101,7 @@ def _task_card(task: TaskDef, bp: dict) -> list[str]:
     else:
         lines.append("Its test: none in the blueprint; write it from what to make and the rung.")
     if rung:
-        lines.append(f'Rung: {rung.get("name", task.rung)} ({rung.get("badge", "")}) — "{rung.get("text", "")}"')
+        lines.append(f'Rung: {task.rung} — "{rung.get("text", "")}"')      # the word that answers use, not the badge
     elif task.rung:
         lines.append(f"Rung: {task.rung}")
     if task.oracle:
@@ -110,7 +128,8 @@ def _inputs_lines(task: TaskDef, info: dict) -> list[str]:
         lines.append("- none")
     for dep in deps:
         if dep in guessed:
-            lines.append(f"- {dep}: not on the pages yet — use an estimate")
+            lines.append(f"- {dep}: not on the pages yet. That task makes it now, and this one runs again when it posts. "
+                         "Use an estimate")
         elif versions.get(dep):
             lines.append(f"- {dep}: result_version {versions[dep]}")
         else:
@@ -219,6 +238,8 @@ def _decision_lines(decisions) -> list[str]:
         lines.append(f"- {d.get('question', '')}: {d.get('choice', '')} — {d.get('argument', '')}")
         if d.get("tripwire"):
             lines.append(f"  Tripwire: {d['tripwire']}")
+        if d.get("runner_up"):
+            lines.append(f"  Runner-up, kept as the fallback: {d['runner_up']}")
     return lines
 
 
@@ -271,8 +292,15 @@ def _rerun_lines(rerun: dict, role: str = "maker") -> list[str]:
     return lines
 
 
-def _folder_lines() -> list[str]:
-    return [
+def _asked_tool(task: TaskDef, info: dict) -> bool:
+    """True for a lab task that was asked for a tool: a request of kind tool names it as its lab task (round 7)."""
+    return task.kind == "lab" and any(
+        e.page == "requests" and isinstance(e.value, dict) and e.value.get("kind") == "tool"
+        and e.value.get("lab_task") == task.id for e in info.get("entries") or [])
+
+
+def _folder_lines(orders: bool = False) -> list[str]:
+    lines = [
         "YOUR FOLDER (you work only here)",
         "TASK.md          this prompt",
         "inputs/          order.json; one <dep>.json per input (numbers, summary, artifacts, and tripwires when a "
@@ -285,6 +313,10 @@ def _folder_lines() -> list[str]:
         "result.json      a draft of your answer, the same JSON, for trying the open test. The factory reads only your "
         "final answer",
     ]
+    if orders:
+        lines.append("inputs/all_numbers.json: every other number of this order. Compare with them, but do not build on "
+                     "one: when it moves, nobody tells this task.")
+    return lines
 
 
 def _made_lines() -> list[str]:
@@ -297,6 +329,7 @@ def _made_lines() -> list[str]:
         '- r = made.run(["python", "outputs/plan.py", "--seed", "3"], timeout=60) gives r.returncode, r.stdout, '
         "r.stderr and r.folder. The program starts in a new folder with a copy of outputs/ as posted, inputs/, tools/ "
         "and result.json, and nothing of your test. What it wrote is there, such as r.folder / \"outputs\" / \"x.json\".",
+        "- It can read the model and the process kits at the paths named above. Give it the path; never copy them.",
         '- Hand it files of your own, such as a bench: made.run(["ngspice", "-b", "bench.cir"], files={"bench.cir": '
         'text}). A file from an earlier run goes along the same way: files={"outputs/x.gds": r.folder / "outputs" / '
         '"x.gds"}.',
@@ -306,13 +339,16 @@ def _made_lines() -> list[str]:
         "- When the program breaks or takes too long, made.Failed ends your test with that as its case. Catch it only "
         "where breaking is what you test.",
         "- Read result.json and the files under outputs/ yourself, as data: they are exactly what is posted, read-only.",
-        "- Refused in a test: subprocess, os.system, multiprocessing, importlib, sys.path, exec, eval, ctypes and "
+        "- Refused in a test: subprocess, os.system, multiprocessing (also DataLoader workers), importlib, sys.path, exec, "
+        "eval, ctypes and "
         "pickles (also allow_pickle=True and weights_only=False).",
         "- A netlist can run commands. Accept only circuit lines in the maker's netlist (no .control, no shell), and "
         "put the analysis in a bench of your own.",
         "- Try your tests before you answer: `python tests/open/made.py` and `python tests/hidden/made.py` run them as "
         "the factory will. Nothing is made yet, so each must fail. To see them pass, put a made-up outputs/ and "
         "result.json in your folder: the factory ignores those.",
+        "- A file name written in the maker's files can point anywhere. Open it only when it stays under outputs/: no "
+        "/ in front and no .. in it.",
     ]
 
 
@@ -339,8 +375,11 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
                  approach_hint: str | None, *, decisions=(), rerun: dict | None = None, open_description: str = "",
                  machine: dict | None = None, web: bool = False, approaches: int = 1,
                  minutes: float | None = None, budget_usd: float | None = None,
-                 blueprint_raw: dict | None = None) -> str:
-    """The maker's prompt. approach is the 0-based index of this approach in its try (DESIGN.md §5.5 L)."""
+                 blueprint_raw: dict | None = None, stopped: list[str] | None = None,
+                 asked: list[str] | None = None, tasks: list[TaskDef] | None = None) -> str:
+    """The maker's prompt. approach is the 0-based index of this approach in its try (DESIGN.md §5.5 L). stopped holds
+    the texts of earlier tries that ended void or error; asked, the requests this task made before (round 6); tasks,
+    the order's tasks, so that a request can name the one that makes it already (§4.8)."""
     bp = _blueprint(blueprint_raw)
     parts: list[str] = [
         "You are a maker loop in the Analog Chip Factory. The factory turns a trained model into a chip, one task "
@@ -359,7 +398,7 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
     parts += ["", *_limit_lines(minutes, budget_usd)] if minutes or budget_usd else []
     parts += [
         "",
-        "\n".join(_folder_lines()),
+        "\n".join(_folder_lines(orders="orders" in task.reads)),
         "",
         "\n".join(_writes_lines(task)),
     ]
@@ -369,6 +408,9 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
     if cases:
         parts += ["", "EARLIER TRIES BROKE ON THESE CASES (each is also an open test in tests/open/; make them pass):"]
         parts += [f"{i}. {case}" for i, case in enumerate(cases, 1)]
+    if stopped:
+        parts += ["", "WHAT STOPPED EARLIER TRIES (no test comes from these):"]
+        parts += [f"- {text}" for text in stopped]
     steer = APPROACHES[approach % len(APPROACHES)]
     parts += ["", "APPROACH",
               f"You are approach {approach + 1} of {approaches}." + (
@@ -384,6 +426,12 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
         parts += ["", "\n".join(_rerun_lines(rerun))]
     if open_description:
         parts += ["", f"THE OPEN TEST CHECKS: {open_description}"]
+    if asked:
+        parts += ["", "YOU ASKED FOR THESE BEFORE:"]
+        parts += [f"- {line}" for line in asked]
+    others = [f"{t.id} ({t.name})" for t in tasks or [] if t.kind in ("make", "lab") and t.id != task.id]
+    if others:
+        parts += ["", "THE ORDER'S OTHER TASKS, for \"made_by\" in a request: " + "; ".join(others) + "."]
     parts += [
         "",
         "RULES",
@@ -396,13 +444,30 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
         "- Before you answer, write your draft answer to result.json and run `python tests/open/made.py`.",
         "- List every number you post with its rung. Report each number at the rung that was really reached, never "
         "higher.",
-        "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\".",
+        "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\". When it falls "
+        "outside the band of that estimate, the task that made the estimate runs again.",
+        "- Give an estimate that later tasks will measure a \"band\": the lowest and the highest value your result can bear.",
         *(["- Look in inputs/library.json before you design a block. A block there is proven at its own rung and "
-           "nothing higher."] if "library" in task.reads else []),
-        "- Put what is missing into requests instead of guessing silently.",
+           "nothing higher. A block with \"from\" comes from an earlier order: use it only when it was proven in your "
+           "process."] if "library" in task.reads else []),
+        *(["- Post each stage's spend cap as a number named spend_cap_<stage>_usd, for these stages: "
+           + ", ".join(str(s.get("id")) for s in bp.get("stages") or []) + ". It is what the factory's agents may spend in "
+           "that stage, in US dollars. At the cap the council decides."] if task.id == "cost-schedule" else []),
+        "- What the factory itself is missing (a block, a tool, an answer or a test) goes into requests, not into a "
+        "silent guess. When another task of this order makes it, name that task in \"made_by\". Otherwise it becomes a "
+        "lab task with its own cost. Either way this task runs again when it lands. A lab task runs on this same "
+        "computer: never ask for what the computer lacks, such as a GPU, but say in a note what could not be measured "
+        "here. Never ask for your own work, and never ask again for something you asked before, also not in other words.",
         "- Use decision_needed only when no number can decide; the council decides. If your result shows that a "
-        "tripwire in inputs/<dep>.json (\"tripwires\") has come true, say so in decision_needed.",
+        "tripwire in inputs/<dep>.json (\"tripwires\") has come true, say so in decision_needed. "
+        "To let the council stop everything, offer the option \"park the order\".",
         "- A test you cannot pass is better reported honestly than faked.",
+        "- When the open test itself is wrong, such as when it asks for what the card or the answer's schema rules out, do "
+        "not bend your work to it. Say in decision_needed exactly what is wrong, with the options \"write the test again\" "
+        "and \"keep the test\". The council decides, and only the checker changes a test.",
+        *(["- You were asked for a tool. Write it as outputs/<name>.py: a program that takes its inputs as arguments and "
+           "prints JSON. List it under \"tools\" with a name of its own, in lower-case words joined by dashes. When it "
+           "passes, it joins the Tools page, and the task that asked for it gets it."] if _asked_tool(task, info) else []),
     ]
     if SEAL_TOOL in task.tools:
         parts.append("- This task seals test items. Write them all to one JSON list under outputs/ and hand it over "
@@ -475,7 +540,9 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
         "",
         "THE MAKER'S ANSWER (the schema, briefly)",
         "- summary: what was made, in plain sentences.",
-        "- numbers: every number posted, each with name, value, unit, rung, page and note. Test these.",
+        "- numbers: every number posted, each with name, value, unit, rung, page and note. The factory fills in what the "
+        "maker left out: an empty unit or note, and the task's own rung and page. A rung is one of these words, lowest to "
+        "highest: " + ", ".join(RUNGS) + ". Test these numbers.",
         "- artifacts: the files under outputs/ to keep.",
         "- library, requests, tools, journal: blocks offered, what is missing, tools changed, findings to rerun.",
         "- seal: items files the factory splits into an open and a hidden part.",
@@ -497,7 +564,13 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
         '{"pass": true or false, "metrics": {...}, "case": "what broke, in plain words"}. '
         "It passes only with that line and exit code 0.",
         "- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. Never quote a "
-        "line of the hidden files or a sealed item.",
+        "line of the hidden files, a sealed item, or what a program printed or gave back: that can hold the hidden "
+        "input in other words.",
+        "- Makers also read open_description and what you write about a ruler. Never say there what the hidden part "
+        "checks.",
+        "- Do not test the shape of the answer: the factory checks it against the schema before your test runs.",
+        "- Everything the maker must hand over goes in the open part, also what lets others check it, such as the text "
+        "of a cited source.",
         "- Test at the task's rung: " + (task.rung or "as the blueprint says") + ".",
         "- Every journal case below becomes an open regression test.",
         "- Every number name, file name, unit and format the hidden part reads must also appear in the open part, so "
@@ -505,16 +578,22 @@ def checker_prompt(task: TaskDef, order: dict, info: dict, cases: list[str], can
         "- The test must fail on an empty result: no numbers and no outputs.",
         "- A limit that comes from an input is read from inputs/ when the test runs. Do not copy its value into the test.",
         "- Never loosen a pass band unless a council decision above says so.",
+        "- When an input number has a band and this task measures the same thing, the open part checks that the answer's "
+        "number names it in \"checks\".",
         "- Tests should finish in a few minutes.",
         "- " + _rulers_rule(),
         "- Do not write a maker tool yourself. One that is missing from tools/ comes from the maker, under outputs/.",
+        *(["- The maker's tool is the file its answer lists under \"tools\". Run it with made.run."]
+          if _asked_tool(task, info) else []),
+        "- Where the card says \"the council's margin\" or \"the council's bar\", use the number the council decided. "
+        "Never choose your own.",
     ]
     if cases:
         parts.append("Journal cases:")
         parts += [f"{i}. {case}" for i, case in enumerate(cases, 1)]
     parts += [
         "",
-        "End with the JSON answer the schema describes: open_description, hidden_description, requests, rulers, and "
+        "End with the JSON answer the schema describes: open_description, hidden_description, rulers, and "
         "unchanged_because when you left every file as it was.",
     ]
     return "\n".join(parts)
@@ -564,8 +643,22 @@ def _council_how(bp: dict) -> str:
     return (bp.get("council") or {}).get("how", "")
 
 
+CHOICE_LINES = [
+    "WHAT EACH CHOICE DOES",
+    "- more budget: the task's spend cap doubles, and it gets two more tries.",
+    "- another approach: two more tries. The next maker starts afresh and reads your argument as its direction.",
+    "- the fallback: two more tries with the runner-up that an earlier decision kept or, when there is none, with "
+    "the plainest known way to do this task. The next maker reads your argument, so name what the fallback is.",
+    "- park the order: everything stops until a person resumes it.",
+]
+# For a lab task that a request made: nothing stands on it yet (§4.8).
+WITHOUT_IT = ("- the fallback: the order goes on without this lab task. It ends here, and the task that asked for it keeps "
+              "the result it has. Choose this when it cannot be done on this computer.")
+
+
 def council_context(task: TaskDef, order: dict, *, cases=(), decisions=(), report: str = "", spent: float | None = None,
-                    cap: float | None = None, tries: int | None = None, note: str = "",
+                    cap: float | None = None, tries: int | None = None, note: str = "", choices: bool = False,
+                    runner_up: dict | None = None, stage_line: str = "", optional: bool = False,
                     blueprint_raw: dict | None = None) -> str:
     """Plain text for the CONTEXT part of a council question: the task card, the council rule, what broke each try,
     earlier decisions with their tripwires, spend and tries, and the maker's report. At most COUNCIL_CONTEXT_MAX
@@ -584,6 +677,14 @@ def council_context(task: TaskDef, order: dict, *, cases=(), decisions=(), repor
         if tries is not None:
             bits.append(f"it is on try {tries}")
         tail += ["", "SPEND AND TRIES: " + "; ".join(bits) + "."]
+    if stage_line:                       # the task's stage, when the stage has a cap (round 7)
+        tail += ["", stage_line]
+    if choices:                          # only the council after the retries or the spend cap (§5.5, round 6)
+        kept = (f"The runner-up kept earlier: {runner_up['runner_up']} (for {runner_up['task']}: {runner_up['question']})."
+                if runner_up else "No earlier decision kept a runner-up.")
+        lines = [WITHOUT_IT if line.startswith("- the fallback") else line for line in CHOICE_LINES] if optional else \
+            [*CHOICE_LINES, kept]
+        tail += ["", "\n".join(lines)]
     tail += ["", "THE MAKER'S REPORT", report.strip() or "(no report)"]
     if note:
         tail += ["", f"NOTE: {note}"]
@@ -630,8 +731,11 @@ def council_answer_prompt(question: str, options: list[str], context: str) -> st
         "CONTEXT:",
         context,
         "",
-        "Give your choice and your argument: the strongest reason, in plain words.",
-        "End with the JSON answer the schema describes: choice and argument.",
+        "Give your choice and your argument: the strongest reason, in plain words. Then give second: the option to fall "
+        "back on if your choice fails, copied word for word (empty when there is none). Then give against: the strongest "
+        "argument against your own choice, in a sentence or two. The factory keeps both: when your choice fails, it turns "
+        "to second, and against is kept as the tripwire to watch for.",
+        "End with the JSON answer the schema describes: choice, argument, second and against.",
     ]
     return "\n".join(parts)
 

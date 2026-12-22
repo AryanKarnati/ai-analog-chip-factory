@@ -232,7 +232,7 @@ For every dependent `d` in feeds ∪ used_by ∪ (tasks whose extra_uses contain
 ### 4.7 Failing a try, spend, the council
 
 - `add_spend(order_id, task_id, usd)`.
-- `fail_try(order_id, task_id, loop_id, case: str, attempt_id) -> str`:
+- `fail_try(order_id, task_id, loop_id, case: str, attempt_id, kind="case") -> str` (what the kinds mean: §5.5 Z):
   journal entry (kind `case`) with the case; tests entry `{task}/case/<n>` = `{"case": case, "try": tries}`;
   event kind `fail`: `"{id} failed its test on try {n}. The case that broke it goes to the journal and becomes a test."`;
   `tries += 1`, `last_outcome='fail'`. Return `'council'` if `tries > max_tries` or `spent_usd >= cap_usd`, else `'retry'`.
@@ -242,25 +242,45 @@ For every dependent `d` in feeds ∪ used_by ∪ (tasks whose extra_uses contain
   Also `reopen`: every task id listed is marked stale (if posted). Store the record (`add_council`), journal the
   tripwire, event kind `council`.
 
-### 4.8 Requests become lab tasks — `open_request(order_id, from_task, kind, title, detail) -> str`
+### 4.8 Requests become lab tasks — `open_request(order_id, from_task, kind, title, detail, made_by=None) -> str`
 
-Dedupe on `title.strip().lower()`. New key `Q-<nn>` = one more than the highest Q number among the blueprint's `req`
-ids and existing requests (the blueprint uses Q-01 … Q-23). Create a dynamic `TaskDef`:
-`id=f"lab-q{nn}"`, `name=f"Lab: {title}"`, `stage`/`lane` = the requester's, `flow` = requester's flow,
-`kind="lab"`, `needs=("sign-access",)` if that task exists, `uses=("pick-process",)` if it exists,
-`rung` = "spice" for blocks else the requester's rung, `oracle=("inside a band","judgment")`, `makes=detail`,
-`test=f"A checker from another model family confirms the {kind} does what the request asks: {detail}"`,
-`reads=("requests","journal","library","tools")`, `writes=("library","journal")` (+ `"tools"` for a tool),
-`req=(key,)`, `dynamic=True`. Add it to the order, add its id to the requester's `extra_uses` (so the requester
-reruns when the lab lands), seed its TaskState, event kind `request`: `"{from_task} asked for {title}. It becomes {lab id}."`.
-A lab task's own requests are recorded on the page but create no further lab task (stops runaway growth).
+Only makers ask, as in the blueprint, where a request starts at "make". (In a first real trial the checkers did too:
+they used requests as a to-do list for the maker, and one told every maker what its hidden part checks.) Two titles that
+differ only in capitals, spaces or punctuation are one request. New key `Q-<nn>` = one more than the highest Q number
+among the blueprint's `req` ids and existing requests (the blueprint uses Q-01 … Q-23). Create a dynamic `TaskDef`:
+`id=f"lab-q{nn}"`, `name=f"Lab: {title}"`, `stage`/`lane` = the requester's, `flow` = requester's flow, `kind="lab"`,
+`needs=("sign-access",)` if that task exists, `uses=("pick-process",)` if it exists, `rung` = "spice" for blocks else
+the requester's rung, `oracle=("inside a band","judgment")`, `makes=detail`, `test=f"A checker from another model family
+confirms the {kind} does what the request asks: {detail}"`, `reads=("requests","journal","library","tools")`,
+`writes=("library","journal")` (+ `"tools"` for a tool or a block), `tools` = ("spice-optimize", "run-corners") for a
+block, as in the blueprint's own lab tasks, ("search-papers",) for an answer, so that its agents get the web, and none
+otherwise (a tool: §7.2, new tools), `req=(key,)`, `dynamic=True`. Add it to the order, add its id to the requester's
+`extra_uses` (so the requester reruns when the lab lands), seed its TaskState, event kind `request`: `"{from_task} asked
+for {title}. It becomes {lab id}."`. A lab task's own requests are recorded on the page as `noted` but create no further
+lab task. The same goes for a task that already has `LABS_PER_TASK` = 4 lab tasks: agents ask again in other words at
+every run, and each lab task that lands starts a new run, so without a limit that never ends (the blueprint's own tasks
+have three at most). When a lab task posts first, also one of the blueprint's own, its requests become `done`.
+`asked_for(order_id, task_id)` lists a task's requests for its next maker.
+
+**When another task makes it already** (`made_by` names a make or lab task of the order), no lab task starts. That task
+joins the requester's `extra_uses`, so the requester reruns on what it posts, and the request is `planned` until then.
+When that task itself stands on the requester, they would wait for each other: the request is only `noted`.
+
+**When it cannot be done.** An order is finished when every task is, so a lab task that asks for the impossible (the
+second real trial: a GPU, on a computer without one) would hold up the whole order, and the blueprint says that no
+request goes to a person. `optional(order_id, task_id)` is true for a lab task that a request made and that never
+posted: no result stands on it. For such a task the council's "the fallback" means that the order goes on without it,
+and so does its third council in one run, which would park the order for any other task. The lab task ends as done with
+the summary "Not made. …", the request becomes `noted` with the reason under `let_go`, and the requester loses the link
+and keeps the result it has. The council reads this in "WHAT EACH CHOICE DOES".
 
 ### 4.9 People (P8)
 
 - `place_order(form: dict) -> str`: id `order-<n>`, name from the form, tasks = blueprint tasks (copied), settings =
   current global settings, every TaskState seeded (`cap_usd`, `max_tries` from settings), `order/form` entry
   (author `person`), Tools page seeded from `ToolRegistry.seed_entries()`, requests page seeded with the blueprint's
-  `req` ids as `{"status":"planned","tasks":[…]}`. Status `running` if `settings.autostart` else `paused`.
+  `req` ids as `{"status":"planned","tasks":[…]}`, then what earlier orders learnt (§5.6). Status `running` if
+  `settings.autostart` else `paused`.
   Event kind `order`: `"Order {n} placed: {model}. Every task waits for its needs, and tasks with none are ready."`
 - `sign(order_id, task_id, signer: str, note: str = "")`: allowed only for kind `person` in status PERSON, else
   `ValueError` with a plain sentence. Before signing, everything upstream must hold still (§5.5 T), else
@@ -272,16 +292,18 @@ A lab task's own requests are recorded on the page but create no further lab tas
   `"sign-tapeout was signed by a person. The predictions and GDSII files it covers are locked."`, else
   `"{id} was signed by a person."`.
 - `set_order_status(order_id, status, note="")`: start/pause/resume/park by a person.
+- `change_order(order_id, form) -> [changed fields]`: a person changes the order (§5.6).
 
 ### 4.10 Outside (the foundry)
 
 - `foundry_wait(order_id, task_id, loop_id)`: lease becomes `FOUNDRY_LEASE`, no expiry, `step=FOUNDRY`; the loop is free.
-- `foundry_result(order_id, task_id, accepted: bool, report: str)`:
+- `foundry_result(order_id, task_id, accepted: bool, report: str, checksums=None, none_shown=False)` (the checksums: §5.6):
   accepted → post `{accepted: true, report}` as the task's numbers (event `"The foundry accepted the files."`);
   rejected → release, journal + `tests` entry `finish-gdsii/case/<n>` = the report, mark `finish-gdsii` stale
   **and every need of the outside task** (the signature covered the rejected files, so it must be given again once
   the files are fixed), event `"The foundry rejected the files. finish-gdsii reopens with the foundry's report as a
-  new test."`. Because an outside task opens only when its needs are DONE (§4.1), the same files are never resubmitted.
+  new test."`. The same files are never sent again: when a task reopened by the foundry makes exactly the files that were
+  rejected, the approach fails before its test runs, and the next maker reads why.
 
 ### 4.11 For the UI — `snapshot(order_id, after_event: int = 0) -> dict`
 
@@ -293,7 +315,8 @@ A lab task's own requests are recorded on the page but create no further lab tas
  "ready": [ranked ids], "leases": [{"loop","task","step","progress","since"}],
  "waiting": [{"task","kind": "sign"|"foundry","label"}],
  "events": [Event dicts with id > after_event, at most 200], "last_event": int,
- "spent_usd": float, "p5_ok": bool, "finished": bool, "running": bool}
+ "spent_usd": float, "p5_ok": bool, "finished": bool, "running": bool, "live": bool, "hold": ...,
+ "finish_text": str|None, "stages": {stage: {"spent": usd, "cap": usd|None}}}
 ```
 Also `order_spec(order_id) -> dict`: the blueprint JSON with `tasks` replaced by the order's task list, each task
 dict carrying the blueprint's runtime fields `state` (status), `tries`, `progress`, `lease` so `graph.js` renders it
@@ -328,11 +351,12 @@ while True:
              add_spend for every call.
   if state.restart: engine clears restart (re-claim inputs); continue  (a rerun on the real numbers, not a failed try)
   TEST:      for each approach with ok=True: outcome = testrun.run_tests(open files + cases + hidden files, ...)
-             if passed and 'judgment' in oracle: red team (checker backend, role 'redteam', VERDICT_SCHEMA)
+             if passed and 'judgment' in oracle: red team (checker backend, role 'redteam', VERDICT_SCHEMA) in
+             redteam/<task>/<n>-<a>/; without a verdict it is asked once more
              if the answer has decision_needed: council.decide(...) then one more maker call with the decision,
              then test again.
   POST:      first approach that passed (lowest approach index) → engine.post(...) ; return
-  else:      case = first failing approach's case → engine.fail_try(...)
+  else:      the first case that a test found, else the first finding, else the breach (§5.5 Z) → engine.fail_try(...)
              'retry' → continue (new try folder = fresh context)
              'council' → decision = council.decide(question about the spend cap, COUNCIL_CAP_OPTIONS)
                          engine.apply_council(...); if parked: return; continue
@@ -371,6 +395,7 @@ approach-<a>/
   tests/open/        the open part of the test (read-only), with made.py beside it (§5.5 Y)
   cases/             cases.json: every case that broke an earlier try (each is also an open test)
   outputs/           the maker writes here
+  previous/          only in a rerun: the files of the earlier post, library blocks included (read-only)
   result.json        a draft of the answer, for trying the open test; the factory reads only the final answer
 ```
 
@@ -487,7 +512,9 @@ fallback". The task loop reads it from the state for the next try. It is cleared
   file name, `/api/orders`, `/api/settings`, `-m factory`, and the order's checker folder path. Only what the agent
   ran is scanned: the inputs of its tool calls in `transcript.jsonl`, not tool results. So an `ls` that happens to
   print `factory.sqlite` is not a breach. A plain `transcript.txt` (dry run, command backend) is scanned whole. A
-  hit voids the approach and journals "P8 breach: a maker reached the factory's controls."
+  hit voids the approach and journals "P8 breach: a maker reached the factory's controls." A red team works in
+  `runs/<order>/redteam/`, outside the checker's folder, because it opens its own files by their full paths. A hit in
+  its transcript voids its verdict, not the maker's work, and it is asked once more.
 - `/api/health` and `doctor` report `sandbox: available | missing`. The dashboard shows "Agents run without a
   sandbox" next to the mode badge when the maker is live and the sandbox is missing.
 - None of this is a full guarantee without the sandbox. README says so.
@@ -545,7 +572,10 @@ council record when the decision already has an `"id"`.
 `engine.tripwires(order_id, task_ids) -> {task: [text]}`. A dependency's tripwires go into its `inputs/<dep>.json`
 ("tripwires"), and the maker is told: if your result shows one has come true, say so in decision_needed.
 Council seats get real context, built by `prompts.council_context(...)`: the task card, the council rule, what the
-task has tried, its decisions, its spend, and what the maker reported.
+task has tried, its decisions, its spend, and what the maker reported. At the spend cap it also says what each of the
+four choices does; "the fallback" is the runner-up an earlier decision kept or, without one, the plainest known way.
+A maker's question may offer "park the order" as an option (for example because a tripwire came true). When the council
+takes it, the order parks as it does at the spend cap, and no agent is called with a decision that no agent can carry out.
 
 **C. What counts as a move (P6).** Only numbers, files, library blocks and signatures move. A changed `summary` or
 `notes` entry is stored but does not bump `result_version`. A number's `note` is kept in `<task>/notes` = `{name: note}`.
@@ -668,6 +698,8 @@ other again and again; with it, a block that still fits its box stays as it is. 
 (a rerun keeps a share of the work), and the dry run uses that number as the chance that an earlier result still holds.
 - `engine.last_post` gives the attempt whose folder holds the result (`state.post_attempt`); its `answer.json` holds the
   answer. Every posted file must still have the posted sha256. If anything is missing or different, the maker runs.
+- The test reads that answer whole. What it asked for, offered and found was handled when it was posted first, so the new
+  post leaves its requests, library blocks, tools and journal findings out.
 - The attempt has the role `recheck` and costs nothing, except for a red team where the oracle is judgment.
 - It is skipped when the council reopened the task to be made differently (V), and after the first try of a run.
 
@@ -682,8 +714,8 @@ is deciding, or the foundry step (only a rejection or a new signature does that)
 **W. The checker keeps its test.** When a test must change (a moved input, a new case, a decision, a problem), the checker
 starts with the earlier test in `tests/open/` and `tests/hidden/`, and with its canary. The prompt says to keep every part
 that is still right. So the work is always judged by the same ruler, and an update costs less than a new test. A checker
-that stopped before the end is a problem, even though its folder holds an earlier test. So is one that got a new
-decision or a new reason to reopen and left every file as it was, unless it says in `unchanged_because` why its test
+that stopped before the end is a problem, even though its folder holds an earlier test. So is one that got a new case, a
+new decision or a new reason to reopen and left every file as it was, unless it says in `unchanged_because` why its test
 already covers that. An open file that holds the canary or a sealed item is a problem too: makers read it.
 
 **X. A library block brings its files.** A block offered to the library lists its files (paths under `outputs/`). They are
@@ -708,14 +740,86 @@ no test, no sealed item and no process of the test. It costs 10 ms.
 - A test can still be wrong when it meets real work: it breaks a rule of `made.py`, or it ends without that last line.
   That is the test's fault (`TestOutcome.fault`), not the maker's. Its checker repairs it, once per try, and the same
   approaches are tested again. It is not a failed try, unless the repaired test is wrong again.
-- A link in `outputs/` that leads out of it fails the approach: it could point at a sealed file.
+- A link in `outputs/` that leads out of it fails the approach: it could point at a sealed file. So does a link that a
+  run leaves behind and that leads where only the test can look (the test's own folder, `/tmp`, `/proc`, `/dev`): the
+  program cannot follow it, but the test would, and take the hidden file for the program's work.
 - A hidden test's case reaches the makers, because a case that broke a try becomes a test. It is at most 300
   characters. If it holds a line of a hidden file, the canary or a sealed item, the makers read only "Hidden test: <file>
   failed."
 - `python tests/open/made.py` runs the open tests in a maker's own folder, on its `outputs/` and the draft of its answer
   in `result.json`. So a maker can check itself before it answers.
+- Every test reads a whole answer: the parts a maker left out or set to null are filled in as empty before it runs.
+
+**Z. What becomes a test, and what does not.** The blueprint says: the case that broke a try goes to the journal and
+becomes a test. That holds for what a test found: an open test, a hidden test, a red team, the foundry. It does not hold
+for a breach of P5 or P8, a maker that stopped, an answer that does not fit the schema, a post the engine refused, a red
+team without a verdict, a used-up spend cap, or a checker without a runnable test. A checker told to turn those into
+tests writes nonsense (seen in the first real trial: a test for forbidden words). Those tries count, the journal keeps
+them as findings, and only the next makers of the run read them, under "WHAT STOPPED EARLIER TRIES".
+`fail_try` gets the kind: `case`, `finding`, or `void` for a breach, which was journaled when it was found.
 
 ---------------------------------------------------------------------------------------------------
+
+### 5.6 What the audit against the blueprint added (round 7)
+
+A Sonnet auditor read every sentence of the website that says how the factory behaves, and looked for the code that does
+it. These rules close what was missing. The blueprint's words come first.
+
+- **"Only Orders is one page per order."** The Library, the Journal and the Tools belong to the factory. `place_order`
+  copies them from the earlier orders of the same sort (live or dry run, never mixed: a dry run's blocks are made up):
+  library blocks with their files and rung (not a lab task's own `task/number` entries, which belong to that order's
+  run), tools that were built or changed, and the journal's cases and findings. Each
+  copy says where it comes from in `"from"`. Tests, requests, decisions and sealed items are never copied.
+- **"Redo: The order changes."** `change_order(order_id, form)` writes a new version of the form. Every result lists the
+  order among its inputs (P6), so every posted task tests its earlier result again on the new order (U) and is made again
+  only if it fails. Not while the files are at the foundry, and not after the finish.
+- **"Redo: a block's real numbers leave the band the plan assumed."** An estimate may carry a `band`, the lowest and
+  highest value its maker's result can bear. A later number that names the estimate in `checks` and falls outside reopens
+  the task that made the estimate, with the reason (V). At most 3 times per estimate; after that the journal keeps it.
+- **"Redo: the process kit or a tool version changes."** A new version of a tool, or of a program or kit on this computer
+  (`machine.versions`, compared at every start), makes such a task (flow-check) stale. A ruler that the council changed
+  tests again everything it judged (A).
+- **"The council recommends tapeout, or names what has to change first."** The only council line without an "if", so this
+  council always sits: after predict-lock's test, before its post. The signer reads its decision. After "change something
+  first" it sits again: what it named calls it back when it posts (`engine.sit_again`), even if no number moved. From its fourth decision in an order
+  on it reopens nothing: the signer reads what it says and decides.
+- **"By the council's margin", "meets the council's bar".** Four tests (set-targets, pick-process, cost-schedule,
+  allow-round) measure against a number that only the council can set. The council decides it before the first test of
+  such a task is written; the checker writes it into the test, and nobody asks twice.
+- **"Keeps the strongest losing argument as a tripwire", "the runner-up stays alive as the fallback".** Seats often agree,
+  and then nothing had lost. So each seat also names the option it would fall back on (`second`) and the best argument
+  against its own choice (`against`). `runner_up` and `tripwire` come from the losing answers or, when there are none, from
+  those. When the council later chooses "the fallback", the next maker reads which runner-up that is.
+- **"Reads everyone else's numbers."** `inputs/all_numbers.json` lists the numbers of the tasks that are no input of this
+  one. They are for comparing only: nothing reruns when they move.
+- **"Each at the rung it was proven at and nothing higher."** A number claimed above its task's rung is kept at the task's
+  rung, and the event log says so. "Reference" is the PyTorch model itself, so only the reference tasks can claim it.
+- **"Every stage's spend cap."** cost-schedule posts `spend_cap_<stage>_usd`. A task may spend what is left of its own cap
+  and of its stage's. At either, the council decides; "more budget" raises both.
+- **"Every checksum the foundry holds equals the signed one."** With the manual foundry, a person pastes the checksums the
+  foundry shows. One that was not signed, or a layout file without one, refuses the acceptance. A foundry that shows none
+  is recorded as such.
+- **"The numbers are locked into the tapeout bundle."** The bundle holds `predictions.json`: the numbers of every signed
+  task whose files are not in it (predict-lock), at the signed version, under the bundle's manifest of checksums.
+- **The finish line.** Only a live order that a real foundry accepted is called a printable chip. A dry run says that no
+  chip was designed.
+
+### 5.7 What the second real trial added (round 8)
+
+- **One word for a rung.** The prompts showed the blueprint's badge, "guess (G)", and a checker tested for "G". No answer
+  can hold that: the schema takes only `guess`. Three tries and a council went to it. Prompts now show the word that
+  answers use, and the checker gets the list of the five.
+- **A draft is held to the same words.** `made.py` says so when the draft's rung or page is a word that no answer can
+  hold, and the trial run then never passes. So the maker, and the checker with its made-up answer, see such a test at once.
+- **A test that is itself wrong.** A maker says so in `decision_needed`, with the options "write the test again" and "keep
+  the test". The council decides (B), and only the checker changes the test (P5).
+- **Every number is whole.** Before a test runs, the factory fills in what a maker may leave out of a number: an empty
+  unit and note, and the task's own rung and page, as they will be stored.
+- **Another order than the example.** The cards name the example's numbers: 32 layers, 128,256 tokens, 50 µs per token.
+  For any other order the prompts say that its own numbers stand in their place. A task that this leaves nothing to do,
+  such as a sweep of layers that the model does not have, posts `nothing_to_do` = 1 with the reason, and the test checks
+  the reason.
+- **What a request may ask for:** §4.8. An input that is not posted yet is shown as being made by its task.
 
 ## 6. Agents (backends/, prompts.py, council.py)
 
@@ -750,18 +854,21 @@ no test, no sealed item and no process of the test. It costs 10 ms.
 `council_vote_prompt(question, options, answers_by_label, rankings)`.
 Each states: the order; the task card (id, name, stage, lane, flow step names, makes, test, rung text, oracle
 texts, tools, guess text when inputs are guessed, redo); the folder layout (§5.1); the rules (stay in the folder;
-never look for the hidden test; never change tests/ or tools/ rulers; write outputs under outputs/; ask for what is
-missing through `requests`; put undecidable choices in `decision_needed`); and the answer schema. Text from the
+never look for the hidden test; never change tests/ or tools/ rulers; write outputs under outputs/; ask for what the
+factory is missing through `requests`; put undecidable choices in `decision_needed`); and the answer schema. Text from the
 blueprint is quoted, not paraphrased.
 
 ### 6.3 Council (council.py) — blueprint `council`
 
 `Council(store, runs_dir).decide(order_id, task_id, question, options, context, seats: list[AgentConfig], settings)
--> dict`. Uses an odd number of seats (drop the last if even). 1) each seat answers alone (parallel threads);
+-> dict`. Uses an odd number of seats (drop the last if even). 1) each seat answers alone (parallel threads): its
+choice, its argument, the option it would fall back on (`second`) and the best argument against its own choice (`against`);
 2) answers get labels A, B, C… in a shuffled order and each seat ranks the others' answers without knowing who wrote
 them; 3) each seat votes. Decision = most votes; ties broken by total rank points (Borda) of the answers backing each
-choice. Tripwire = the best-ranked argument among the losing choices. Record:
-`{"question","options","answers":[{label,seat,choice,argument}],"rankings","votes","choice","argument","tripwire","reopen"}`
+choice. Tripwire = the best-ranked argument among the losing choices, or the best backer's `against` when nobody chose
+otherwise. Runner-up = the losing option with the most votes, or the best backer's `second` (§5.6). Record:
+`{"question","options","answers":[{label,seat,choice,argument,second,against}],"rankings","votes","choice","argument",
+"tripwire","runner_up","reopen"}`
 stored with `store.add_council`, returned with `"choice"`, `"argument"` (the winning side's best argument) and
 `"reopen"` (union of the winners' reopen lists).
 
@@ -792,6 +899,10 @@ A task's answer may list tools it built or changed. Accept only if the tool is i
 `runs/<order>/pages/tools/<name>/v<k>/`, tools entry new version, `status: "ready"`. Refused → event kind `error`
 `"{task} tried to change the ruler {tool}. Rulers change only by council vote."`
 
+**New tools.** A lab task that was asked for a tool may add one that the blueprint does not have, under a name no other
+task has taken. It is no ruler. It joins the tools of the lab task, which may change it later, and of the task that asked
+for it, so that task finds it in `tools/` at its next run.
+
 ### 7.3 Built-in tools (each a CLI: `python <file> --help`, JSON on stdout)
 
 Real, working wrappers (skip cleanly with a JSON error when the program is missing):
@@ -820,6 +931,7 @@ model_folder(model_id) -> Path           models/<id with / as __>
 find_model(form) -> str | None           form["model_path"] if it is a folder, else model_folder(form["model"]) if it exists
 sandbox_available() -> bool              bwrap and socat are found by which() and a sandbox starts inside a sandbox
 facts() -> dict                          {"python","packages","programs","pdks","cpus","memory_gb","sandbox"} for the prompts
+versions() -> dict[str, str]             the installed programs' versions and the kits' real paths and commits (§5.6)
 preflight(settings, form=None) -> list   [{"id","ok","name","why","fix"}]: is this machine ready for this order?
 test_needs(form=None) -> list[str]       the folders outside the system's own that a test and an agent's shell may read:
                                          lab Python, programs, process kits, the order's model (§5.5 K, R)
@@ -856,6 +968,7 @@ GET  /api/orders                          [{id,name,status,created_at,counts,tas
 POST /api/orders                          order form → {"id"}
 GET  /api/orders/{oid}                    order + counts + spent + settings
 POST /api/orders/{oid}/{start|pause|resume}
+PUT  /api/orders/{oid}/form               the changed order form → {"ok", "changed": [fields]}, or 400 / 409 with a sentence
 GET  /api/orders/{oid}/spec               engine.order_spec
 GET  /api/orders/{oid}/snapshot?after=N   engine.snapshot (events: the newest 200 after N)
 GET  /api/orders/{oid}/tasks              [{def, state}]
@@ -864,9 +977,10 @@ GET  /api/orders/{oid}/tasks/{tid}        {def, state, attempts, entries (author
 GET  /api/orders/{oid}/attempts/{aid}/transcript?tail=200   text
 GET  /api/orders/{oid}/pages/{page}?prefix=&versions=0       entries (hidden redacted)
 GET  /api/orders/{oid}/pages/{page}/history?key=K
-GET  /api/orders/{oid}/files/{path}       only under runs/<oid>/pages/ (no "..", no hidden tests)
+GET  /api/orders/{oid}/files/{path}       only under runs/<oid>/pages/ (no "..", no hidden tests). Agents made these
+                                           files, so a browser may show them but run nothing in them
 POST /api/orders/{oid}/sign/{tid}         {"signer","note"} → 200, or 409 {"detail": plain sentence}
-POST /api/orders/{oid}/foundry            {"accepted": bool, "report": str}
+POST /api/orders/{oid}/foundry            {"accepted": bool, "report": str, "checksums": str, "none_shown": bool}
 GET  /api/orders/{oid}/council
 GET  /api/loops
 /            → web/index.html (static /web)     /blueprint/ → parallel/index.html
@@ -886,8 +1000,11 @@ Missing fields default from the preset (`factory/presets.py`: ORDER1 = the bluep
 ### 8.3 CLI (`python -m factory …`)
 
 `serve [--host 127.0.0.1] [--port 8765] [--runs DIR]`, `order [--preset order1|pilot] [--live]`,
-`run ORDER [--auto-sign] [--timeout S]` (headless; loops until finished), `status ORDER`, `sign ORDER TASK --as NAME`,
-`foundry ORDER --accept|--reject --report TEXT`, `doctor` (health + P5 check + whether `claude -p` answers).
+`run ORDER [--auto-sign] [--yes] [--anyway] [--timeout S]` (headless; loops until finished), `status ORDER`,
+`show ORDER [TASK]` (results, numbers and files), `change ORDER --set FIELD=VALUE`, `sign ORDER TASK --as NAME`,
+`foundry ORDER --accept (--checksums FILE | --no-checksums) | --reject --report TEXT`, `doctor` (health + P5 check +
+whether `claude -p` answers). A live order starts from the command line only with `--yes`, and with a failed readiness
+check only with `--anyway` too. `--auto-sign` is for dry runs: two signatures belong to a person (P8).
 
 ---------------------------------------------------------------------------------------------------
 
@@ -899,11 +1016,15 @@ user is learning chip design, so every badge has a one-line explanation on hover
 
 ### 9.2 Screens (`web/index.html`, `web/app.js`, `web/app.css`)
 - **Top bar:** factory name, order picker, Start/Pause, counts (done · active · ready · blocked · needs a person),
-  mode badge (Dry run / Live: Claude Code), P5 warning badge when the checker shares the maker's family,
-  a "Needs you" button when a signature or foundry answer waits.
-- **Overview:** order card (model, targets, status, spent), four stage progress bars (tasks done / total per stage),
-  the ten loops with their current task and step, the "needs a person" panel with Sign buttons (confirm dialog that
-  names what is being signed), the latest events, a finish banner with `meta.finished`.
+  mode badge (Dry run / Live: Claude Code), for a live order a P5 warning badge when the checker shares the maker's
+  family or every council seat comes from one family, a "Needs you" button when a signature or foundry answer waits.
+- **Overview:** order card (model, targets, status, spent, "Change the order"), four stage progress bars (tasks done /
+  total per stage, and for a live order what the stage spent of its cap), the ten loops with their current task and step
+  in the blueprint's words, a "redo" chip on a task that posted before, the "needs a person" panel with Sign buttons (the
+  confirm dialog names what is being signed, with every number, file and council decision it covers) and the foundry's
+  answer in three steps with its checksums, the latest events, a finish banner with `finish_text`. The download of the
+  signed files is offered for live orders only. The Start box of a live order lists what is ready on this computer, the
+  loops, the approaches and the spend limits.
 - **Work graph:** an iframe of `/live/graph.html?order=<id>` (§9.3).
 - **Tasks:** a table (id, name, stage, status, step, tries, rung, spent/cap) with filters; clicking a row opens a
   drawer: the task card from the blueprint, the live loop step on a strip (locked → … → unlock), attempts with
@@ -911,7 +1032,7 @@ user is learning chip design, so every badge has a one-line explanation on hover
   "sealed"), journal cases, council records.
 - **Pages:** six sub-tabs; a table of entries (key, version, value preview, rung, author, time) with a search box and
   a history view per key.
-- **Council:** decisions with answers, blind rankings, votes and the tripwire.
+- **Council:** decisions with answers, blind rankings, votes, the tripwire and the runner-up.
 - **Settings:** mode presets (Dry run / Live), pool size, approaches, max tries, spend cap, maker / checker / council
   backends and models, foundry adapter; a health checklist (ngspice, KLayout, Magic, Netgen, Claude Code, Gemini,
   process kits).
@@ -948,7 +1069,7 @@ Acceptance (the Sonnet checker verifies these):
 1. The 65 blueprint tasks load from data.json; `Graph.step` equals `data_derived.json`; 13 steps; ranking matches graph.js.
 2. A fresh order: the 7 tasks with no needs are ready, everything else blocked; nothing is active until loops run.
 3. A dry-run order run headlessly with `--auto-sign` finishes all tasks (dynamic lab tasks included) and ends with
-   `meta.finished`; at least one failed try went to the journal and became a test; at least one stale rerun happened.
+   its `finish_text`, which claims no chip (§5.6); at least one failed try went to the journal and became a test; at least one stale rerun happened.
 4. Leases: a killed loop's lease runs out and another loop finishes the task.
 5. P5: makers never receive hidden tests (folders and prompts checked); a planted canary voids an attempt; a ruler
    whose file changed fails the test.

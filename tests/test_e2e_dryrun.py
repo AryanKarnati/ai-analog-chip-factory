@@ -68,7 +68,8 @@ def test_whole_order_finishes_with_dryrun_backends(tmp_path):
             assert st.status is Status.DONE and not st.stale, f"{tid} is {st.status.value}"
         events = store.events(oid, after_id=0, limit=10**6)
         finishes = [e for e in events if e.kind == "finish"]
-        assert finishes and finishes[-1].message == bp.raw["meta"]["finished"]
+        assert finishes and finishes[-1].message == snap["finish_text"] == eng.finish_text(oid)
+        assert finishes[-1].message.startswith("Dry run finished"), "a dry run must not claim a printable chip"
         assert any(e.kind == "fail" for e in events)
         assert any(e.kind == "stale" for e in events)
         assert store.entries(oid, "journal"), "the journal page is empty"
@@ -87,6 +88,12 @@ def test_whole_order_finishes_with_dryrun_backends(tmp_path):
                      if "/decision/" in e.key]
         reruns = [p for p in folders if (p / "previous").is_dir()]
         assert decisions or reruns, "no council decision and no rerun happened"
+
+        blocks = sorted(e.key for e in store.entries(oid, "library") if "/" not in e.key)
+        second = eng.place_order({"model": "tiny test model", "name": "The next one"})
+        assert blocks and sorted(e.key for e in store.entries(second, "library")) == blocks, \
+            "the next order starts with the blocks of this one"
+        assert eng.claim(second, "loop-00") is not None
         assert any("RERUN" in (p / "TASK.md").read_text(encoding="utf-8") for p in folders), \
             "no maker prompt has a RERUN section"
     finally:

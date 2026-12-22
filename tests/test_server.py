@@ -484,3 +484,148 @@ def test_allowed_hosts_are_added_to_this_computers_names(runs_dir):
         assert c.get("/api/health", headers={"Host": "factory.local:8765"}).status_code == 200
         assert c.get("/api/health", headers={"Host": "127.0.0.1:8765"}).status_code == 200
         assert c.get("/api/health", headers={"Host": "other.local:8765"}).status_code == 403
+
+
+def test_posted_pages_and_images_are_data_that_a_browser_never_runs(client, oid, runs_dir):
+    """What agents made: every answer of the files route has nosniff and a sandbox policy, and a page or an image
+    that a browser would run is sent as a download (round 6)."""
+    folder = runs_dir / oid / "pages" / "trace-ops" / "abc"
+    folder.mkdir(parents=True)
+    (folder / "page.html").write_text("<script>document.querySelector('button').click()</script>")
+    (folder / "x.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>")
+    (folder / "result.txt").write_text("a result")
+    policy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:"
+
+    for name in ("page.html", "x.svg"):
+        r = client.get(f"/api/orders/{oid}/files/trace-ops/abc/{name}")
+        assert r.status_code == 200
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["content-security-policy"] == policy
+        assert r.headers["content-disposition"].startswith("attachment")
+    plain = client.get(f"/api/orders/{oid}/files/trace-ops/abc/result.txt")
+    assert plain.headers["x-content-type-options"] == "nosniff"
+    assert plain.headers["content-security-policy"] == policy
+    assert "content-disposition" not in plain.headers
+    missing = client.get(f"/api/orders/{oid}/files/trace-ops/abc/none.html")
+    assert missing.status_code == 404
+    assert missing.headers["content-security-policy"] == policy
+    gone = client.get("/api/orders/order-99/files/x.html")
+    assert gone.status_code == 404 and gone.headers["x-content-type-options"] == "nosniff"
+
+
+def test_change_the_order_answers_the_changed_fields(client, oid):
+    r = client.put(f"/api/orders/{oid}/form", json={"preset": "pilot", "name": "Test order",
+                                                    "targets": {"tokens_per_s": 5000}})
+    assert r.status_code == 200, r.text
+    assert r.json()["ok"] is True and "targets.tokens_per_s" in r.json()["changed"]
+    again = client.put(f"/api/orders/{oid}/form", json={"preset": "pilot", "name": "Test order",
+                                                        "targets": {"tokens_per_s": 5000}})
+    assert again.json() == {"ok": True, "changed": []}
+
+
+def test_change_the_order_with_a_bad_form_is_400_and_an_engine_refusal_409(app, client, oid, monkeypatch):
+    bad = client.put(f"/api/orders/{oid}/form", json={"preset": "nope"})
+    assert bad.status_code == 400 and "nope" in bad.json()["detail"]
+
+    def refuse(order_id, form):
+        raise ValueError("This order is finished. Place a new one.")
+    monkeypatch.setattr(app.state.engine, "change_order", refuse)
+    r = client.put(f"/api/orders/{oid}/form", json={"preset": "pilot", "name": "Test order"})
+    assert r.status_code == 409 and r.json()["detail"] == "This order is finished. Place a new one."
+
+
+def test_foundry_answer_carries_checksums_and_none_shown_to_the_engine(app, client, oid, monkeypatch):
+    from factory.contracts import FOUNDRY_LEASE, Status
+
+    seen = {}
+    waiting = type("S", (), {"task_id": "finish-gdsii", "status": Status.ACTIVE, "lease": FOUNDRY_LEASE})()
+    monkeypatch.setattr(app.state.store, "list_states", lambda order_id: [waiting])
+
+    def record(order_id, task_id, accepted, report, checksums=None, none_shown=False):
+        seen.update(accepted=accepted, report=report, checksums=checksums, none_shown=none_shown)
+    monkeypatch.setattr(app.state.engine, "foundry_result", record)
+    body = {"accepted": True, "report": "Accepted.", "checksums": "ab12\ncd34", "none_shown": False}
+    assert client.post(f"/api/orders/{oid}/foundry", json=body).status_code == 200
+    assert seen == {"accepted": True, "report": "Accepted.", "checksums": "ab12\ncd34", "none_shown": False}
+
+
+def test_foundry_answer_with_a_bad_checksum_or_flag_is_422(client, oid):
+    for body in ({"accepted": True, "checksums": 5}, {"accepted": True, "none_shown": "yes"}):
+        r = client.post(f"/api/orders/{oid}/foundry", json=body)
+        assert r.status_code == 422, body
+
+
+def test_a_foundry_answer_the_engine_refuses_is_409_with_its_sentence(app, client, oid, monkeypatch):
+    from factory.contracts import FOUNDRY_LEASE, Status
+
+    waiting = type("S", (), {"task_id": "finish-gdsii", "status": Status.ACTIVE, "lease": FOUNDRY_LEASE})()
+    monkeypatch.setattr(app.state.store, "list_states", lambda order_id: [waiting])
+
+    def refuse(*args, **kwargs):
+        raise ValueError("The checksums do not match the signed files.")
+    monkeypatch.setattr(app.state.engine, "foundry_result", refuse)
+    r = client.post(f"/api/orders/{oid}/foundry", json={"accepted": True, "checksums": "ab12"})
+    assert r.status_code == 409 and r.json()["detail"] == "The checksums do not match the signed files."
+
+
+def test_starting_an_order_checks_this_computer_once_and_a_failure_never_stops_it(app, client, oid, monkeypatch):
+    import threading
+    import time
+
+    from factory import machine
+
+    monkeypatch.setattr(machine, "versions", lambda: {"ngspice": "42"})
+    seen, ran = [], threading.Event()
+
+    def check(order_id, versions):
+        seen.append((order_id, versions))
+        ran.set()
+    monkeypatch.setattr(app.state.engine, "check_machine", check)
+    assert client.post(f"/api/orders/{oid}/pause").status_code == 200
+    assert client.post(f"/api/orders/{oid}/start").status_code == 200
+    assert ran.wait(5) and seen == [(oid, {"ngspice": "42"})]
+
+    ran.clear()
+    assert client.post(f"/api/orders/{oid}/resume").status_code == 200      # already running: nothing starts
+    time.sleep(0.2)
+    assert len(seen) == 1
+
+    def broken(order_id, versions):
+        ran.set()
+        raise RuntimeError("the tools could not be read")
+    monkeypatch.setattr(app.state.engine, "check_machine", broken)
+    assert client.post(f"/api/orders/{oid}/pause").status_code == 200
+    ran.clear()
+    r = client.post(f"/api/orders/{oid}/start")
+    assert r.status_code == 200 and r.json()["status"] == "running"
+    assert ran.wait(5)
+
+
+def test_settings_count_the_families_of_the_council(client):
+    assert client.get("/api/settings").json()["council_families"] == 3
+    body = {"council": [{"type": "dryrun", "family": "x"}, {"type": "dryrun", "family": "x"}]}
+    assert client.put("/api/settings", json=body).json()["council_families"] == 1
+
+
+def test_the_snapshot_says_how_it_finished_and_what_each_stage_spent(client, oid):
+    snap = client.get(f"/api/orders/{oid}/snapshot").json()
+    assert snap["finish_text"] is None and snap["live"] is False
+    assert set(next(iter(snap["stages"].values()))) == {"spent", "cap"}
+
+
+def test_a_restarted_server_checks_this_computer_for_running_orders_only(runs_dir, monkeypatch):
+    import threading
+
+    from factory import machine
+    from factory.engine import Engine
+
+    with TestClient(create_app(runs_dir, start_loops=False)) as c:
+        running, waiting = (c.post("/api/orders", json={"preset": "pilot", "name": n}).json()["id"] for n in "ab")
+        assert c.post(f"/api/orders/{running}/start").status_code == 200
+        c.post(f"/api/orders/{waiting}/pause")
+    seen, ran = [], threading.Event()
+    monkeypatch.setattr(machine, "versions", lambda: {"ngspice": "43"})
+    monkeypatch.setattr(Engine, "check_machine", lambda self, oid, versions: (seen.append(oid), ran.set()))
+    with TestClient(create_app(runs_dir, start_loops=False)):
+        assert ran.wait(5)
+    assert seen == [running]

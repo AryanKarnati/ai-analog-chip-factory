@@ -210,7 +210,8 @@ def test_dryrun_checker_writes_both_test_files(tmp_path):
     call = _call(tmp_path / "checker", role="checker", try_n=2)
     res = backend.run(call)
     assert res.ok
-    assert set(res.data) >= {"open_description", "hidden_description", "requests"}
+    assert set(res.data) >= {"open_description", "hidden_description"}
+    assert "requests" not in res.data, "a checker files no requests (round 6)"
     assert (tmp_path / "checker" / "tests" / "open" / "test_open.py").exists()
     assert (tmp_path / "checker" / "tests" / "hidden" / "test_hidden.py").exists()
 
@@ -659,13 +660,22 @@ def test_claude_code_on_event_raising_does_not_leave_the_process_running(tmp_pat
 def test_claude_code_cancel_stops_the_process_quickly(tmp_path, fake_claude, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
     cancel = threading.Event()
-    threading.Timer(0.5, cancel.set).start()
+    at = []
+
+    def cancel_once_it_runs():
+        while not at and time.monotonic() < give_up:       # on a busy computer the program starts late
+            if fake_claude.exists() and fake_claude.read_text().endswith("\n"):
+                at.append(time.monotonic())
+            time.sleep(0.05)
+        cancel.set()
     call = _cc_call(tmp_path / "cancel", timeout_s=30)
     call.cancel = cancel
     backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
-    t0 = time.monotonic()
+    give_up = time.monotonic() + 20
+    threading.Thread(target=cancel_once_it_runs, daemon=True).start()
     res = backend.run(call)
-    elapsed = time.monotonic() - t0
+    assert at, "the fake program never started"
+    elapsed = time.monotonic() - at[0]
     assert elapsed < 2.5, elapsed
     assert res.ok is False
     assert res.error == "cancelled: the lease was lost"

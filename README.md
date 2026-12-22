@@ -48,10 +48,40 @@ Run an order without the dashboard:
 
 ```sh
 .venv/bin/python -m factory order --preset order1          # prints order-1
-.venv/bin/python -m factory run order-1 --auto-sign        # runs to the finish line in the terminal
+.venv/bin/python -m factory run order-1 --auto-sign        # dry run only: runs to the finish line in the terminal
 .venv/bin/python -m factory status order-1
 .venv/bin/python -m factory doctor                         # which tools and process kits were found
 ```
+
+## Read a result
+
+Click a task on the **Tasks** tab, or a loop's task on **Overview**. Its record opens beside the list: what it made (the
+summary), its numbers with the rung each was checked at, its files, its tests and its journal. The numbers and files
+are also on the **Pages** tab, and clicking an entry's key shows every version of it.
+
+On the command line:
+
+```sh
+.venv/bin/python -m factory show order-1          # the done tasks and their summaries
+.venv/bin/python -m factory show order-1 TASK     # one task: its summary, numbers, and its files with full paths
+```
+
+A task's files lie in `runs/<order>/pages/`, in the folder its maker used.
+
+## Change an order
+
+Press **Change the order** on the Overview, or run:
+
+```sh
+.venv/bin/python -m factory change order-1 --set targets.tokens_per_s=10000 --set budget_usd=5000
+```
+
+Every task reads the change again. A result that still passes its test on the new order is kept, and the others are
+made again. A finished order cannot be changed: place a new one.
+
+A new order starts with the library, the tools and the journal of the earlier orders of its sort: the blocks that
+passed, the tools the makers built, and the cases that broke a try. Tests, requests and decisions do not come along.
+Live orders see only what earlier live orders made, never what a dry run made.
 
 ## Live mode: real AI agents
 
@@ -68,7 +98,8 @@ run `ngspice`, `klayout` and Python there.
 ```
 
 **2. Place a live order.** In **Settings**, press **Use live**, then place a **Pilot** order. It waits until you press
-**Start**. The start box lists what is ready on this computer and what the order may spend.
+**Start**. The start box lists what is ready on this computer and what the order may spend. On the command line,
+`run order-1 --yes` starts it. It stops first when a check is not ready, unless you add `--anyway`.
 
 What to know before you press Start:
 
@@ -105,6 +136,36 @@ What to know before you press Start:
 
   The open process kits (SKY130, IHP SG13G2) suit a pilot order. The software runs the blueprint faithfully; whether
   the agents can finish every task of a real 8-billion-weight chip is what a real order will show.
+
+## Finish a live order
+
+A live order ends when the foundry accepts its files. Two signatures belong to a person, and no agent can give them
+(rule P8):
+
+1. **Process-kit access**: the foundry agreements and tool licences. It comes early.
+2. **Tapeout**: the locked predictions and the GDSII files they cover. It commits the mask money.
+
+Each signature shows what it covers, with the version of every task it reads. If a task is posted again while you
+read, the signature is refused, so you always sign what you read.
+
+With the manual foundry, the Overview's **Needs a person** card lists three steps:
+
+1. Download the files.
+2. Upload them to the foundry or the shuttle yourself: the factory sends nothing.
+3. Record the answer: accepted or rejected, a report, and the checksums the foundry shows, one per file (or tick
+   **The foundry shows no checksums**). The factory compares the checksums with the files it signed, and refuses an
+   answer that does not match.
+
+On the command line:
+
+```sh
+.venv/bin/python -m factory sign order-1 TASK --as "Your name"
+.venv/bin/python -m factory foundry order-1 --accept --checksums sums.txt
+.venv/bin/python -m factory foundry order-1 --accept --no-checksums
+.venv/bin/python -m factory foundry order-1 --reject --report "Die 1 is open"
+```
+
+`--auto-sign` works only for a dry run. A person signs a live order.
 
 ## How the blueprint maps to the code
 

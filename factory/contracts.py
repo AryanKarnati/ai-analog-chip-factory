@@ -321,6 +321,9 @@ MAKER_SCHEMA: dict = {
                 "rung": {"type": "string", "enum": list(RUNGS)},
                 "page": {"type": "string", "enum": list(PAGES), "description": "default 'orders'; must be one of the task's writes"},
                 "checks": {"type": "string", "description": "Key of an earlier estimate this number measures again at a higher rung, e.g. 'pick-plan/mvm_energy_pj'."},
+                "band": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+                         "description": "For an estimate that a later task will measure: the lowest and the highest value "
+                         "your result can bear. A measured value outside it runs your task again."},
                 "note": {"type": "string"}}}},
         "artifacts": {"type": "array", "items": _STR, "description": "Files under outputs/ to keep on the pages."},
         "library": {"type": "array", "description": "Blocks offered to the library.", "items": {
@@ -329,7 +332,10 @@ MAKER_SCHEMA: dict = {
                            "files": {"type": "array", "items": _STR, "description": "the block's files under outputs/"}}}},
         "requests": {"type": "array", "description": "What the factory is missing: each becomes a lab task.", "items": {
             "type": "object", "additionalProperties": False, "required": ["kind", "title", "detail"],
-            "properties": {"kind": {"type": "string", "enum": ["block", "tool", "answer", "test"]}, "title": _STR, "detail": _STR}}},
+            "properties": {"kind": {"type": "string", "enum": ["block", "tool", "answer", "test"]}, "title": _STR, "detail": _STR,
+                           "made_by": {"type": "string", "description": "The id of the task of this order that makes it "
+                                       "already, when one does. Then no lab task starts, and your task runs again when "
+                                       "that one posts."}}}},
         "tools": {"type": "array", "description": "Tools this task built or changed (never a ruler).", "items": {
             "type": "object", "additionalProperties": False, "required": ["name", "file", "description"],
             "properties": {"name": _STR, "file": _STR, "description": _STR}}},
@@ -352,11 +358,10 @@ CANARY = "FACTORY-CANARY-"       # every hidden test carries this and a random p
 TESTWRITER_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["open_description", "hidden_description", "requests"],
+    "required": ["open_description", "hidden_description"],
     "properties": {
         "open_description": {"type": "string", "description": "What the open part checks, in plain words."},
         "hidden_description": {"type": "string", "description": "What the hidden part checks, without revealing its cases."},
-        "requests": MAKER_SCHEMA["properties"]["requests"],
         "unchanged_because": {"type": "string", "description": "Only when you left every file of your earlier test as it "
                               "was: why it already covers what is new."},
         "rulers": {"type": "array", "description": "Rulers marked missing that this test needs and you wrote.", "items": {
@@ -378,8 +383,12 @@ VERDICT_SCHEMA: dict = {
 }
 
 COUNCIL_ANSWER_SCHEMA: dict = {
-    "type": "object", "additionalProperties": False, "required": ["choice", "argument"],
-    "properties": {"choice": _STR, "argument": _STR},
+    "type": "object", "additionalProperties": False, "required": ["choice", "argument", "second", "against"],
+    "properties": {"choice": _STR, "argument": _STR,
+                   "second": {"type": "string", "description": "The option to fall back on if your choice fails, copied "
+                              "word for word. Empty when there is none."},
+                   "against": {"type": "string", "description": "The strongest argument against your own choice, in a "
+                               "sentence or two."}},
 }
 COUNCIL_RANK_SCHEMA: dict = {
     "type": "object", "additionalProperties": False, "required": ["ranking"],
@@ -480,9 +489,10 @@ LIVE_PRESET: dict = {
 # Names a maker may give its numbers: no slashes, so a number can never land on a key the engine or checker owns.
 NAME_RE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"
 RESERVED_NAMES = frozenset({"summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools",
-                            "notes", "decision", "sealed"})
+                            "notes", "decision", "sealed", "bands"})
 SANDBOX_MODES = ("auto", "required", "off")
-MAX_COUNCILS_PER_RUN = 3   # a task sent to the council this often in one run parks the order for a person
+MAX_COUNCILS_PER_RUN = 3   # a task sent to the council this often in one run parks the order for a person; a lab task
+                           # that a request made is let go instead (DESIGN §4.8)
 WEB_TOOLS = frozenset({"search-papers", "cost-model"})   # a task with one of these tools must cite sources: it gets the web
 RULER_OPTIONS = ("keep the ruler", "accept the change")  # the council's choices when a maker wants a ruler changed
 

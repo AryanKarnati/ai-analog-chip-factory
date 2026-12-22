@@ -44,8 +44,11 @@ def test_order_create_get_update(store):
     o = store.get_order("o1")
     assert (o["status"], o["note"], o["settings"], o["finished_at"]) == ("paused", "waiting", {"pool_size": 5}, 123.5)
 
+    store.update_order("o1", name="Renamed", form={"spec": 2})     # a person changes the order (DESIGN 5.5 D)
+    o = store.get_order("o1")
+    assert (o["name"], o["form"]) == ("Renamed", {"spec": 2})
     with pytest.raises(ValueError):
-        store.update_order("o1", name="nope")
+        store.update_order("o1", id="nope")
     with pytest.raises(KeyError):
         store.update_order("missing", note="x")
 

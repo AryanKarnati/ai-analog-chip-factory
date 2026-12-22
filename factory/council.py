@@ -3,7 +3,10 @@
 Step 1: every seat answers alone (parallel). Step 2: answers get labels A, B, C... in a shuffled order and each seat
 ranks the OTHER seats' answers without knowing who wrote them. Step 3: every seat votes.
 Decision: most votes; ties go to the choice whose backing answers have the most Borda points; then option order.
-Argument: the best-ranked answer backing the winner. Tripwire: the best-ranked answer backing a losing choice.
+Argument: the best-ranked answer backing the winner. Tripwire: the best-ranked answer backing a losing choice; when no
+answer backs a losing choice, the "against" of the best-ranked answer backing the winner that has one (round 7).
+Runner-up: the losing option with the most votes, then the most points, then the first in the list; when no option
+lost a vote or an answer, the "second" of the best-ranked answer backing the winner (round 7).
 
 Quorum (DESIGN.md §5.0): only seats whose call returned ok with a valid answer count. A seat whose answer failed or
 names no option is recorded with "failed": true and takes no part in ranking, voting, Borda points or the tripwire.
@@ -57,6 +60,17 @@ def _pick_option(choice: str, options: list[str]) -> str | None:
     if inside:
         return inside[0]
     return None
+
+
+def _second(raw, options: list[str], choice: str) -> str:
+    """The option a seat would fall back on: one of the options and never its own choice. "" when there is none."""
+    option = _pick_option(str(raw or ""), options)
+    return "" if option is None or option == choice else option
+
+
+def _best(answers: list[dict], points: dict[str, int]) -> dict | None:
+    """The best-ranked answer of a list, by Borda points, or None when the list is empty."""
+    return max(answers, key=lambda a: points[a["label"]], default=None)
 
 
 def _cost(result) -> float:
@@ -135,8 +149,10 @@ class Council:
             if _usable(res):
                 choice = _pick_option(str(res.data.get("choice") or ""), options)
             if choice is None:
-                return {"choice": None, "argument": NO_ANSWER, "failed": True}, cost, res
-            return {"choice": choice, "argument": str(res.data.get("argument") or ""), "failed": False}, cost, res
+                return {"choice": None, "argument": NO_ANSWER, "second": "", "against": "", "failed": True}, cost, res
+            return {"choice": choice, "argument": str(res.data.get("argument") or ""),
+                    "second": _second(res.data.get("second"), options, choice),
+                    "against": str(res.data.get("against") or "").strip(), "failed": False}, cost, res
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
             answered = list(pool.map(answer_seat, range(n_seats)))
@@ -168,7 +184,8 @@ class Council:
             seat = seat_of_label[lab]
             a = answers_by_seat[seat]
             answers.append({"label": lab, "seat": seat + 1, "family": seats[seat].family,
-                            "choice": a["choice"], "argument": a["argument"], "failed": a["failed"]})
+                            "choice": a["choice"], "argument": a["argument"], "second": a["second"],
+                            "against": a["against"], "failed": a["failed"]})
         valid = [a for a in answers if not a["failed"]]
         valid_labels = [a["label"] for a in valid]
         shown = {a["label"]: {"choice": a["choice"], "argument": a["argument"]} for a in valid}
@@ -179,7 +196,7 @@ class Council:
         def no_quorum() -> dict:
             record = {
                 "question": question, "options": options, "answers": answers, "rankings": rankings,
-                "votes": votes, "choice": None, "argument": NO_QUORUM, "tripwire": "", "reopen": [],
+                "votes": votes, "choice": None, "argument": NO_QUORUM, "tripwire": "", "runner_up": "", "reopen": [],
                 "cost_usd": cost_usd,
             }
             return self._finish(order_id, task_id, record)
@@ -275,15 +292,22 @@ class Council:
             backing_points[a["choice"]] += points[a["label"]]
         winner = max(options, key=lambda o: (vote_count[o], backing_points[o], -options.index(o)))
 
-        def best_argument(choice_filter: Callable[[str], bool]) -> str:
-            candidates = [a for a in valid if choice_filter(a["choice"])]
-            if not candidates:
-                return ""
-            best = max(candidates, key=lambda a: points[a["label"]])
-            return best["argument"]
-
-        argument = best_argument(lambda c: c == winner)
-        tripwire = best_argument(lambda c: c != winner)
+        backers = [a for a in valid if a["choice"] == winner]
+        losing = [a for a in valid if a["choice"] != winner]
+        best_backer = _best(backers, points)
+        argument = best_backer["argument"] if best_backer else ""
+        if losing:
+            tripwire = _best(losing, points)["argument"]
+        else:                            # no answer backs a losing choice: the strongest objection to the winner
+            objected = [a for a in backers if a["against"]]
+            tripwire = _best(objected, points)["against"] if objected else ""
+        # the runner-up: the losing option the seats backed most, or what the best backer would fall back on
+        lost = [o for o in options if o != winner and (vote_count[o] or any(a["choice"] == o for a in valid))]
+        if lost:
+            runner_up = max(lost, key=lambda o: (vote_count[o], backing_points[o], -options.index(o)))
+        else:
+            second = best_backer["second"] if best_backer else ""
+            runner_up = second if second in options and second != winner else ""
         reopen: list[str] = []
         for v in votes:
             if v["choice"] == winner:
@@ -300,6 +324,7 @@ class Council:
             "choice": winner,
             "argument": argument,
             "tripwire": tripwire,
+            "runner_up": runner_up,
             "reopen": reopen,
             "cost_usd": cost_usd,
         }

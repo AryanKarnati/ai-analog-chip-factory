@@ -7,10 +7,10 @@ from pathlib import Path
 import pytest
 
 from factory.__main__ import main
+from factory.blueprint import Blueprint
 from factory.contracts import Settings
+from factory.engine import Engine
 from factory.store import Store
-
-TASKLOOP = Path(__file__).resolve().parent.parent / "factory" / "taskloop.py"
 
 
 def test_no_command_prints_help_and_fails(capsys):
@@ -98,15 +98,6 @@ def test_doctor_without_ping(runs_dir, capsys):
     assert "P5" in out
 
 
-@pytest.mark.skipif(TASKLOOP.exists(), reason="factory/taskloop.py exists, so run really runs")
-def test_run_says_so_when_there_is_no_task_loop(runs_dir, capsys):
-    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
-    capsys.readouterr()
-    assert main(["run", "order-1", "--timeout", "5", "--runs", str(runs_dir)]) == 1
-    assert "task loop" in capsys.readouterr().err
-
-
-@pytest.mark.skipif(not TASKLOOP.exists(), reason="factory/taskloop.py is not written yet")
 def test_run_auto_sign_finishes_a_dryrun_order(runs_dir, capsys):
     store = Store(runs_dir / "factory.sqlite")
     store.put_settings(Settings(dryrun_speed=0.001, approaches=1).to_dict())
@@ -290,7 +281,7 @@ def test_run_prints_a_hold_once(runs_dir, capsys, monkeypatch):
               "hold": {"reason": "The usage limit is reached.", "until": 1}},
              {"events": [], "finished": False, "waiting": [],
               "hold": {"reason": "The usage limit is reached.", "until": 1}},
-             {"events": [], "finished": True, "waiting": []}]
+             {"events": [], "finished": True, "waiting": [], "finish_text": "Finished."}]
     monkeypatch.setattr("factory.engine.Engine.snapshot", lambda self, oid, after_event=0: snaps.pop(0))
     assert main(["order", "--preset", "pilot", "--runs", str(runs_dir)]) == 0
     capsys.readouterr()
@@ -321,12 +312,21 @@ def test_run_of_a_live_order_prints_what_is_not_ready(runs_dir, capsys, monkeypa
     monkeypatch.setattr(loops, "LoopPool", Idle)
     monkeypatch.setattr(loops, "Supervisor", Idle)
     monkeypatch.setattr("factory.engine.Engine.snapshot",
-                        lambda self, oid, after_event=0: {"events": [], "finished": True, "waiting": []})
+                        lambda self, oid, after_event=0: {"events": [], "finished": True, "waiting": [],
+                                                          "finish_text": "Finished."})
     assert main(["order", "--preset", "pilot", "--live", "--runs", str(runs_dir)]) == 0
     capsys.readouterr()
-    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 0
-    out = capsys.readouterr().out
-    assert "Not ready: Checker from another family." in out
+    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 1      # no --yes: nothing starts
+    out = capsys.readouterr()
+    assert "Not ready: Checker from another family." in out.out
+    assert "Loops working at once: 3. Approaches each try makes: 1." in out.out
+    assert "Each task run may spend $5.00. The whole order may spend $50.00." in out.out
+    assert "The blueprint's factory runs 10 loops with several approaches at once." in out.out
+    assert "--anyway" in out.err                                          # a check is not ready
+    assert main(["run", "order-1", "--yes", "--runs", str(runs_dir)]) == 1   # --yes alone does not start it
+    assert "--anyway" in capsys.readouterr().err
+    assert main(["run", "order-1", "--yes", "--anyway", "--runs", str(runs_dir)]) == 0
+    assert "Finished." in capsys.readouterr().out
 
 
 def test_setup_defaults_to_sandbox_and_lab(monkeypatch):
@@ -349,3 +349,169 @@ def test_presets_model_path_and_give_up_string(tmp_path):
     assert f["give_up_first"] == ["tokens/s", "notes"]
     with pytest.raises(ValueError, match="There is no folder at"):
         presets.order_form({"preset": "pilot", "model_path": str(tmp_path / "missing")})
+
+
+def _fake_loops(monkeypatch, snapshot):
+    """The loop pool and supervisor do nothing, and the order's snapshot is `snapshot` (a dict or a function)."""
+    fake = types.ModuleType("factory.taskloop")
+    fake.TaskLoop = lambda engine, tools, root: object()
+    monkeypatch.setitem(sys.modules, "factory.taskloop", fake)
+
+    class Idle:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+        def stop(self, timeout=None):
+            pass
+
+    import factory.loops as loops
+    monkeypatch.setattr(loops, "LoopPool", Idle)
+    monkeypatch.setattr(loops, "Supervisor", Idle)
+    monkeypatch.setattr("factory.engine.Engine.snapshot", lambda self, oid, after_event=0: snapshot)
+
+
+def test_run_of_a_live_order_with_auto_sign_is_refused(runs_dir, capsys):
+    main(["order", "--preset", "pilot", "--live", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    assert main(["run", "order-1", "--auto-sign", "--yes", "--runs", str(runs_dir)]) == 1
+    assert "A person signs a live order: python -m factory sign order-1 TASK --as NAME" in capsys.readouterr().err
+
+
+def test_run_prints_the_finish_text_at_the_end(runs_dir, capsys, monkeypatch):
+    _fake_loops(monkeypatch, {"events": [], "finished": True, "waiting": [],
+                              "finish_text": "The foundry accepted the files. Nothing more is made."})
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 0
+    assert capsys.readouterr().out.rstrip().endswith("The foundry accepted the files. Nothing more is made.")
+
+
+def test_run_checks_this_computer_once_when_a_paused_order_starts(runs_dir, capsys, monkeypatch):
+    from factory import machine
+
+    calls = []
+    monkeypatch.setattr(Engine, "check_machine", lambda self, oid, versions: calls.append((oid, versions)) or [])
+    monkeypatch.setattr(machine, "versions", lambda: {"ngspice": "42"})
+    _fake_loops(monkeypatch, {"events": [], "finished": True, "waiting": [], "finish_text": "Finished."})
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    store = Store(runs_dir / "factory.sqlite")
+    Engine(store, Blueprint.load(), runs_dir).set_order_status("order-1", "paused")
+    store.close()
+    capsys.readouterr()
+    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 0
+    assert calls == [("order-1", {"ngspice": "42"})]
+
+
+def test_a_failing_machine_check_never_stops_the_run(runs_dir, capsys, monkeypatch):
+    def broken(self, oid, versions):
+        raise RuntimeError("the tools could not be read")
+    monkeypatch.setattr(Engine, "check_machine", broken)
+    _fake_loops(monkeypatch, {"events": [], "finished": True, "waiting": [], "finish_text": "Finished."})
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    store = Store(runs_dir / "factory.sqlite")
+    Engine(store, Blueprint.load(), runs_dir).set_order_status("order-1", "paused")
+    store.close()
+    capsys.readouterr()
+    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 0
+
+
+def test_change_sets_fields_and_refuses_unknown_ones(runs_dir, capsys):
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    assert main(["change", "order-1", "--set", "targets.tokens_per_s=10000", "--set", "budget_usd=5000",
+                 "--runs", str(runs_dir)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Changed: ") and "budget_usd" in out
+    store = Store(runs_dir / "factory.sqlite")
+    form = store.get_order("order-1")["form"]
+    store.close()
+    assert form["targets"]["tokens_per_s"] == 10000 and form["budget_usd"] == 5000
+
+    assert main(["change", "order-1", "--set", "nope=1", "--runs", str(runs_dir)]) == 1
+    assert "There is no field named nope in an order." in capsys.readouterr().err
+    assert main(["change", "order-1", "--set", "targets.nope=1", "--runs", str(runs_dir)]) == 1
+    assert main(["change", "order-1", "--set", "budget_usd", "--runs", str(runs_dir)]) == 1
+    assert "FIELD=VALUE" in capsys.readouterr().err
+    assert main(["change", "order-42", "--set", "budget_usd=1", "--runs", str(runs_dir)]) == 1
+
+
+def test_foundry_checksums_and_no_checksums_reach_the_engine(runs_dir, capsys, monkeypatch, tmp_path):
+    from factory.contracts import FOUNDRY_LEASE, Status
+
+    seen = []
+    monkeypatch.setattr(Engine, "foundry_result",
+                        lambda self, oid, tid, accepted, report, checksums=None, none_shown=False:
+                        seen.append((tid, accepted, checksums, none_shown)))
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    waiting = types.SimpleNamespace(task_id="finish-gdsii", status=Status.ACTIVE, lease=FOUNDRY_LEASE)
+    monkeypatch.setattr(Store, "list_states", lambda self, oid: [waiting])
+    sums = tmp_path / "sums.txt"
+    sums.write_text("ab12\ncd34\n", encoding="utf-8")
+    assert main(["foundry", "order-1", "--accept", "--checksums", str(sums), "--runs", str(runs_dir)]) == 0
+    assert main(["foundry", "order-1", "--accept", "--no-checksums", "--runs", str(runs_dir)]) == 0
+    assert seen == [("finish-gdsii", True, "ab12\ncd34\n", False), ("finish-gdsii", True, None, True)]
+    assert main(["foundry", "order-1", "--accept", "--checksums", str(tmp_path / "none.txt"),
+                 "--runs", str(runs_dir)]) == 1
+    assert "There is no readable checksums file" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(["foundry", "order-1", "--accept", "--checksums", str(sums), "--no-checksums", "--runs", str(runs_dir)])
+
+
+def _post_one(eng, oid: str, folder: Path) -> str:
+    """A maker posts one task with a file whose name needs care in a path."""
+    tid = eng.claim(oid, "loop-01")
+    (folder / "outputs").mkdir(parents=True)
+    (folder / "outputs" / "top cell #1.gds").write_bytes(b"GDS")
+    number = {"name": "ops", "value": 42, "unit": "ops", "page": eng.home_page(oid, tid)}
+    answer = {"summary": "<b>made</b>", "numbers": [number], "library": [], "requests": [], "tools": [], "journal": [],
+              "artifacts": ["outputs/top cell #1.gds"], "decision_needed": None}
+    if "seal-tests" in eng.task_def(oid, tid).tools:
+        (folder / "items.json").write_text('["one", "two"]', encoding="utf-8")
+        answer["seal"] = [{"file": "items.json"}]
+    eng.post(oid, tid, "loop-01", None, answer, dict(eng.state(oid, tid).claim_inputs), folder)
+    return tid
+
+
+def test_show_lists_done_tasks_and_one_task_with_its_files(runs_dir, capsys, tmp_path):
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    assert main(["show", "order-1", "--runs", str(runs_dir)]) == 0
+    assert capsys.readouterr().out == "No task is done yet.\n"
+    assert main(["show", "order-1", "no-such-task", "--runs", str(runs_dir)]) == 1
+    assert "There is no task named no-such-task" in capsys.readouterr().err
+
+    store = Store(runs_dir / "factory.sqlite")
+    eng = Engine(store, Blueprint.load(), runs_dir)
+    tid = _post_one(eng, "order-1", tmp_path / "maker")
+    store.close()
+    assert main(["show", "order-1", "--runs", str(runs_dir)]) == 0
+    listed = capsys.readouterr().out
+    assert tid in listed and "<b>made</b>" in listed
+    assert main(["show", "order-1", tid, "--runs", str(runs_dir)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0].endswith(f"({tid}): done") and out[1] == "Summary: <b>made</b>"
+    assert any(line.startswith("  ops = 42 ops (rung ") for line in out)
+    paths = [Path(line.strip()) for line in out if line.startswith("  /")]
+    assert len(paths) == 1 and paths[0].is_file() and paths[0].name == "top cell #1.gds"
+
+
+def test_a_live_order_whose_checks_are_all_ready_still_waits_for_yes(runs_dir, capsys, monkeypatch):
+    from factory import machine
+
+    monkeypatch.setattr(machine, "preflight",
+                        lambda settings, form=None: [{"ok": True, "name": "Lab Python", "why": "", "fix": ""}])
+    _fake_loops(monkeypatch, {"events": [], "finished": True, "waiting": [], "finish_text": "Finished."})
+    assert main(["order", "--preset", "pilot", "--live", "--runs", str(runs_dir)]) == 0
+    capsys.readouterr()
+    store = Store(runs_dir / "factory.sqlite")
+    before = store.get_order("order-1")["status"]
+    store.close()
+    assert main(["run", "order-1", "--runs", str(runs_dir)]) == 1
+    assert "Give --yes to start." in capsys.readouterr().err
+    store = Store(runs_dir / "factory.sqlite")
+    assert store.get_order("order-1")["status"] == before
+    store.close()

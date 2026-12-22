@@ -5,6 +5,8 @@ serve, order, run, status, sign, foundry, doctor. Each command opens the same SQ
 from __future__ import annotations
 
 import argparse
+import copy
+import json
 import os
 import subprocess
 import sys
@@ -14,13 +16,15 @@ from pathlib import Path
 from factory import contracts, machine, presets
 from factory import setup as factory_setup
 from factory.blueprint import Blueprint
-from factory.contracts import FOUNDRY_LEASE, Settings
+from factory.contracts import FOUNDRY_LEASE, PAGES, RESERVED_NAMES, Settings, Status
 from factory.engine import Engine
 from factory.store import Store
 from factory.tools import ToolRegistry
 
 FOUNDRY_NONE = "Nothing is waiting for the foundry."
 AUTO_SIGNER = "cli --auto-sign"
+AUTO_SIGN_LIVE = "A person signs a live order: python -m factory sign {oid} TASK --as NAME"
+STATUS_WORDS = {"person": "needs a person"}
 
 
 def _open(runs: str | None):
@@ -45,6 +49,34 @@ def _need_order(store, oid: str) -> dict | None:
     if o is None:
         print(f"There is no order named {oid}.", file=sys.stderr)
     return o
+
+
+def _check_machine(engine, oid: str) -> None:
+    """Checks this computer once when an order starts. An error here never stops the start."""
+    try:
+        engine.check_machine(oid, machine.versions())
+    except Exception:
+        pass          # the check is information for the person; the order runs without it
+
+
+def _live_start_ok(args, order: dict, settings: Settings) -> bool:
+    """Prints the checks and the limits of a live order, and says whether the run may go on. Real agents cost money."""
+    items = machine.preflight(settings, order["form"])
+    for item in items:
+        if item["ok"]:
+            print(f"Ready: {item['name']}.")
+        else:
+            print(f"Not ready: {item['name']}. {item['why']} Fix: {item['fix']}")
+    for line in presets.start_lines(settings):
+        print(line)
+    if not all(item["ok"] for item in items) and not args.anyway:
+        print("Not every check is ready. Fix the lines above, or give --anyway to start anyway.", file=sys.stderr)
+        return False
+    if not args.yes:
+        print("This starts real agents that cost money and run commands on this computer. Give --yes to start.",
+              file=sys.stderr)
+        return False
+    return True
 
 
 # ───────────────────────── commands ─────────────────────────
@@ -94,14 +126,8 @@ def cmd_order(args) -> int:
 
 
 def cmd_run(args) -> int:
-    try:
-        from factory.taskloop import TaskLoop
-    except ImportError as e:
-        if getattr(e, "name", None) != "factory.taskloop":
-            raise
-        print("The task loop is not installed yet (factory/taskloop.py is missing).", file=sys.stderr)
-        return 1
     from factory.loops import LoopPool, Supervisor
+    from factory.taskloop import TaskLoop
 
     store, engine, tools, root = _open(args.runs)
     pool = sup = None
@@ -115,16 +141,21 @@ def cmd_run(args) -> int:
         if o["status"] == "finished":
             print(f"{oid} is already finished.")
             return 0
-        if Settings.from_dict(o.get("settings")).live():
-            for item in machine.preflight(Settings.from_dict(o.get("settings")), o["form"]):
-                if not item["ok"]:
-                    print(f"Not ready: {item['name']}. {item['why']} Fix: {item['fix']}", flush=True)
+        settings = Settings.from_dict(o.get("settings"))
+        if settings.live():
+            if args.auto_sign:
+                print(AUTO_SIGN_LIVE.format(oid=oid), file=sys.stderr)
+                return 1
+            if not _live_start_ok(args, o, settings):
+                return 1
         last = store.last_event_id(oid)
         try:
             engine.set_order_status(oid, "running")
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 1
+        if o["status"] != "running":
+            _check_machine(engine, oid)
         pool = LoopPool(engine, TaskLoop(engine, tools, root), size=engine.settings.pool_size)
         sup = Supervisor(engine, interval=0.5)
         pool.start()
@@ -151,6 +182,7 @@ def cmd_run(args) -> int:
                         except ValueError:
                             pass  # not yet signable (an input is rerunning); tried again next tick
             if snap["finished"]:
+                print(snap["finish_text"], flush=True)
                 code = 0
                 break
             if engine.store.get_order(oid)["status"] == "parked":
@@ -238,13 +270,135 @@ def cmd_foundry(args) -> int:
             print(FOUNDRY_NONE, file=sys.stderr)
             return 1
         accepted = bool(args.accept)
+        checksums = None
+        if args.checksums:
+            try:
+                checksums = Path(args.checksums).read_text(encoding="utf-8")
+            except OSError:
+                print(f"There is no readable checksums file at {args.checksums}.", file=sys.stderr)
+                return 1
         try:
-            engine.foundry_result(args.order, waiting[0], accepted, args.report or "")
+            engine.foundry_result(args.order, waiting[0], accepted, args.report or "",
+                                  checksums=checksums, none_shown=bool(args.no_checksums))
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 1
         print(f"The foundry {'accepted' if accepted else 'rejected'} the files for {waiting[0]}.")
         return 0
+    finally:
+        store.close()
+
+
+def _field_names(form: dict) -> list[str]:
+    names = []
+    for key, value in form.items():
+        if key == "targets":
+            names.extend(f"targets.{t}" for t in value)
+        else:
+            names.append(key)
+    return names
+
+
+def _set_field(form: dict, dotted: str, value) -> None:
+    """Sets one field of an order form. A target is named with its dot: targets.tokens_per_s."""
+    parts = dotted.split(".")
+    box = form
+    for part in parts[:-1]:
+        box = box.get(part) if isinstance(box, dict) else None
+    if not isinstance(box, dict) or parts[-1] not in box or isinstance(box[parts[-1]], dict):
+        raise ValueError(f"There is no field named {dotted} in an order. "
+                         f"The fields are: {', '.join(_field_names(form))}.")
+    box[parts[-1]] = value
+
+
+def _json_or_text(raw: str):
+    """A number, true or false and a list are read as JSON; anything else stays text."""
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return raw
+
+
+def cmd_change(args) -> int:
+    store, engine, _, _ = _open(args.runs)
+    try:
+        o = _need_order(store, args.order)
+        if o is None:
+            return 1
+        form = copy.deepcopy(o["form"])
+        try:
+            for item in args.set:
+                if "=" not in item:
+                    raise ValueError(f"--set needs FIELD=VALUE, for example targets.tokens_per_s=10000. Got: {item}")
+                name, raw = item.split("=", 1)
+                _set_field(form, name.strip(), _json_or_text(raw))
+            changed = engine.change_order(args.order, presets.order_form(form))
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            return 1
+        print(f"Changed: {', '.join(changed)}." if changed else "Nothing was changed.")
+        return 0
+    finally:
+        store.close()
+
+
+def _own_entries(store, oid: str, tid: str) -> list:
+    """The public entries a task wrote, on every page."""
+    out = []
+    for page in PAGES:
+        out.extend(store.entries(oid, page, author=tid))
+    return out
+
+
+def _summary(engine, store, oid: str, tid: str) -> str:
+    home = engine.home_page(oid, tid)
+    row = store.latest(oid, home, f"{tid}/summary") if home else None
+    return str(row.value) if row is not None and row.value else ""
+
+
+def _show_done(engine, store, oid: str) -> int:
+    done = [tid for tid in engine.task_defs(oid) if engine.state(oid, tid).status is Status.DONE]
+    if not done:
+        print("No task is done yet.")
+        return 0
+    for tid in done:
+        print(f"{engine.task_def(oid, tid).name} ({tid})")
+        print(f"  {_summary(engine, store, oid, tid) or 'No summary.'}")
+    return 0
+
+
+def _show_task(engine, store, root: Path, oid: str, tid: str) -> int:
+    d = engine.task_def(oid, tid)
+    st = engine.state(oid, tid)
+    print(f"{d.name} ({tid}): {STATUS_WORDS.get(st.status.value, st.status.value)}")
+    print(f"Summary: {_summary(engine, store, oid, tid) or 'none yet.'}")
+    rung_names = {r["id"]: r["name"] for r in Blueprint.load().raw["rungs"]}
+    entries = _own_entries(store, oid, tid)
+    numbers = [e for e in entries if e.key.startswith(f"{tid}/") and "/" not in e.key[len(tid) + 1:]
+               and e.key[len(tid) + 1:] not in RESERVED_NAMES]
+    print("Numbers:" if numbers else "Numbers: none posted.")
+    for e in numbers:
+        unit = f" {e.unit}" if e.unit else ""
+        print(f"  {e.key[len(tid) + 1:]} = {e.value}{unit} (rung {rung_names.get(e.rung, e.rung or 'none')})")
+    files = [f for e in entries if e.key.endswith("/artifacts") and isinstance(e.value, dict)
+             for f in (e.value.get("files") or []) if isinstance(f, dict) and f.get("path")]
+    print("Files:" if files else "Files: none posted.")
+    for f in files:
+        print(f"  {(root / oid / f['path']).resolve()}")
+    return 0
+
+
+def cmd_show(args) -> int:
+    store, engine, _, root = _open(args.runs)
+    try:
+        if _need_order(store, args.order) is None:
+            return 1
+        if args.task is None:
+            return _show_done(engine, store, args.order)
+        if args.task not in engine.task_defs(args.order):
+            print(f"There is no task named {args.task} in order {args.order}.", file=sys.stderr)
+            return 1
+        return _show_task(engine, store, root, args.order, args.task)
     finally:
         store.close()
 
@@ -326,8 +480,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("run", help="run an order headlessly until it finishes")
     sp.add_argument("order")
-    sp.add_argument("--auto-sign", action="store_true", help="sign the person tasks as they appear")
+    sp.add_argument("--auto-sign", action="store_true",
+                    help="sign the person tasks as they appear (dry run only: a person signs a live order)")
     sp.add_argument("--timeout", type=float, default=None, metavar="S", help="give up after S seconds")
+    sp.add_argument("--yes", action="store_true", help="start a live order: its real agents cost money")
+    sp.add_argument("--anyway", action="store_true", help="start a live order even when a check is not ready")
     runs_arg(sp)
     sp.set_defaults(func=cmd_run)
 
@@ -350,8 +507,25 @@ def build_parser() -> argparse.ArgumentParser:
     grp.add_argument("--accept", action="store_true")
     grp.add_argument("--reject", action="store_true")
     sp.add_argument("--report", default="", metavar="TEXT")
+    sums = sp.add_mutually_exclusive_group()
+    sums.add_argument("--checksums", default=None, metavar="FILE",
+                      help="a text file with the SHA-256 checksums the foundry shows, one per file")
+    sums.add_argument("--no-checksums", action="store_true", help="the foundry shows no checksums")
     runs_arg(sp)
     sp.set_defaults(func=cmd_foundry)
+
+    sp = sub.add_parser("change", help="change an order's fields; every task reads the change again")
+    sp.add_argument("order")
+    sp.add_argument("--set", action="append", required=True, metavar="FIELD=VALUE",
+                    help="a field to change, e.g. budget_usd=5000 or targets.tokens_per_s=10000 (repeatable)")
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_change)
+
+    sp = sub.add_parser("show", help="the summaries of the done tasks, or one task's numbers and files")
+    sp.add_argument("order")
+    sp.add_argument("task", nargs="?", default=None)
+    runs_arg(sp)
+    sp.set_defaults(func=cmd_show)
 
     sp = sub.add_parser("setup", help="prepare the sandbox, the lab Python and a model's files (no root)")
     sp.add_argument("--sandbox", action="store_true", help="bubblewrap and socat for agents' shell commands")

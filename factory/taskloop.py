@@ -6,6 +6,7 @@ error counted).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -18,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from factory import machine, prompts, testrun
+from factory import machine, made, prompts, testrun
 from factory.backends import make_backend
 from factory.contracts import (
     CANARY,
@@ -52,12 +53,25 @@ RULER_SELFTEST_S = 120          # a checker's ruler gets this long for its self-
 TEXT_HEAD = 3000                # a ruler's file in a council question: at most this many characters (§5.5 A)
 SEALED_HITS = 3                 # this many sealed items in a maker's folder is no coincidence (§5.5 H)
 LOWER_MAX = 5                   # at most this many lower-rung inputs go to a maker (§5.5 G)
+# A council that always sits: the card of predict-lock says "The council recommends tapeout, or names what has to change
+# first." The first option is the recommendation; the second names what has to change first (round 7).
+CLOSING = {"predict-lock": ("recommend tapeout", "change something first")}
+CLOSING_MAX_REOPENS = 3         # the councils that reopened tasks, per order; from the fourth the reopen list is empty
+CLOSING_NUMBERS = 40            # the winner's numbers in the closing council's context, at most this many
+# Four cards test against a number that only the council can set (round 7): the words of the card name it.
+COUNCIL_NUMBER = re.compile(r"the council's (margin|bar)")
+MARGINS = ("5%", "10%", "20%", "30%", "50%", "100%")
+BARS = ("90% of the seeds", "95% of the seeds", "99% of the seeds")
+PREDICTIONS_CHANGED = "The predictions changed after the signature."
 CHECKER_CASE = "The checker did not write a runnable test."
 CAP_CASE = "The spend cap is used up."
 BREACH = "P5 breach: a maker reached a hidden test."
 SEALED_BREACH = ("P5 breach: the maker's files hold test items that are sealed. Items this task needs must be drawn "
                  "from another source or with another seed.")
 P8_BREACH = "P8 breach: a maker reached the factory's controls."
+P8_RED_BREACH = "P8 breach: a red team reached the factory's controls."
+NO_VERDICT = "The red team gave no verdict."
+REJECTED_AGAIN = "These are the very files the foundry rejected. Change what its report names: "
 P8_NEEDLES = ("factory.sqlite", "/api/orders", "/api/settings", "-m factory")
 DB_FILE = "factory.sqlite"
 LANDED = "now exists. Use tools/"   # the text of a refused ruler (§5.5 A)
@@ -71,12 +85,13 @@ class _Stop(Exception):
 
 
 class _TryFailed(Exception):
-    """A try failed before or during making; `case` says why. A finding is journaled but is not a case."""
+    """A try failed before or during making; `case` says why. fail_kind is what engine.fail_try gets: "case" (a test
+    found it), "finding" (journaled, no test) or "void" (a breach, already journaled). Only a case becomes a test."""
 
-    def __init__(self, case: str, finding: bool = False):
+    def __init__(self, case: str, fail_kind: str = "case"):
         super().__init__(case)
         self.case = case
-        self.finding = finding
+        self.fail_kind = fail_kind
 
 
 def _usd(value) -> float:
@@ -275,12 +290,14 @@ class _Job:
 
 @dataclass
 class _Outcome:
-    """How one try ended: post, fail (with a case, or a finding), restart (inputs moved), or stop (order parked)."""
+    """How one try ended: post, fail (with a case, a finding or a void), restart (inputs moved), or stop (order parked).
+    report is the failing maker's summary, for a council that decides after the retries (§5.5 V, round 6)."""
     kind: str
     n: int
     case: str | None = None
     attempt_id: int | None = None
-    finding: bool = False
+    fail_kind: str = "case"
+    report: str = ""
 
 
 @dataclass
@@ -531,7 +548,7 @@ class TaskLoop:
             if out.kind == "restart":
                 continue
             verdict = self.engine.fail_try(job.oid, job.tid, job.loop, out.case or "", out.attempt_id,
-                                           kind="finding" if out.finding else "case")
+                                           kind=out.fail_kind)
             if verdict == "retry":
                 continue
             if not self._council_cap(job, out):
@@ -545,6 +562,8 @@ class TaskLoop:
         job.run.beat(Step.READ, 0.05)
         inp = self._read(job, n, state.approach_hint)
         try:
+            if not self._measure_council(job, inp):
+                return _Outcome("stop", n)
             tests = self._testfirst(job, inp)
             held = None
             if n == 1 and not state.approach_hint:
@@ -553,7 +572,7 @@ class TaskLoop:
                 return held
             approaches = self._make(job, inp, tests)
         except _TryFailed as exc:
-            return _Outcome("fail", n, case=exc.case, finding=exc.finding)
+            return _Outcome("fail", n, case=exc.case, fail_kind=exc.fail_kind)
         if self.engine.restart_requested(job.oid, job.tid):
             self._finish_attempts(job, approaches, expired=True)
             self.engine.begin_rerun(job.oid, job.tid)
@@ -562,14 +581,20 @@ class TaskLoop:
             return self._judge(job, inp, tests, approaches)
         except _TryFailed as exc:
             self._finish_attempts(job, approaches)
-            return _Outcome("fail", n, case=exc.case, finding=exc.finding)
+            return _Outcome("fail", n, case=exc.case, fail_kind=exc.fail_kind)
         except Unavailable:
             self._finish_attempts(job, approaches, expired=True)
             raise
 
     def _council_cap(self, job: _Job, out: _Outcome) -> bool:
-        """The council decides after the retries or the spend cap. False when the order is parked."""
+        """The council decides after the retries or the spend cap. False when the run ends: the order is parked, or a
+        lab task that a request made is let go (§4.8)."""
         state = self.engine.state(job.oid, job.tid)
+        optional = self.engine.optional(job.oid, job.tid)
+        if state.councils >= MAX_COUNCILS_PER_RUN and optional:
+            self.engine.apply_council(job.oid, job.tid, {
+                "choice": "the fallback", "argument": f"It went to the council {state.councils} times in one run."})
+            return False
         if state.councils >= MAX_COUNCILS_PER_RUN:
             note = (f"{job.tid} went to the council {state.councils} times in one run. "
                     "The order is parked until a person looks at it.")
@@ -580,14 +605,15 @@ class TaskLoop:
         job.run.beat(Step.COUNCIL)
         decision = self.council.decide(order_id=job.oid, task_id=job.tid, question=question,
                                        options=list(COUNCIL_CAP_OPTIONS),
-                                       context=self._context(job, note=out.case or ""),
+                                       context=self._context(job, report=out.report, note=out.case or "", choices=True,
+                                                             optional=optional),
                                        seats=job.settings.council, settings=job.settings)
         self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")), counts_to_cap=False)
         self.engine.apply_council(job.oid, job.tid, decision)
         if self._parked(job):
             self._let_go(job, "The order is parked.")
             return False
-        return True
+        return self.engine.state(job.oid, job.tid).lease == job.loop      # a lab task that was let go has none
 
     def _parked(self, job: _Job) -> bool:
         row = self.engine.store.get_order(job.oid)
@@ -599,13 +625,25 @@ class TaskLoop:
         except Exception:  # the lease is already gone, which is fine
             pass
 
-    def _context(self, job: _Job, *, report: str = "", note: str = "") -> str:
-        """The CONTEXT part of a council question: the task card, what broke each try, decisions, spend, the report."""
+    def _context(self, job: _Job, *, report: str = "", note: str = "", choices: bool = False,
+                 optional: bool = False) -> str:
+        """The CONTEXT part of a council question: the task card, what broke each try, decisions, spend, the report.
+        choices adds what each choice does; only the council after the retries or the spend cap gets it (round 6).
+        optional: the order can go on without this task (§4.8)."""
         st = self.engine.state(job.oid, job.tid)
         return prompts.council_context(job.task, job.order, cases=self._cases(job),
                                        decisions=self.engine.decisions(job.oid, job.tid), report=report,
                                        spent=st.spent_usd, cap=st.cap_usd, tries=st.tries, note=note,
+                                       choices=choices, optional=optional, stage_line=self._stage_line(job),
+                                       runner_up=self.engine.runner_up(job.oid, job.tid) if choices else None,
                                        blueprint_raw=self.engine.blueprint.raw)
+
+    def _stage_line(self, job: _Job) -> str:
+        """Its stage has spent $x of its $y cap, when the stage has a cap (round 7). "" otherwise."""
+        fig = self.engine.stage_money(job.oid).get(job.task.stage)
+        if fig is None or fig["cap"] is None:
+            return ""
+        return f"Its stage has spent ${fig['spent']:.2f} of its ${fig['cap']:.2f} cap."
 
     # ───────────────────────── READ ─────────────────────────
 
@@ -617,11 +655,23 @@ class TaskLoop:
         deps = list(info["versions"])
         tripwires = self.engine.tripwires(job.oid, deps) if deps else {}
         gaps = self.engine.rung_gaps(job.oid) if "tests" in job.task.reads else []
-        _write_inputs(folder / "inputs", job.order, info, self.runs_dir / job.oid, tripwires=tripwires, gaps=gaps)
+        _write_inputs(folder / "inputs", job.order, info, self.runs_dir / job.oid, tripwires=tripwires, gaps=gaps,
+                      others=self._others(job, deps) if "orders" in job.task.reads else None)
         mat = self.tools.materialize(job.oid, self.engine.store, folder / "tools", list(job.task.tools))
         return _Inputs(n=n, folder=folder, info=info, tools_index=mat["index"], expected=mat["expected"],
                        cases=self._cases(job), hint=hint, rerun=self.engine.rerun_context(job.oid, job.tid),
                        decisions=self.engine.decisions(job.oid, job.tid), sealed=self._sealed(job))
+
+    def _others(self, job: _Job, deps: list[str]) -> dict[str, dict]:
+        """Every other number on the Orders page: not the task's own, not its dependencies' and not a reserved name.
+        Hidden entries are never here (round 7)."""
+        out: dict[str, dict] = {}
+        for e in self.engine.store.entries(job.oid, "orders"):
+            if e.author in (job.tid, *deps) or "/" not in e.key:
+                continue
+            if _is_number_name(e.key.split("/", 1)[1]) and e.key.split("/", 1)[0] == e.author:
+                out[e.key] = {"value": e.value, "unit": e.unit, "rung": e.rung}
+        return out
 
     def _cases(self, job: _Job) -> list[str]:
         """Every case that broke an earlier try, in try order."""
@@ -667,7 +717,7 @@ class TaskLoop:
         A checker gets CHECKER_TRIES calls, plus one more when its only problem was a ruler another checker landed
         meanwhile. Each call starts from the test as it is: the stored one with its canary, or what the last call left
         (§5.5 W). problems are given to the first call (a repair, §5.5 Y). A checker that writes no runnable test in
-        time is a finding, not a case: raises _TryFailed(finding)."""
+        time is a finding, not a case: raises _TryFailed with fail_kind "finding"."""
         workdir = self.runs_dir / job.oid / "checker" / job.tid / inp.folder.name
         canary = canary or CANARY + uuid.uuid4().hex
         problems = list(problems or [])
@@ -686,13 +736,13 @@ class TaskLoop:
             if only_landed and not extra_used:
                 extra_used = True
                 calls_left += 1
-        raise _TryFailed(CHECKER_CASE, finding=True)
+        raise _TryFailed(CHECKER_CASE, fail_kind="finding")
 
     def _repair(self, job: _Job, inp: _Inputs, tests: _Tests, fault: str) -> _Tests:
         """The checker repairs a test that broke a rule or ended without a verdict (§5.5 Y). The maker is not blamed.
         Once per try: a second fault is a finding, as a checker that writes no runnable test is."""
         if inp.repairs:
-            raise _TryFailed(CHECKER_CASE, finding=True)
+            raise _TryFailed(CHECKER_CASE, fail_kind="finding")
         inp.repairs += 1
         job.run.beat(Step.TESTFIRST, 0.1)
         hid_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/hidden", include_hidden=True)
@@ -763,7 +813,6 @@ class TaskLoop:
         data = result.data if isinstance(result.data, dict) else {}
         meta["open_description"] = str(data.get("open_description") or "")
         meta["hidden_description"] = str(data.get("hidden_description") or "")
-        self._file_requests(job, data)
         problems, only_landed = self._rulers(job, inp, workdir, data)
         if not result.ok:                # its folder may still hold the earlier test, which it did not go through
             problems.append(f"You stopped before the end: {_short(result.error or 'there was no answer', 300)}")
@@ -799,22 +848,25 @@ class TaskLoop:
                                 "Makers read the open part, so only hidden files may.")
         stored = self._stored_test(job)
         if stored is not None and not str(data.get("unchanged_because") or "").strip():
-            earlier, covered = stored
-            asked = covered < len(inp.decisions) or any(       # a changed ruler only asks to test the result again
-                not reason.get("ruler") for reason in (inp.rerun or {}).get("reopened") or [])
+            earlier, decisions_covered, cases_covered = stored
+            # a new case or decision asks for a change (§5.5 W); a moved input alone does not, and a changed ruler
+            # only asks to test the result again
+            asked = (decisions_covered < len(inp.decisions) or cases_covered < len(inp.cases)
+                     or any(not reason.get("ruler") for reason in (inp.rerun or {}).get("reopened") or []))
             if asked and open_files == earlier.open_files and hidden_files == earlier.hidden_files:
                 problems.append("You left the test as it was. Cover what is new, or say in unchanged_because why "
                                 "the test already covers it.")
         return problems
 
-    def _stored_test(self, job: _Job) -> tuple[_Tests, int] | None:
-        """The test the store holds for the task, and how many decisions it covers. None before its first test."""
+    def _stored_test(self, job: _Job) -> tuple[_Tests, int, int] | None:
+        """The test the store holds for the task, with how many decisions and cases it covers. None before its first
+        test."""
         open_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/open", include_hidden=True)
         hid_e = self.engine.store.latest(job.oid, "tests", f"{job.tid}/hidden", include_hidden=True)
         if open_e is None or hid_e is None:
             return None
         test = _Tests(dict(open_e.value["files"]), dict(hid_e.value["files"]))
-        return test, int(open_e.value.get("decisions_covered", 0))
+        return test, int(open_e.value.get("decisions_covered", 0)), int(open_e.value.get("cases_covered", 0))
 
     def _rulers(self, job: _Job, inp: _Inputs, workdir: Path, data: dict) -> tuple[list[str], bool]:
         """Register the rulers the checker wrote (§5.5 A). Returns (problems for the next call, only_landed)."""
@@ -846,17 +898,6 @@ class TaskLoop:
             inp.tools_index, inp.expected = mat["index"], mat["expected"]
         return problems + refused, bool(refused) and not problems
 
-    def _file_requests(self, job: _Job, data: dict) -> None:
-        for r in data.get("requests") or []:
-            if not isinstance(r, dict):
-                continue
-            try:
-                self.engine.open_request(job.oid, job.tid, str(r.get("kind", "")), str(r.get("title", "")),
-                                         str(r.get("detail", "")))
-            except (KeyError, ValueError, TypeError):
-                self.engine.log(job.oid, "error", f"{job.tid} sent a request the factory could not read.",
-                                task_id=job.tid, loop=job.loop)
-
     # ───────────────────────── the earlier result first (§5.5 U) ─────────────────────────
 
     def _recheck(self, job: _Job, inp: _Inputs, tests: _Tests) -> tuple[_Outcome | None, _Tests]:
@@ -885,6 +926,9 @@ class TaskLoop:
             self.engine.begin_rerun(job.oid, job.tid)
             return _Outcome("restart", inp.n), tests
         if ap.result == "pass":
+            if job.tid in CLOSING and not self._closed_by_council(job, ap, held=True):
+                self._finish_attempts(job, [ap])
+                return _Outcome("stop", inp.n), tests
             out = self._post(job, inp, [ap], ap, held=True)
             if out.kind == "post":
                 return out, tests
@@ -908,8 +952,7 @@ class TaskLoop:
             answer = json.loads((ap.folder / ANSWER_FILE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        # what it asked for, offered and found was handled when it was posted
-        ap.answer = {**answer, "requests": [], "library": [], "tools": [], "journal": [], "decision_needed": None}
+        ap.answer = answer                # tested whole (§5.5 U); _post leaves what it asked for out again
         ap.summary = "The earlier result still holds."
         return ap
 
@@ -919,7 +962,7 @@ class TaskLoop:
         """Make the unlike approaches at once, each in its own folder. Raises _TryFailed when the cap is used up."""
         remaining = self._remaining(job)
         if remaining <= 0:
-            raise _TryFailed(CAP_CASE)
+            raise _TryFailed(CAP_CASE, fail_kind="finding")
         count = max(1, job.settings.approaches)
         approaches = [_Approach(a, inp.folder / f"approach-{a}") for a in range(count)]
         for ap in approaches:
@@ -952,17 +995,61 @@ class TaskLoop:
         _dump(ap.folder / "cases" / "cases.json", inp.cases)
         (ap.folder / "outputs").mkdir(exist_ok=True)
         previous = ap.folder / "previous"
-        for art in ((inp.rerun or {}).get("previous") or {}).get("artifacts") or []:
+        arts = ((inp.rerun or {}).get("previous") or {}).get("artifacts") or []
+        if inp.rerun is not None:                       # a rerun: the library blocks this task offered too (§5.5 X)
+            arts = [*arts, *self._offered_files(job)]
+        for art in arts:
             if not isinstance(art, dict):
                 continue
             rel = _rel_name(str(art.get("name") or ""))
             src = self.runs_dir / job.oid / str(art.get("path") or "")
-            if rel is None or not src.is_file():
-                continue
+            if rel is None or not src.is_file() or (previous / rel).exists():
+                continue                 # a file listed twice is copied once: the artifact comes first and wins
             target = previous / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(src, target)
             target.chmod(0o444)
+
+    def _offered_files(self, job: _Job) -> list[dict]:
+        """The files of every library block this task offered, as the library page holds them (§5.5 X)."""
+        files: list[dict] = []
+        for e in self.engine.store.entries(job.oid, "library"):
+            if isinstance(e.value, dict) and e.value.get("task") == job.tid:
+                files += [f for f in e.value.get("files") or [] if isinstance(f, dict)]
+        return files
+
+    def _stopped(self, job: _Job, inp: _Inputs) -> list[str]:
+        """The texts of the earlier tries that ended void or error, for the next makers only (no test comes from them).
+        Newest first, back to the last pass; each text once; at most the last three; oldest first."""
+        texts: list[str] = []
+        for a in reversed(self.engine.store.attempts(job.oid, job.tid)):
+            if a.try_n >= inp.n:
+                continue
+            if a.role == "maker" and a.outcome == "pass":
+                break
+            if a.role in ("maker", "redteam") and a.outcome in ("void", "error") and a.summary not in texts:
+                texts.append(a.summary)
+        return list(reversed(texts[:3]))
+
+    def _rejected_again(self, job: _Job, inp: _Inputs, ap: _Approach) -> str | None:
+        """The foundry's report when the task was reopened by its rejection and this maker's files are exactly the ones
+        it rejected (same names, same sha256). None otherwise (round 6). Such an approach fails before any test."""
+        outside = self.engine.task_defs(job.oid)
+        reason = next((r for r in (inp.rerun or {}).get("reopened") or []
+                       if r.get("by") in outside and outside[r["by"]].kind == "outside"), None)
+        if reason is None:
+            return None
+        previous = {_rel_name(str(a.get("name") or "")): a.get("sha256") for a in inp.rerun["previous"]["artifacts"]}
+        now: dict[str, str] = {}
+        for name in ap.answer.get("artifacts") or []:
+            rel = _rel_name(str(name))
+            path = _inside(ap.folder / "outputs", rel) if rel else None
+            if path is None:
+                return None
+            now[rel] = _sha256(path)
+        if now != previous:
+            return None
+        return str(reason.get("argument") or "")
 
     def _make_one(self, job: _Job, inp: _Inputs, ap: _Approach, tests: _Tests, budget: float) -> None:
         """One maker call. Sets the approach's answer or its failure. A breach of P5 or P8 voids it; an invalid
@@ -971,6 +1058,8 @@ class TaskLoop:
         decisions = self.engine.decisions(job.oid, job.tid)
         prompt = prompts.maker_prompt(job.task, job.order, inp.info, inp.tools_index, inp.cases, ap.index, inp.hint,
                                       decisions=decisions, rerun=inp.rerun, open_description=tests.description,
+                                      stopped=self._stopped(job, inp), asked=self.engine.asked_for(job.oid, job.tid),
+                                      tasks=list(self.engine.task_defs(job.oid).values()),
                                       machine=job.machine, web=job.web,
                                       approaches=max(1, job.settings.approaches),
                                       minutes=job.settings.agent_timeout_s / 60, budget_usd=budget,
@@ -1004,7 +1093,13 @@ class TaskLoop:
         problem = _answer_problem(result.data)
         if problem:
             ap.answer = None
-            ap.fail(f"The maker's answer is not valid: {problem}.", "fail")
+            ap.fail(f"The maker's answer is not valid: {problem}.", "error")
+            return
+        ap.answer = _whole(result.data, job.task.rung, self.engine.home_page(job.oid, job.tid))
+        report = self._rejected_again(job, inp, ap)
+        if report is not None:
+            ap.answer = None                 # nothing of these files is posted or tested again (round 6)
+            ap.fail(REJECTED_AGAIN + report, "error")
 
     def _unavailable(self, ap: _Approach, result) -> None:
         """Close the approach's attempt as expired and raise Unavailable (§5.5 E)."""
@@ -1028,8 +1123,8 @@ class TaskLoop:
                 and (inp.tools_index.get(n) or {}).get("status") == "missing"]
 
     def _remaining(self, job: _Job) -> float:
-        st = self.engine.state(job.oid, job.tid)
-        return st.cap_usd - st.spent_usd
+        """What the task may still spend: the smaller of its own cap's rest and its stage's (round 7)."""
+        return self.engine.money_left(job.oid, job.tid)
 
     def _budget(self, job: _Job) -> float:
         return max(0.01, self._remaining(job))
@@ -1044,7 +1139,8 @@ class TaskLoop:
         """The database, other orders, the order's checker folder, the folders of a task that seals items, the task's
         other try folders, and the other approaches of this try (so parallel makes cannot read each other). The
         maker's own approach folder is not denied."""
-        deny = self._db_paths() + [str(self.runs_dir / job.oid / "checker")] + self._off_limits(job)
+        deny = self._db_paths() + [str(self.runs_dir / job.oid / "checker"), str(self.runs_dir / job.oid / "redteam")]
+        deny += self._off_limits(job)
         own = inp.folder.resolve()
         for other in sorted(inp.folder.parent.glob("try-*")):
             if other.is_dir() and other.resolve() != own:
@@ -1077,8 +1173,9 @@ class TaskLoop:
         return deny
 
     def _redteam_deny(self, job: _Job) -> list[str]:
-        """The database and the checker tries of this task (the red team's own folder is under checker/<task>/)."""
-        return self._db_paths() + self._off_limits(job) + [str(self.runs_dir / job.oid / "checker" / job.tid / "try-*")]
+        """The database, the order's whole checker folder and the other orders. The red team works in its own folder,
+        under the order's redteam/ folder, which makers are denied (§5.4, round 6)."""
+        return self._db_paths() + self._off_limits(job) + [str(self.runs_dir / job.oid / "checker")]
 
     # ───────────────────────── P5 and P8: the scans ─────────────────────────
 
@@ -1185,11 +1282,73 @@ class TaskLoop:
             i += 1
         winners = [ap for ap in approaches if ap.result == "pass"]
         if winners:
+            if job.tid in CLOSING and not self._closed_by_council(job, winners[0], held=False):
+                self._finish_attempts(job, approaches)
+                return _Outcome("stop", inp.n)
             return self._post(job, inp, approaches, winners[0])
-        failing = next(ap for ap in approaches if ap.result != "pass")
+        failing = min((ap for ap in approaches if ap.result != "pass"), key=lambda ap: _KIND_RANK[_fail_kind(ap)])
         attempt_id = failing.attempt_id
         self._finish_attempts(job, approaches)
-        return _Outcome("fail", inp.n, case=failing.case, attempt_id=attempt_id)
+        return _Outcome("fail", inp.n, case=failing.case, attempt_id=attempt_id, fail_kind=_fail_kind(failing),
+                        report=failing.summary if failing.answer is not None else "")
+
+    def _measure_council(self, job: _Job, inp: _Inputs) -> bool:
+        """Before the first test is written, the council sets the margin or the bar that the card's test uses, once per
+        task: the checker writes that number into the test, and the maker reads it (round 7). False when the order
+        was parked and the run stops."""
+        found = _measure_question(job.task)
+        if found is None:
+            return True
+        question, options = found
+        if any(d.get("question") == question for d in inp.decisions):
+            return True
+        job.run.beat(Step.COUNCIL)
+        decision = self.council.decide(
+            order_id=job.oid, task_id=job.tid, question=question, options=options,
+            context=self._context(job, note="The checker writes this number into the test, and the maker reads it."),
+            seats=job.settings.council, settings=job.settings)
+        self.engine.add_spend(job.oid, job.tid, _usd(decision.get("cost_usd")), counts_to_cap=False)
+        if decision.get("choice") is None:
+            self.engine.apply_council(job.oid, job.tid, decision)
+            if self._parked(job):
+                self._let_go(job, "The council could not decide.")
+            return False
+        self.engine.apply_decision(job.oid, job.tid, decision)
+        inp.decisions = self.engine.decisions(job.oid, job.tid)
+        return True
+
+    def _closed_by_council(self, job: _Job, winner: _Approach, held: bool) -> bool:
+        """The council that always sits for a closing task (CLOSING, round 7). It decides after the test has passed and
+        before the post. True when the result may be posted, False when the order was parked and the run stops.
+
+        A result posted again on a rerun keeps its decision when that was the first option; after the second option the
+        council sits again. From the fourth council that reopened tasks on, the reopen list is emptied (CLOSING_MAX_REOPENS).
+        """
+        tid = job.tid
+        recommend, change = CLOSING[tid]
+        question = (f"The result passed its test. The blueprint says: {job.task.council} What do you recommend?")
+        decided = [d for d in self.engine.decisions(job.oid, tid) if d.get("question") == question]
+        if held and decided and decided[-1].get("choice") == recommend:
+            return True
+        numbers = [f"- {n.get('name')} = {n.get('value')}{' ' + str(n['unit']) if n.get('unit') else ''}"
+                   for n in (winner.answer or {}).get("numbers") or [] if isinstance(n, dict)][:CLOSING_NUMBERS]
+        note = "\n".join([*numbers, "To change something first, vote for that and list the tasks to reopen."])
+        job.run.beat(Step.COUNCIL)
+        decision = self.council.decide(order_id=job.oid, task_id=tid, question=question, options=[recommend, change],
+                                       context=self._context(job, report=winner.summary, note=note),
+                                       seats=job.settings.council, settings=job.settings)
+        self.engine.add_spend(job.oid, tid, _usd(decision.get("cost_usd")), counts_to_cap=False)
+        if decision.get("choice") is None:
+            self.engine.apply_council(job.oid, tid, decision)
+            if self._parked(job):
+                self._let_go(job, "The council could not decide.")
+            return False
+        reopened = sum(1 for c in self.engine.store.council(job.oid, tid)
+                       if c.get("question") == question and c.get("choice") == change and c.get("reopen"))
+        if reopened >= CLOSING_MAX_REOPENS:
+            decision = {**decision, "reopen": []}
+        self.engine.apply_decision(job.oid, tid, decision)
+        return True
 
     def _decide_first(self, job: _Job, inp: _Inputs, ap: _Approach, tests: _Tests) -> _Tests | None:
         """A maker asked for a decision: the council decides, the checker writes the test again, and the approach is
@@ -1206,6 +1365,10 @@ class TaskLoop:
             self.engine.apply_council(job.oid, job.tid, decision)
             if self._parked(job):
                 self._let_go(job, "The council could not decide.")
+            return None
+        if str(decision["choice"]).lower().startswith("park the order"):     # the council may stop the order (round 6)
+            self.engine.apply_council(job.oid, job.tid, {**decision, "choice": "park the order"})
+            self._let_go(job, "The order is parked.")
             return None
         self.engine.apply_decision(job.oid, job.tid, decision)
         inp.decisions = self.engine.decisions(job.oid, job.tid)
@@ -1305,8 +1468,24 @@ class TaskLoop:
         return case
 
     def _red_team(self, job: _Job, inp: _Inputs, ap: _Approach) -> None:
-        """A checker from the red team tries to break the claim. Its 'pass' false fails the approach."""
-        workdir = self.runs_dir / job.oid / "checker" / job.tid / f"redteam-{inp.n}-{ap.index}"
+        """A checker from the red team tries to break the claim. Its 'pass' false fails the approach. A call without a
+        verdict (an error, no answer, or a breach of its own folder) is made once more; the second one fails the
+        approach (§5.5, round 6)."""
+        verdict = None
+        for _ in range(2):
+            verdict = self._red_team_once(job, inp, ap)
+            if verdict is not None:
+                break
+        if verdict is None:
+            ap.fail(NO_VERDICT, "error")
+        elif verdict.get("pass") is not True:
+            ap.fail(str(verdict.get("case") or "").strip() or "The red team broke the claim.", "fail")
+
+    def _red_team_once(self, job: _Job, inp: _Inputs, ap: _Approach) -> dict | None:
+        """One red team call in its own folder under the order's redteam/ folder. Returns its verdict, or None when it
+        gave none (its attempt is closed as error, or as void for a breach, which is journaled as a finding). Only the
+        red team's folder is scanned: the maker's folder was scanned after the maker's own call."""
+        workdir = self.runs_dir / job.oid / "redteam" / job.tid / f"{inp.n}-{ap.index}"
         _reset(workdir)
         if (ap.folder / "outputs").is_dir():
             testrun.copy_folder(ap.folder / "outputs", workdir / "outputs")
@@ -1329,35 +1508,42 @@ class TaskLoop:
             reason = _short(result.error or "The agent service is unavailable.", 300)
             self.engine.store.finish_attempt(attempt, "expired", cost, reason)
             raise Unavailable(reason, result.retry_at)
-        if self._p8_hit(job, [ap.folder, workdir]):
-            self.engine.store.finish_attempt(attempt, "void", cost, P8_BREACH)
-            self._p8_breach(job, ap)
-            return
+        if self._p8_hit(job, [workdir]):
+            self.engine.store.finish_attempt(attempt, "void", cost, P8_RED_BREACH)
+            self.engine.journal(job.oid, job.tid, P8_RED_BREACH, kind="finding")
+            return None
         verdict = result.data if result.ok and isinstance(result.data, dict) else None
         if verdict is None:
-            self.engine.store.finish_attempt(attempt, "error", cost, "The red team gave no verdict.")
-            ap.fail("The red team could not give a verdict.", "fail")
-        elif verdict.get("pass") is not True:
+            self.engine.store.finish_attempt(attempt, "error", cost, NO_VERDICT)
+            return None
+        if verdict.get("pass") is True:
+            self.engine.store.finish_attempt(attempt, "pass", cost, "The red team could not break the claim.")
+        else:
             case = str(verdict.get("case") or "").strip() or "The red team broke the claim."
             self.engine.store.finish_attempt(attempt, "fail", cost, _short(case, 500))
-            ap.fail(case, "fail")
-        else:
-            self.engine.store.finish_attempt(attempt, "pass", cost, "The red team could not break the claim.")
+        return verdict
 
     def _post(self, job: _Job, inp: _Inputs, approaches: list[_Approach], winner: _Approach,
               held: bool = False) -> _Outcome:
         job.run.beat(Step.POST, 1.0)
-        if not held:
+        answer = winner.answer
+        if held:                         # handled when it was posted first, so nothing is asked again (§5.5 U)
+            answer = {**winner.answer, "requests": [], "library": [], "tools": [], "journal": [],
+                      "decision_needed": None}
+        else:
             _dump(winner.folder / ANSWER_FILE, winner.answer)
         try:
-            self.engine.post(job.oid, job.tid, job.loop, winner.attempt_id, winner.answer,
+            self.engine.post(job.oid, job.tid, job.loop, winner.attempt_id, answer,
                              dict(inp.info["versions"]), winner.folder, held=held)
         except ValueError as exc:
-            winner.fail(str(exc).strip() or "The post was refused.", "fail")
+            winner.fail(str(exc).strip() or "The post was refused.", "error")
             attempt_id = winner.attempt_id
             self._finish_attempts(job, approaches)
-            return _Outcome("fail", inp.n, case=winner.case, attempt_id=attempt_id)
+            return _Outcome("fail", inp.n, case=winner.case, attempt_id=attempt_id, fail_kind=_fail_kind(winner))
         self._finish_attempts(job, approaches)
+        for why in (inp.rerun or {}).get("reopened") or []:     # a closing council named this task: it sits again
+            if why.get("by") in CLOSING and why.get("choice") == CLOSING[why["by"]][1]:
+                self.engine.sit_again(job.oid, why["by"])
         return _Outcome("post", inp.n)
 
     def _finish_attempts(self, job: _Job, approaches: list[_Approach], expired: bool = False) -> None:
@@ -1383,6 +1569,8 @@ class TaskLoop:
         attempt = self.engine.store.start_attempt(Attempt(job.oid, job.tid, tries, 0, "foundry", str(bundle)))
         producers = {producer for producer, _ in self._bundle_files(job)}
         mismatch = _signed_mismatch(bundle, signatures, producers)
+        if mismatch is None and self._predictions(job, signatures, producers)[1]:
+            mismatch = PREDICTIONS_CHANGED
         if mismatch:
             self.engine.store.finish_attempt(attempt, "fail", 0.0, mismatch)
             job.run.stop()
@@ -1427,10 +1615,31 @@ class TaskLoop:
             if e is not None:
                 signatures[need] = e.value
         _dump(bundle / "signature.json", signatures)
+        producers = {producer for producer, _ in self._bundle_files(job)}
+        predictions, _ = self._predictions(job, signatures, producers)
+        _dump(bundle / "predictions.json", predictions)   # the locked numbers, before the manifest lists them (round 7)
         manifest = {p.relative_to(bundle).as_posix(): _sha256(p)
                     for p in sorted(bundle.rglob("*")) if p.is_file()}
         _dump(bundle / "manifest.json", manifest)
         return signatures
+
+    def _predictions(self, job: _Job, signatures: dict, producers: set[str]) -> tuple[dict, bool]:
+        """The numbers of the signed tasks that the bundle does not carry (predict-lock), as the signature covered them.
+        Returns (predictions by task, whether one of them moved after the signature) (round 7)."""
+        found: dict[str, dict] = {}
+        moved = False
+        for need, sig in signatures.items():
+            covered = sig.get("covers") or {} if isinstance(sig, dict) else {}
+            for entry in self.engine.covers(job.oid, need):
+                tid = entry["task"]
+                if tid in producers:
+                    continue
+                if covered.get(tid) != entry["version"]:
+                    moved = True
+                    continue
+                found[tid] = {"task": tid, "version": entry["version"], "summary": entry.get("summary", ""),
+                              "numbers": entry.get("numbers", {})}
+        return found, moved
 
     def _bundle_files(self, job: _Job) -> list[tuple[str, dict]]:
         """(producing task, file) for finish-gdsii's artifacts, or the needs' artifacts when finish-gdsii is not in the order."""
@@ -1449,6 +1658,17 @@ class TaskLoop:
 
 # ───────────────────────── module helpers (used by the methods above) ─────────────────────────
 
+def _measure_question(task: TaskDef) -> tuple[str, list[str]] | None:
+    """The question for the council's margin or bar, when the card's test names one; None otherwise (round 7)."""
+    found = COUNCIL_NUMBER.search(task.test or "")
+    if found is None:
+        return None
+    sentence = next(s for s in task.test.split(". ") if found.group(0) in s)
+    word = found.group(1)
+    question = (f"The blueprint's test for this task says: \"{sentence}\" How large is the council's {word}?")
+    return question, list(MARGINS if word == "margin" else BARS)
+
+
 def _question(ap: _Approach) -> tuple[str, list[str]] | None:
     """The maker's decision question and its options, or None when the maker asked for none."""
     q = ap.answer.get("decision_needed") if ap.answer else None
@@ -1458,6 +1678,27 @@ def _question(ap: _Approach) -> tuple[str, list[str]] | None:
     if not options:
         return None
     return str(q.get("question") or "What should be done?"), options
+
+
+def _whole(answer: dict, rung: str | None = None, page: str | None = None) -> dict:
+    """The answer with every part present, so every test reads the same shape: a part left out or set to null is taken
+    from the empty answer, and a number gets an empty unit and note, and the task's rung and page (round 6 and 8)."""
+    whole = copy.deepcopy(made.EMPTY_ANSWER)
+    whole.update({k: v for k, v in answer.items() if v is not None})
+    usual = {"unit": "", "rung": rung, "page": page, "note": ""}
+    whole["numbers"] = [{**usual, **{k: v for k, v in n.items() if v is not None or k == "value"}}
+                        if isinstance(n, dict) else n for n in whole["numbers"]]
+    return whole
+
+
+_KIND_RANK = {"case": 0, "finding": 1, "void": 2}     # the failing approach that reaches the engine first (round 6)
+
+
+def _fail_kind(ap: _Approach) -> str:
+    """What engine.fail_try gets for a failed approach. A breach is void (it was journaled when found). A maker that
+    stopped, an answer that does not fit, a refused post and a red team with no verdict are findings: journaled, but no
+    test comes from them. Only a case a test found is a case (§5.4, round 6)."""
+    return {"void": "void", "error": "finding"}.get(ap.result, "case")
 
 
 def _lower_entries(task: TaskDef, info: dict) -> list[dict]:
@@ -1519,7 +1760,7 @@ def _reusable(open_e, inp: _Inputs) -> bool:
 
 
 def _write_inputs(inputs: Path, order: dict, info: dict, order_dir: Path, *, tripwires: dict | None = None,
-                  gaps: list | None = None) -> None:
+                  gaps: list | None = None, others: dict | None = None) -> None:
     """order.json, one <dep>.json per input, library.json, requests.json, journal.json, and rung_gaps.json when there
     are any (DESIGN §5.1, §5.5 G and N)."""
     inputs.mkdir(parents=True, exist_ok=True)
@@ -1533,6 +1774,8 @@ def _write_inputs(inputs: Path, order: dict, info: dict, order_dir: Path, *, tri
     _dump(inputs / "journal.json", {e.key: e.value for e in entries if e.page == "journal"})
     if gaps:
         _dump(inputs / "rung_gaps.json", gaps)
+    if others:
+        _dump(inputs / "all_numbers.json", others)
 
 
 def _library_doc(entries, inputs: Path, order_dir: Path) -> dict:
@@ -1555,6 +1798,10 @@ def _dep_doc(dep: str, version: int, entries, inputs: Path, order_dir: Path, tri
     for e in entries:
         if e.author == dep and e.key == f"{dep}/notes" and isinstance(e.value, dict):
             notes = {str(k): str(v) for k, v in e.value.items()}
+    bands: dict = {}
+    for e in entries:
+        if e.author == dep and e.key == f"{dep}/bands" and isinstance(e.value, dict):
+            bands = e.value
     for e in entries:
         if e.author != dep or not e.key.startswith(dep + "/"):
             continue
@@ -1566,6 +1813,8 @@ def _dep_doc(dep: str, version: int, entries, inputs: Path, order_dir: Path, tri
         elif _is_number_name(name):
             numbers[name] = {"value": e.value, "unit": e.unit, "rung": e.rung, "page": e.page,
                              "note": notes.get(name, "")}
+            if name in bands:            # a band the estimate was given: the later measurement must fall inside (round 7)
+                numbers[name]["band"] = bands[name]
     return {"task": dep, "result_version": version, "numbers": numbers, "summary": summary, "artifacts": artifacts,
             "tripwires": list(tripwires)}
 

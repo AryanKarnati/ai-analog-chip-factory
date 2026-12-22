@@ -17,7 +17,7 @@ import shutil
 import statistics
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from factory.blueprint import Blueprint, Graph
@@ -38,6 +38,7 @@ from factory.contracts import (
     TaskDef,
     TaskState,
 )
+from factory.foundry import LAYOUT_SUFFIXES
 from factory.store import Store
 
 
@@ -52,10 +53,20 @@ _SIGN_MSG = {
 _NO_QUORUM = "The council could not reach a quorum."
 _HOLD_FIRST_S = 60.0          # a hold with no known retry time: first wait, then doubling
 _HOLD_MAX_S = 900.0
+# A task may have this many lab tasks from its requests. Real agents ask again in other words each time they run, and
+# each lab task that lands makes the task run again, so without a limit the work never ends.
+LABS_PER_TASK = 4
+# The tools a lab task gets by the kind of its request. A tool or a test gets none.
+_LAB_TOOLS = {"block": ("spice-optimize", "run-corners"), "answer": ("search-papers",)}
 _SEAL_MAX_BYTES = 20 * 1024 * 1024
 SEALED_COPY = "sealed"        # marks a stashed artifact that held a hidden item
 SEALED_MIN_CHARS = 20         # shorter texts are too common to say where they came from
-_NEVER_MOVES = frozenset({"summary", "notes", "open", "case", "decision"})   # stored, never a move (DESIGN 5.5 D)
+_NEVER_MOVES = frozenset({"summary", "notes", "open", "case", "decision", "bands"})   # stored, never a move (DESIGN 5.5 D)
+RUNG_CHAIN = ("guess", "model", "spice", "layout")   # a number's rung can only go up this chain (DESIGN 5.5 Library)
+TOOL_REDO = "tool version changes"     # a task whose redo says so runs again when a tool or the process kit changes
+MACHINE_KEY = "machine/versions"       # on the tools page, but not a tool: what this computer runs (DESIGN 7.4)
+BAND_CHECK_LIMIT = 3                   # a measured estimate may reopen its task this often per order, then a finding
+_SHOW_MAX = 60                         # a value in a message is cut to this many characters
 _STEP_FOR = {
     Status.BLOCKED: Step.LOCKED,
     Status.READY: Step.READY,
@@ -69,6 +80,16 @@ _COUNT_KEY = {
     Status.BLOCKED: "blocked",
     Status.PERSON: "person",
 }
+
+
+def _title_key(title: str) -> str:
+    """Titles that differ only in capitals, spaces or punctuation are the same request. Keeps letters and digits."""
+    return "".join(ch for ch in title.lower() if ch.isalnum())
+
+
+def _request_number(key: str) -> int:
+    """The number in a request key: Q-24 is 24. Requests are numbered in the order they were made."""
+    return int(key[2:])
 
 
 def _done(st: TaskState) -> bool:
@@ -94,6 +115,53 @@ def byte_forms(text: str) -> set[bytes]:
 def holds_sealed(data: bytes, texts: set[str]) -> bool:
     """True when the bytes hold one of the texts in any of its byte forms."""
     return any(form in data for t in texts for form in byte_forms(t))
+
+
+def _order_number(order_id: str) -> int:
+    """The number in an order id: order-3 is 3."""
+    return int(order_id.rsplit("-", 1)[1])
+
+
+def _flat(d: dict, prefix: str = "") -> dict:
+    """A form as one level of keys: {"targets": {"tokens_per_s": 1}} becomes {"targets.tokens_per_s": 1}."""
+    out: dict = {}
+    for k, v in d.items():
+        if isinstance(v, dict) and v:
+            out.update(_flat(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
+
+
+def _changed_fields(old: dict | None, new: dict | None) -> list[tuple[str, object, object]]:
+    """The fields that differ between two forms, sorted: (name, old value, new value). A missing field is None."""
+    fo, fn = _flat(old or {}), _flat(new or {})
+    return [(k, fo.get(k), fn.get(k)) for k in sorted(set(fo) | set(fn)) if fo.get(k) != fn.get(k)]
+
+
+def _show(value) -> str:
+    """A value as a message shows it: none for nothing, cut to _SHOW_MAX characters."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, sort_keys=True)
+    return text if len(text) <= _SHOW_MAX else text[:_SHOW_MAX - 1] + "…"
+
+
+def _runs_again(names: list[str]) -> str:
+    """'flow-check runs again.' for one task, 'a and b run again.' for two or more."""
+    if len(names) == 1:
+        return f"{names[0]} runs again."
+    return f"{', '.join(names[:-1])} and {names[-1]} run again."
+
+
+def _joined(parts: list[str]) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
 
 
 class Engine:
@@ -273,8 +341,105 @@ class Engine:
             model = form.get("model") or "the model"
             self._log(oid, "order",
                       f"Order {n} placed: {model}. Every task waits for its needs, and tasks with none are ready.")
+            self._inherit(oid)
             self.refresh(oid)
             return oid
+
+    def _inherit(self, oid: str) -> None:
+        """Copy the factory's own pages from earlier orders of the same sort: library, tools and journal (DESIGN 4.9).
+
+        Oldest first, so the newest copy wins. Tests, requests, decisions and tripwires never come along, and nothing
+        that holds a hidden item or a sealed item does. A file is copied only when its sha256 still matches.
+        """
+        n = _order_number(oid)
+        live = self.order_settings(oid).live()
+        earlier = sorted((o for o in self.store.list_orders()
+                          if _order_number(o["id"]) < n and Settings.from_dict(o["settings"]).live() == live),
+                         key=lambda o: _order_number(o["id"]))
+        blueprint_ids = {t.id for t in self.blueprint.task_list}
+        copied: dict[str, set[str]] = {"library": set(), "tools": set(), "journal": set()}
+        for old in earlier:
+            src = old["id"]
+            origin = {"order": src, "name": old["name"], "process": (old["form"] or {}).get("process_candidates")}
+            hidden = {t for item_set in self.sealed_items(src) for item in item_set["items"]
+                      for t in sealed_texts(item)}
+            for e in self.store.entries(src, "library"):
+                if "/" in e.key:          # a lab task's own numbers and summary: only a block's name has no slash
+                    continue
+                files = e.value.get("files") or []
+                if not self._portable(src, files, hidden, e.value):
+                    continue
+                self._copy_files(src, order_id=oid, files=files)
+                value = {**e.value, "from": e.value.get("from") or origin}
+                self.store.put_entry(oid, "library", e.key, value, author="factory", rung=e.rung, unit=e.unit)
+                copied["library"].add(e.key)
+            for e in self.store.entries(src, "tools"):
+                v = e.value
+                path = str(v.get("path") or "") if isinstance(v, dict) else ""
+                if not isinstance(v, dict) or v.get("status") != "ready" or not path.startswith("pages/"):
+                    continue
+                files = [{"path": v["path"], "sha256": v.get("sha256")}]
+                if not self._portable(src, files, hidden, v):
+                    continue
+                self._copy_files(src, order_id=oid, files=files)
+                self.store.put_entry(oid, "tools", e.key, {**v, "from": v.get("from") or origin},
+                                     author="factory")
+                copied["tools"].add(e.key)
+                if e.key not in self.blueprint.tool_names():     # a tool the blueprint lacks joins its old users
+                    self._join_tasks(src, oid, e.key)
+            for e in self.store.entries(src, "journal"):
+                v = e.value
+                if (not isinstance(v, dict) or v.get("kind") not in ("case", "finding")
+                        or holds_sealed(json.dumps(v).encode("utf-8"), hidden)):
+                    continue
+                author = e.author if e.author in blueprint_ids else "factory"
+                self.store.put_entry(oid, "journal", e.key, {**v, "from": v.get("from") or origin}, author=author)
+                copied["journal"].add(e.key)
+        parts = []
+        for key, one, many in (("library", "library block", "library blocks"), ("tools", "tool", "tools"),
+                               ("journal", "journal entry", "journal entries")):
+            if copied[key]:
+                parts.append(f"{len(copied[key])} {one if len(copied[key]) == 1 else many}")
+        if parts:
+            self._log(oid, "order", f"Order {n} starts with {_joined(parts)} from earlier orders.",
+                      data={k: sorted(v) for k, v in copied.items() if v})
+
+    def _portable(self, src: str, files: list, hidden: set[str], value) -> bool:
+        """True when every file still has its sha256 and holds no hidden item, and the value holds none either."""
+        if holds_sealed(json.dumps(value).encode("utf-8"), hidden):
+            return False
+        for f in files:
+            path = self.runs_dir / src / str(f.get("path", ""))
+            if not path.is_file():
+                return False
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != f.get("sha256") or holds_sealed(data, hidden):
+                return False
+        return True
+
+    def _copy_files(self, src: str, *, order_id: str, files: list) -> None:
+        """Copy files to the same paths under another order's folder (their names are content-addressed)."""
+        for f in files:
+            dest = self.runs_dir / order_id / str(f["path"])
+            if dest.is_file():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(dest.name + f".tmp-{os.getpid()}-{threading.get_ident()}")
+            try:
+                shutil.copyfile(self.runs_dir / src / str(f["path"]), tmp)
+                os.replace(tmp, dest)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                raise
+
+    def _join_tasks(self, src: str, oid: str, tool: str) -> None:
+        """A tool the blueprint lacks joins the tools of the new order's tasks that had it in the old order."""
+        tasks = self.graph(oid).tasks
+        for old_task in self.store.order_tasks(src):
+            new = tasks.get(old_task.id)
+            if tool in old_task.tools and new is not None and tool not in new.tools:
+                self.store.update_order_task(oid, replace(new, tools=(*new.tools, tool)))
+        self._graphs.pop(oid, None)
 
     def set_order_status(self, order_id: str, status: str, note: str = "") -> None:
         """A person starts, pauses, resumes or parks an order."""
@@ -323,6 +488,47 @@ class Engine:
             self.refresh(order_id, force=True)
             self._log(order_id, "order", "The order's settings were changed. New runs use them.")
 
+    def change_order(self, order_id: str, form: dict) -> list[str]:
+        """A person changes the order's form (the blueprint's "The order changes"). Returns the changed fields.
+
+        Every posted make and lab task is made stale, and one at work restarts, since each read the old order. Person
+        and outside tasks are left alone: their needs move only when something really changed (DESIGN 5.5 D).
+        """
+        with self._lock, self.store.transaction():
+            self.refresh(order_id)
+            order = self._order(order_id)
+            if order["status"] == OrderStatus.FINISHED.value:
+                raise ValueError("This order is finished. Place a new one.")
+            states = self._states(order_id)
+            if any(st.lease == FOUNDRY_LEASE for st in states.values()):
+                raise ValueError("The files are at the foundry. Record its answer first.")
+            changed = _changed_fields(order["form"], form)
+            if not changed:
+                return []
+            name = form.get("name") or f"Order {_order_number(order_id)}"
+            self.store.put_entry(order_id, "orders", "order/form", form, author="person")
+            fields: dict = {"form": form}
+            if name != order["name"]:
+                fields["name"] = name
+            self.store.update_order(order_id, **fields)
+            graph = self.graph(order_id)
+            for tid, d in graph.tasks.items():
+                st = states[tid]
+                if d.kind not in ("make", "lab"):
+                    continue
+                if st.result_version >= 1:
+                    st.stale = True
+                if st.status is Status.ACTIVE:
+                    st.restart = True
+                if st.result_version >= 1 or st.status is Status.ACTIVE:
+                    self.store.save_state(st)
+            self._mark(order_id)
+            moved = ", ".join(f"{f} {_show(old)} → {_show(new)}" for f, old, new in changed)
+            self._log(order_id, "order", f"A person changed the order: {moved}. Every result is tested again on it.",
+                      data={"changed": [f for f, _, _ in changed]})
+            self.refresh(order_id)
+            return [f for f, _, _ in changed]
+
     def orders(self) -> list[dict]:
         with self._lock:
             return self.store.list_orders()
@@ -350,6 +556,62 @@ class Engine:
         """What the order has spent over all its runs (the sum of every task's spent_total_usd)."""
         with self._lock:
             return sum(st.spent_total_usd for st in self._states(order_id).values())
+
+    def stage_money(self, order_id: str) -> dict[str, dict]:
+        """Per stage: {"spent": usd over all runs of its tasks, "cap": usd or None} (DESIGN 5.5 cost schedule).
+
+        The cap is the newest spend_cap_<stage>_usd a task posted, or a cap that "more budget" raised, when that is
+        higher. A cap that is not a number above 0 does not count.
+        """
+        with self._lock:
+            graph = self.graph(order_id)
+            states = self._states(order_id)
+            caps = self._stage_caps(order_id)
+            out: dict[str, dict] = {}
+            for tid, d in graph.tasks.items():
+                out.setdefault(d.stage, {"spent": 0.0, "cap": None})["spent"] += states[tid].spent_total_usd
+            for stage, fig in out.items():
+                raised = self.store.latest(order_id, "orders", f"stage-cap/{stage}")
+                values = [v for v in (caps.get(stage), raised.value if raised is not None else None)
+                          if self._is_num(v) and v > 0]
+                fig["cap"] = max(values) if values else None
+            return out
+
+    def money_left(self, order_id: str, task_id: str) -> float:
+        """The smaller of the task's cap minus its spend and its stage's cap minus the stage's spend (DESIGN 5.5)."""
+        with self._lock:
+            st = self.store.get_state(order_id, task_id)
+            left = st.cap_usd - st.spent_usd
+            fig = self.stage_money(order_id)[self.graph(order_id).tasks[task_id].stage]
+            if fig["cap"] is not None:
+                left = min(left, fig["cap"] - fig["spent"])
+            return left
+
+    def _stage_caps(self, order_id: str) -> dict[str, float]:
+        """The newest spend cap each stage was given by a task's post, from numbers named spend_cap_<stage>_usd."""
+        found: dict[str, tuple[float, float]] = {}
+        for tid, d in self.graph(order_id).tasks.items():
+            home = self._default_page(d)
+            if home is None:
+                continue
+            for e in self.store.entries(order_id, home, prefix=f"{tid}/spend_cap_"):
+                name = e.key[len(tid) + 1:]
+                if not (name.startswith("spend_cap_") and name.endswith("_usd")):
+                    continue
+                stage = name[len("spend_cap_"):-len("_usd")]
+                if self._is_num(e.value) and e.value > 0 and (stage not in found or e.created_at > found[stage][0]):
+                    found[stage] = (e.created_at, float(e.value))
+        return {stage: cap for stage, (_, cap) in found.items()}
+
+    def _raise_stage_cap(self, order_id: str, task_id: str, task_cap: float) -> None:
+        """"More budget" for a task raises its stage's cap too: to the larger of twice the cap, and the stage's spend
+        plus the task's new cap. A stage without a cap is left alone."""
+        stage = self.graph(order_id).tasks[task_id].stage
+        fig = self.stage_money(order_id)[stage]
+        if fig["cap"] is None:
+            return
+        self.store.put_entry(order_id, "orders", f"stage-cap/{stage}",
+                             max(2 * fig["cap"], fig["spent"] + task_cap), author="council")
 
     # ───────────────────────── graph and reads ─────────────────────────
 
@@ -423,11 +685,26 @@ class Engine:
                     st.result_version >= 1 and not st.stale and st.status is not Status.ACTIVE
                     for st in states.values()):
                 self.store.update_order(order_id, status=OrderStatus.FINISHED, finished_at=time.time())
-                self._log(order_id, "finish", self.blueprint.raw["meta"]["finished"])
+                self._log(order_id, "finish", self.finish_text(order_id))
             expiries = [st.lease_expires for st in states.values()
                         if st.status is Status.ACTIVE and st.lease is not None and st.lease != FOUNDRY_LEASE
                         and st.lease_expires is not None]
             self._cache[order_id] = min(expiries) if expiries else None
+
+    def finish_text(self, order_id: str) -> str:
+        """The sentence that ends an order. It says only what the finish proves (DESIGN 4.1, the foundry kinds)."""
+        n = _order_number(order_id)
+        settings = self.order_settings(order_id)
+        if not settings.live():
+            return (f"Dry run finished: every task of order {n} is done and the simulated foundry accepted its files. "
+                    "No chip was designed: the files are placeholders.")
+        if settings.foundry == "dryrun":
+            return (f"Every task of order {n} is done. The foundry was simulated, so nobody has checked or accepted "
+                    "these files yet.")
+        if settings.foundry == "local-precheck":
+            return (f"Every task of order {n} is done. The precheck on this computer passed the signed files, but no "
+                    "foundry has seen them yet.")
+        return self.blueprint.raw["meta"]["finished"].replace("order 1", f"order {n}")
 
     def ready_list(self, order_id: str) -> list[str]:
         with self._lock:
@@ -698,7 +975,7 @@ class Engine:
     def _never_moves(key: str) -> bool:
         """Keys that are stored but never count as a move (DESIGN 5.5 C, D and G)."""
         parts = key.split("/")
-        if parts[0] == "rung-gap":
+        if parts[0] in ("rung-gap", "machine", "stage-cap"):
             return True
         return len(parts) > 1 and parts[1] in _NEVER_MOVES
 
@@ -730,7 +1007,11 @@ class Engine:
                     continue
                 old = next((e.value for e in self.store.history(order_id, page, key)
                             if e.version == p["version"]), None)
-                if key.endswith("/artifacts") and len(key.split("/")) == 2:
+                if key == "order/form":      # only the fields that changed, not the two whole forms
+                    diff = _changed_fields(old, cur.value)
+                    moved.append({"task": cur.author, "key": key, "old": {f: o for f, o, _ in diff},
+                                  "new": {f: n for f, _, n in diff}, "unit": None})
+                elif key.endswith("/artifacts") and len(key.split("/")) == 2:
                     item = self._files_moved(old, cur.value)
                     if item is not None:
                         moved.append({"task": cur.author, "key": key, **item, "unit": None})
@@ -841,6 +1122,7 @@ class Engine:
                           "sha256": sha, "written_for": task_id})
             value.setdefault("builders", self.blueprint.tool_builders(name))
             self.store.put_entry(order_id, "tools", name, value, author="checker")
+            self._stale_on_tool_change(order_id, {name}, exclude=task_id)
             self._log(order_id, "tool",
                       f"The checker of {task_id} wrote the missing ruler {name}. It is locked from now on.",
                       task_id=task_id)
@@ -865,16 +1147,92 @@ class Engine:
             value.update({"description": description, "status": "ready", "path": rel, "sha256": sha,
                           "changed_by": "council", "council": record.get("id")})
             self.store.put_entry(order_id, "tools", name, value, author="council")
-            self._reopen(order_id, task_id, record, ruler=name)
-            self._log(order_id, "tool", f"The council accepted {task_id}'s change to the ruler {name}.",
-                      task_id=task_id)
+            judged = self._reopen_for_ruler(order_id, task_id, record, name)
+            self._stale_on_tool_change(order_id, {name}, exclude=None)
+            text = f"The council accepted {task_id}'s change to the ruler {name}."
+            if judged:
+                text += f" What it judged is tested again: {', '.join(judged)}."
+            self._log(order_id, "tool", text, task_id=task_id, data={"ruler": name, "tested": judged})
             self._mark(order_id)
             self.refresh(order_id)
             return True
 
+    def _reopen_for_ruler(self, order_id: str, task_id: str, record: dict, ruler: str) -> list[str]:
+        """A changed ruler tests again every posted task that lists it, and the tasks the council named (DESIGN 5.5 A).
+
+        The task that asked is left out. Returns the posted tasks that list the ruler, in graph order, for the event.
+        """
+        graph = self.graph(order_id)
+        why = {"by": task_id, "ruler": ruler,
+               **{k: str(record.get(k) or "") for k in ("question", "choice", "argument")}}
+        named = []
+        for r in record.get("reopen") or []:
+            if r in graph.tasks:
+                named.append(r)
+            else:
+                self._journal(order_id, task_id, f"The council asked to reopen {r}, which is not a task of this order.",
+                              "finding")
+        judged = [tid for tid, d in graph.tasks.items()
+                  if tid != task_id and ruler in d.tools and self.store.get_state(order_id, tid).result_version >= 1]
+        for tid in dict.fromkeys([*named, *judged]):
+            if tid != task_id and graph.tasks[tid].kind != "outside":
+                self._reopen_one(order_id, self.store.get_state(order_id, tid), why)
+        return judged
+
     def _is_ready(self, order_id: str, name: str) -> bool:
         e = self.store.latest(order_id, "tools", name)
         return e is not None and isinstance(e.value, dict) and e.value.get("status") == "ready"
+
+    def _stale_on_tool_change(self, order_id: str, tools: set[str] | None, exclude: str | None) -> list[str]:
+        """A tool got a new version: every posted task whose redo says so reruns (DESIGN 5.5 flow-check).
+
+        tools: the tools that changed, and only tasks that list one of them count. None: any tool or the process kit
+        changed, so every task whose redo says so counts. A task at work restarts, the others go stale.
+        Returns the tasks, in graph order.
+        """
+        graph = self.graph(order_id)
+        out = []
+        for tid, d in graph.tasks.items():
+            if tid == exclude or not d.redo or TOOL_REDO not in d.redo:
+                continue
+            if tools is not None and not tools & set(d.tools):
+                continue
+            st = self.store.get_state(order_id, tid)
+            if st.result_version < 1:
+                continue
+            if st.status is Status.ACTIVE:
+                st.restart = True
+            else:
+                st.stale = True
+            self.store.save_state(st)
+            out.append(tid)
+        if out:
+            self._mark(order_id)
+        return out
+
+    def check_machine(self, order_id: str, versions: dict) -> list[str]:
+        """Keep what this computer runs (DESIGN 7.4). The first time it only stores them; a change reruns the tasks
+        whose redo says a tool version changes. Returns the keys that changed."""
+        with self._lock, self.store.transaction():
+            self.refresh(order_id)
+            prev = self.store.latest(order_id, "tools", MACHINE_KEY)
+            if prev is None:
+                self.store.put_entry(order_id, "tools", MACHINE_KEY, dict(versions), author="factory")
+                return []
+            old = prev.value if isinstance(prev.value, dict) else {}
+            diff = sorted(k for k in set(old) | set(versions) if old.get(k) != versions.get(k))
+            if not diff:
+                return []
+            self.store.put_entry(order_id, "tools", MACHINE_KEY, dict(versions), author="factory")
+            stale = self._stale_on_tool_change(order_id, None, exclude=None)
+            changes = ", ".join(f"{k} {_show(old.get(k))} → {_show(versions.get(k))}" for k in diff)
+            text = f"This computer changed: {changes}."
+            if stale:
+                text += f" {_runs_again(stale)}"
+            self._log(order_id, "order", text, data={"changed": diff})
+            self._mark(order_id)
+            self.refresh(order_id)
+            return diff
 
     def post(self, order_id: str, task_id: str, loop_id: str, attempt_id: int | None, answer: dict,
              used_versions: dict, approach_dir: Path | None, held: bool = False) -> None:
@@ -896,12 +1254,34 @@ class Engine:
                 changed = self._write_answer(order_id, d, answer, attempt_id, prov, stashed)
                 if self.store.get_state(order_id, task_id).result_version == 0:
                     changed = True
+                    if d.kind == "lab":
+                        self._finish_requests(order_id, d)
                 graph = self.graph(order_id)
                 oracles = ", ".join(d.oracle) or "no oracle"
                 self._land(order_id, task_id, used_versions, changed, "pass",
                            f"{task_id} still holds: its earlier result passed its test on the numbers as they are now."
                            if held else f"{task_id} passed its test ({oracles}).", loop=loop_id,
                            data={"to": graph.dependents(task_id)}, attempt_id=attempt_id)
+
+    def _finish_planned(self, order_id: str) -> None:
+        """A request of the blueprint is done once every task it names has posted (DESIGN 4.8). One that a lab task
+        answers is done as soon as that lab task posts (_finish_requests). One that names no task is left."""
+        graph = self.graph(order_id)
+        states = self._states(order_id)
+        for e in self.store.entries(order_id, "requests"):
+            v = e.value
+            if not isinstance(v, dict) or v.get("status") != "planned":
+                continue
+            tasks = [t for t in v.get("tasks") or [] if t in graph.tasks]
+            if tasks and all(states[t].result_version >= 1 for t in tasks):
+                self.store.put_entry(order_id, "requests", e.key, {**v, "status": "done"}, author="factory")
+
+    def _finish_requests(self, order_id: str, d: TaskDef) -> None:
+        """A lab task's first post answers its requests: the requests page shows them as done."""
+        for key in d.req:
+            e = self.store.latest(order_id, "requests", key)
+            if e is not None and isinstance(e.value, dict) and e.value.get("status") != "done":
+                self.store.put_entry(order_id, "requests", key, {**e.value, "status": "done"}, author=d.id)
 
     def _stash_answer(self, order_id: str, d: TaskDef, answer: dict, approach_dir: Path | None) -> dict:
         """Hash and copy the answer's files. Runs without the engine lock.
@@ -928,7 +1308,7 @@ class Engine:
         if "tools" in d.writes:
             for t in answer.get("tools") or []:
                 name = t.get("name", "")
-                if name not in d.tools:
+                if name not in d.tools and not self._may_add_tool(d, name):
                     continue
                 src = self._inside(approach_dir, t.get("file", ""))
                 out[("tool", name)] = self._stash(order_id, f"tools/{name}", src) if src is not None else None
@@ -1059,6 +1439,64 @@ class Engine:
         self.store.put_entry(order_id, "tests", "rung-gap/" + measured_key.replace("/", ".", 1), gap,
                              author="factory")
 
+    @staticmethod
+    def _rung_for(d: TaskDef, claimed: str | None) -> str | None:
+        """The rung a number is kept at (DESIGN 5.5 Library): its own rung or lower, and ref only for a ref task.
+
+        A task without a rung keeps what it claims. Anything else is kept at the task's own rung.
+        """
+        if d.rung is None:
+            return claimed
+        if claimed is None:
+            return d.rung
+        if d.rung == "ref":
+            allowed = ("ref", "guess", "model")
+        else:
+            allowed = RUNG_CHAIN[:RUNG_CHAIN.index(d.rung) + 1] if d.rung in RUNG_CHAIN else tuple(RUNGS)
+        return claimed if claimed in allowed else d.rung
+
+    def _band_of(self, raw) -> tuple[float, float] | None:
+        """A band [low, high] of two finite numbers with low <= high, or None (DESIGN 5.5 band)."""
+        if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+            return None
+        low, high = raw
+        if not (self._is_num(low) and self._is_num(high) and low <= high):
+            return None
+        return float(low), float(high)
+
+    def _band_check(self, order_id: str, tid: str, est: str, value, unit: str | None) -> None:
+        """A number that measures an estimate again, outside the band that estimate's task assumed, reopens that task.
+
+        At most BAND_CHECK_LIMIT reopenings per estimate and order. After that only a finding goes to the journal.
+        """
+        est_task, _, est_name = est.partition("/")
+        if est_task == tid or not est_name or not self._is_num(value) or est_task not in self.graph(order_id).tasks:
+            return
+        bands = self._find_latest(order_id, f"{est_task}/bands")
+        band = bands.value.get(est_name) if bands is not None and isinstance(bands.value, dict) else None
+        if not band:
+            return
+        estimate = self._find_latest(order_id, est)
+        est_unit = ((estimate.unit if estimate is not None else None) or "").strip()
+        measured_unit = (unit or "").strip()
+        if est_unit and measured_unit and est_unit != measured_unit:     # a value in nJ is never checked against pJ
+            self._journal(order_id, tid, f"{tid} measured {est} in {measured_unit}, but its band is in {est_unit}, "
+                                         "so they were not compared.", "finding")
+            return
+        if band[0] <= value <= band[1]:
+            return
+        if sum(1 for ev in self.store.events(order_id, limit=10 ** 9)
+               if ev.kind == "stale" and ev.data == {"band": est}) >= BAND_CHECK_LIMIT:
+            self._journal(order_id, tid, f"{tid} measured {est} outside its band again. It was reopened "
+                                         f"{BAND_CHECK_LIMIT} times for this already.", "finding")
+            return
+        measured = f"{value} {unit}" if unit else f"{value}"
+        why = {"by": tid, "question": f"{tid} measured {est} as {measured}, outside the band {band[0]} to {band[1]} "
+                                      f"that {est_task} assumed.", "choice": "", "argument": "", "ruler": None}
+        if self._reopen_one(order_id, self.store.get_state(order_id, est_task), why):
+            self._log(order_id, "stale", f"{tid} measured {est} outside its band. {est_task} runs again.",
+                      task_id=est_task, data={"band": est})
+
     def _write_answer(self, order_id: str, d: TaskDef, answer: dict, attempt_id: int | None,
                       prov: list[dict], stashed: dict) -> bool:
         """Write numbers, summary, artifacts, library, requests, tools and journal. True if a changing entry moved.
@@ -1075,6 +1513,8 @@ class Engine:
                       f"{tid} has no page it may write to, so its numbers were refused.", task_id=tid)
             numbers = []
         notes: dict = {}
+        bands: dict = {}
+        refused: list[str] = []
         for n in numbers:
             name = n.get("name") if isinstance(n.get("name"), str) else ""
             why = self._name_error(name)
@@ -1086,25 +1526,40 @@ class Engine:
                 self._refuse_page(order_id, tid, page)
                 continue
             key = f"{tid}/{name}"
-            rung = n.get("rung") or d.rung
+            unit = n.get("unit") or None
+            claimed = n.get("rung") or None
+            rung = self._rung_for(d, claimed)
+            if claimed is not None and rung != claimed:
+                refused.append(name)
             before = self.store.latest(order_id, page, key)
             _, wrote = self.store.put_entry(order_id, page, key, n.get("value"), author=tid,
-                                            rung=rung, unit=n.get("unit"), attempt_id=attempt_id, inputs=prov)
+                                            rung=rung, unit=unit, attempt_id=attempt_id, inputs=prov)
             changed = changed or wrote
             if wrote and before is not None:      # the same key posted again at a higher rung
-                self._note_gap(order_id, key, rung, n.get("value"), n.get("unit"), key, before)
+                self._note_gap(order_id, key, rung, n.get("value"), unit, key, before)
             est = n.get("checks")
             if isinstance(est, str) and est and est != key:
-                self._note_gap(order_id, key, rung, n.get("value"), n.get("unit"), est,
-                               self._find_latest(order_id, est))
+                self._note_gap(order_id, key, rung, n.get("value"), unit, est, self._find_latest(order_id, est))
+                if wrote:
+                    self._band_check(order_id, tid, est, n.get("value"), unit)
             if isinstance(n.get("note"), str) and n["note"].strip():
                 notes[name] = n["note"].strip()
+            band = self._band_of(n.get("band"))
+            if band is not None:
+                bands[name] = list(band)
+        if refused:
+            self._log(order_id, "error",
+                      f"{tid} claimed a rung it does not reach for {', '.join(refused)}. They are kept at {d.rung}.",
+                      task_id=tid)
         home = default      # summary, notes and artifacts live on the task's home page (DESIGN §5.4)
         if home is not None:
             self.store.put_entry(order_id, home, f"{tid}/summary", answer.get("summary", ""),
                                  author=tid, attempt_id=attempt_id, inputs=prov)
             if notes:
                 self.store.put_entry(order_id, home, f"{tid}/notes", notes, author=tid,
+                                     attempt_id=attempt_id, inputs=prov)
+            if bands:
+                self.store.put_entry(order_id, home, f"{tid}/bands", bands, author=tid,
                                      attempt_id=attempt_id, inputs=prov)
         seal_answers = answer.get("seal") or []
         arts = list(dict.fromkeys(answer.get("artifacts") or []))
@@ -1161,7 +1616,7 @@ class Engine:
                                             attempt_id=attempt_id, inputs=prov)
             changed = changed or wrote
         for r in answer.get("requests") or []:
-            self.open_request(order_id, tid, r["kind"], r["title"], r["detail"])
+            self.open_request(order_id, tid, r["kind"], r["title"], r["detail"], made_by=r.get("made_by"))
         for t in answer.get("tools") or []:
             self._accept_tool(order_id, d, t, attempt_id, stashed)
         for j in answer.get("journal") or []:
@@ -1171,7 +1626,13 @@ class Engine:
     def _accept_tool(self, order_id: str, d: TaskDef, t: dict, attempt_id: int | None, stashed: dict) -> None:
         """A tool a task built or changed: accepted only if the tools rules allow it (DESIGN §7.2)."""
         name = t.get("name", "")
-        allowed = name in d.tools and "tools" in d.writes and self._registry().may_change(d, name)
+        new = self._may_add_tool(d, name)
+        taken = self.store.latest(order_id, "tools", name) if new else None
+        if taken is not None:
+            self._log(order_id, "error", f"{d.id} may not add {name}: {taken.author} made a tool with that name.",
+                      task_id=d.id)
+            return
+        allowed = new or (name in d.tools and "tools" in d.writes and self._registry().may_change(d, name))
         if not allowed:
             if self.blueprint.is_ruler(name):
                 msg = f"{d.id} tried to change the ruler {name}. Rulers change only by council vote."
@@ -1192,8 +1653,28 @@ class Engine:
         else:
             ruler = self.blueprint.is_ruler(name)
         value = {"name": name, "description": t.get("description", ""), "ruler": ruler,
-                 "builders": self.blueprint.tool_builders(name), "status": "ready", "path": rel, "sha256": sha}
-        self.store.put_entry(order_id, "tools", name, value, author=d.id, attempt_id=attempt_id)
+                 "builders": [d.id] if d.dynamic else self.blueprint.tool_builders(name),
+                 "status": "ready", "path": rel, "sha256": sha}
+        _, wrote = self.store.put_entry(order_id, "tools", name, value, author=d.id, attempt_id=attempt_id)
+        if wrote:
+            self._stale_on_tool_change(order_id, {name}, exclude=d.id)
+        if new:
+            self._hand_out_tool(order_id, d, name)
+
+    def _may_add_tool(self, d: TaskDef, name: str) -> bool:
+        """A lab task that was asked for a tool may add one the factory does not have (DESIGN §7.2)."""
+        return (d.dynamic and d.kind == "lab" and "tools" in d.writes and name not in d.tools
+                and name not in self.blueprint.tool_names() and self._name_error(name) is None)
+
+    def _hand_out_tool(self, order_id: str, lab: TaskDef, name: str) -> None:
+        """The new tool joins the tools of the lab task, which may change it later, and of the task that asked."""
+        asked = [e.value.get("from_task") for e in (self.store.latest(order_id, "requests", key) for key in lab.req)
+                 if e is not None and isinstance(e.value, dict)]
+        tasks = self.graph(order_id).tasks
+        for tid in (lab.id, *asked):
+            if tid in tasks and name not in tasks[tid].tools:
+                self.store.update_order_task(order_id, replace(tasks[tid], tools=(*tasks[tid].tools, name)))
+        self._graphs.pop(order_id, None)
 
     def _land(self, order_id: str, task_id: str, used: dict, changed: bool, kind: str, message: str,
               loop: str | None = None, data: dict | None = None, attempt_id: int | None = None) -> None:
@@ -1222,6 +1703,7 @@ class Engine:
         current = self._current_versions(order_id, task_id)
         st.stale = bool(st.reopened) or any(st.inputs.get(dep, 0) != v for dep, v in current.items())
         self.store.save_state(st)
+        self._finish_planned(order_id)
         self._mark(order_id)
         self._log(order_id, kind, message, task_id=task_id, loop=loop, data=data)
         if changed:
@@ -1273,26 +1755,33 @@ class Engine:
                  kind: str = "case") -> str:
         """A try failed. kind 'case' (a failed test): journal the case and make it a tests case entry.
         kind 'finding' (the checker could not write a runnable test): journal a finding only, no tests entry.
-        Either way the try counts. Returns 'retry' or 'council'."""
-        if kind not in ("case", "finding"):
+        kind 'void' (a maker broke a rule, P5 or P8): nothing is journaled and no test is written, because the
+        task loop journaled the breach when it found it. The try still counts. The case is not used.
+        Every kind counts the try. Returns 'retry' or 'council'."""
+        if kind not in ("case", "finding", "void"):
             raise ValueError(f"Unknown failure kind {kind!r}.")
         with self._lock, self.store.transaction():
             self.refresh(order_id)
             self._require_lease(order_id, task_id, loop_id)
             st = self.store.get_state(order_id, task_id)
             n = st.tries
-            self._journal(order_id, task_id, case, kind)
+            if kind != "void":
+                self._journal(order_id, task_id, case, kind)
             if kind == "case":
                 self.store.put_entry(order_id, "tests", f"{task_id}/case/{n}", {"case": case, "try": n},
                                      author="factory", attempt_id=attempt_id)
                 msg = (f"{task_id} failed its test on try {n}. "
                        "The case that broke it goes to the journal and becomes a test.")
-            else:
+            elif kind == "finding":
                 msg = f"{task_id} failed on try {n}. The finding goes to the journal."
+            else:
+                msg = f"{task_id} broke a rule on try {n}, so the try was voided."
             self._log(order_id, "fail", msg, task_id=task_id, loop=loop_id, data={"try": n})
             st.tries = n + 1
             st.last_outcome = "fail"
-            council = st.tries > st.max_tries or st.spent_usd >= st.cap_usd
+            fig = self.stage_money(order_id)[self.graph(order_id).tasks[task_id].stage]
+            stage_used = fig["cap"] is not None and fig["spent"] >= fig["cap"]
+            council = st.tries > st.max_tries or st.spent_usd >= st.cap_usd or stage_used
             st.step = Step.COUNCIL if council else Step.JOURNAL
             self.store.save_state(st)
             self._mark(order_id)
@@ -1305,7 +1794,8 @@ class Engine:
         Returns the known ids. Called inside the caller's lock and transaction.
         """
         graph = self.graph(order_id)
-        why = {"by": task_id, "ruler": ruler, **{k: str(record.get(k) or "") for k in ("question", "choice", "argument")}}
+        why = {"by": task_id, "ruler": ruler,
+               **{k: str(record.get(k) or "") for k in ("question", "choice", "argument")}}
         known: list[str] = []
         for r in record.get("reopen") or []:
             if r in graph.tasks:
@@ -1333,8 +1823,26 @@ class Engine:
         self.store.save_state(st)
         return True
 
+    def sit_again(self, order_id: str, task_id: str) -> bool:
+        """Something that this task's closing council reopened has posted again. When nothing before the task is changing
+        any more and its own result did not move, the task is tested again, so that its council sits again (DESIGN 5.6)."""
+        with self._lock, self.store.transaction():
+            self.refresh(order_id)
+            states = self._states(order_id)
+            st = states[task_id]
+            if not _done(st) or self._moving(self.graph(order_id), states, task_id):
+                return False
+            st.stale = True
+            self.store.save_state(st)
+            self._mark(order_id)
+            self._log(order_id, "stale", f"What the council of {task_id} named has been done again. {task_id} is tested "
+                                         "again, and its council sits again.", task_id=task_id)
+            self.refresh(order_id)
+            return True
+
     def apply_council(self, order_id: str, task_id: str, decision: dict) -> None:
         """Apply the council's choice: more budget, another approach, the fallback, or park; reopen what it lists.
+        For a lab task that a request made, the fallback is to go on without it (DESIGN §4.8).
 
         choice None means the council had no quorum (DESIGN §5.0): the order is parked with the argument as its note.
         A decision that already has an "id" was stored by the council, so it is not stored again.
@@ -1350,12 +1858,19 @@ class Engine:
         with self._lock, self.store.transaction():
             self.refresh(order_id)
             reopen = self._reopen(order_id, task_id, decision)
+            let_go = choice == "the fallback" and self.optional(order_id, task_id)
             st = self.store.get_state(order_id, task_id)
             st.councils += 1
-            if choice == "more budget":
+            if let_go:
+                pass                      # below: its state ends there
+            elif choice == "more budget":
                 st.cap_usd *= 2
                 st.max_tries += 2
-            elif choice in ("another approach", "the fallback"):
+                self._raise_stage_cap(order_id, task_id, st.cap_usd)
+            elif choice == "the fallback":
+                st.max_tries += 2
+                st.approach_hint = self._fallback_hint(order_id, task_id, decision, argument)
+            elif choice == "another approach":
                 st.max_tries += 2
                 st.approach_hint = argument
             self.store.save_state(st)
@@ -1370,10 +1885,14 @@ class Engine:
                           task_id=task_id, data={"choice": None, "argument": argument})
             else:
                 self._journal(order_id, task_id, f"Council chose {choice}. {argument}".strip(), "council")
-                self._log(order_id, "council", f"The council chose {choice} for {task_id}.", task_id=task_id,
+                self._log(order_id, "council",
+                          f"The council let {task_id} go. The order goes on without it." if let_go else
+                          f"The council chose {choice} for {task_id}.", task_id=task_id,
                           data={"choice": choice, "argument": argument})
             if tripwire:
                 self._journal_tripwire(order_id, task_id, tripwire)
+            if let_go:
+                self._end_lab(order_id, self.graph(order_id).tasks[task_id], argument)
             if no_quorum or choice == "park the order":
                 self.store.update_order(order_id, status=OrderStatus.PARKED, note=argument)
                 st = self.store.get_state(order_id, task_id)
@@ -1408,7 +1927,7 @@ class Engine:
             self.refresh(order_id)
             n = len(self.store.entries(order_id, "tests", prefix=f"{task_id}/decision/")) + 1
             value = {"question": question, "choice": choice, "argument": argument, "tripwire": tripwire,
-                     "council": record.get("id")}
+                     "council": record.get("id"), "runner_up": str(record.get("runner_up") or "").strip()}
             self.store.put_entry(order_id, "tests", f"{task_id}/decision/{n}", value, author="council")
             self._journal(order_id, task_id, f"Council chose {choice}. {argument}".strip(), "council")
             if tripwire:
@@ -1446,30 +1965,76 @@ class Engine:
                 out[tid] = texts
             return out
 
+    def _runner_up_decision(self, order_id: str, task_id: str) -> tuple[str, dict] | None:
+        """The newest decision with a runner-up: of the task, else of its needs, else of their needs (DESIGN 5.5 B)."""
+        graph = self.graph(order_id)
+        first = list(graph.tasks[task_id].needs)
+        tiers = [[task_id], first, [n for t in first for n in graph.tasks[t].needs]]
+        for tier in tiers:
+            found = []
+            for tid in dict.fromkeys(tier):
+                for e in self.store.entries(order_id, "tests", prefix=f"{tid}/decision/"):
+                    if isinstance(e.value, dict) and e.value.get("runner_up"):
+                        found.append((e.created_at, tid, e.value))
+            if found:
+                _, tid, value = max(found, key=lambda x: x[0])
+                return tid, value
+        return None
+
+    def runner_up(self, order_id: str, task_id: str) -> dict | None:
+        """The runner-up of a task's newest decision: {"task", "question", "runner_up"}, or None."""
+        with self._lock:
+            found = self._runner_up_decision(order_id, task_id)
+            if found is None:
+                return None
+            tid, value = found
+            return {"task": tid, "question": value.get("question", ""), "runner_up": value["runner_up"]}
+
+    def _fallback_hint(self, order_id: str, task_id: str, decision: dict, argument: str) -> str:
+        """The next maker's hint for "the fallback": it starts with the runner-up when there is one (DESIGN 5.5 B)."""
+        runner = str(decision.get("runner_up") or "").strip()
+        if not runner:
+            found = self._runner_up_decision(order_id, task_id)
+            runner = found[1]["runner_up"] if found is not None else ""
+        return f"The fallback is: {runner}. {argument}".rstrip() if runner else argument
+
     # ───────────────────────── requests become lab tasks ─────────────────────────
 
-    def open_request(self, order_id: str, from_task: str, kind: str, title: str, detail: str) -> str:
-        """Turn a request into a dynamic lab task (DESIGN §4.8). Returns the request key, e.g. 'Q-24'."""
+    def open_request(self, order_id: str, from_task: str, kind: str, title: str, detail: str,
+                     made_by: str | None = None) -> str:
+        """Turn a request into a dynamic lab task, or into a link when made_by names a task of the order that makes it
+        already (DESIGN §4.8). Returns the request key, e.g. 'Q-24'."""
         with self._lock, self.store.transaction():
             graph = self.graph(order_id)
             requester = graph.tasks[from_task]
-            title_key = title.strip().lower()
+            title_key = _title_key(title)
             existing = self.store.entries(order_id, "requests")
             for e in existing:
-                if isinstance(e.value, dict) and str(e.value.get("title", "")).strip().lower() == title_key:
+                if isinstance(e.value, dict) and _title_key(str(e.value.get("title", ""))) == title_key:
                     return e.key
             nums = [int(m.group(1)) for e in existing if (m := re.match(r"^Q-(\d+)$", e.key))]
             nums += [int(r[2:]) for r in self.blueprint.req_ids()]
             nn = max(nums, default=0) + 1
             key = f"Q-{nn:02d}"
+            maker = graph.tasks.get(str(made_by or "").strip())
+            if maker is not None and maker.id != from_task and maker.kind in ("make", "lab"):
+                self._ask_task(order_id, requester, maker, key, {"kind": kind, "title": title, "detail": detail})
+                return key
             lab_id = f"lab-q{nn}"
+            labs = sum(1 for e in existing if isinstance(e.value, dict) and e.value.get("from_task") == from_task
+                       and e.value.get("lab_task"))
             is_lab = requester.kind == "lab"
+            full = labs >= LABS_PER_TASK
+            noted = is_lab or full
+            tools = _LAB_TOOLS.get(kind, ())
             value = {"kind": kind, "title": title, "detail": detail, "from_task": from_task,
-                     "status": "noted" if is_lab else "open", "lab_task": None if is_lab else lab_id}
+                     "status": "noted" if noted else "open", "lab_task": None if noted else lab_id}
             self.store.put_entry(order_id, "requests", key, value, author=from_task)
-            if is_lab:
-                self._log(order_id, "request", f"{from_task} asked for {title}. It is noted on the requests page.",
-                          task_id=from_task, data={"request": key})
+            if noted:
+                msg = (f"{from_task} asked for {title}. It already has {LABS_PER_TASK} lab tasks, so this is only "
+                       "noted on the requests page." if full else
+                       f"{from_task} asked for {title}. It is noted on the requests page.")
+                self._log(order_id, "request", msg, task_id=from_task, data={"request": key})
                 return key
             lab = TaskDef(
                 id=lab_id,
@@ -1485,7 +2050,10 @@ class Engine:
                 makes=detail,
                 test=f"A checker from another model family confirms the {kind} does what the request asks: {detail}",
                 reads=("requests", "journal", "library", "tools"),
-                writes=("library", "journal") + (("tools",) if kind == "tool" else ()),
+                # as in the blueprint: a task that uses a maker tool may change it
+                writes=("library", "journal",
+                        *(("tools",) if kind == "tool" or self.blueprint.maker_tools & set(tools) else ())),
+                tools=tools,
                 req=(key,),
                 dynamic=True,
             )
@@ -1503,6 +2071,78 @@ class Engine:
                       task_id=from_task, data={"request": key, "lab": lab_id})
             self.refresh(order_id)
             return key
+
+    def _ask_task(self, order_id: str, requester: TaskDef, maker: TaskDef, key: str, value: dict) -> None:
+        """A request for what another task of the order makes already: the two are linked, and no lab task starts. When
+        the other task stands on the one that asked, they would wait for each other: then it is only noted."""
+        graph = self.graph(order_id)
+        circle = requester.id in graph.before(maker.id)
+        self.store.put_entry(order_id, "requests", key,
+                             {**value, "from_task": requester.id, "status": "noted" if circle else "planned",
+                              "lab_task": None, "tasks": [maker.id]}, author=requester.id)
+        st = self.store.get_state(order_id, requester.id)
+        if not circle and maker.id not in self._deps(graph, requester.id):
+            st.extra_uses.append(maker.id)
+            self.store.save_state(st)
+            self._graphs.pop(order_id, None)
+        self._mark(order_id)
+        ask = f"{requester.id} asked for {value['title']}."
+        self._log(order_id, "request",
+                  f"{ask} {maker.id} makes it from {requester.id}'s own result, so it is noted on the requests page."
+                  if circle else f"{ask} {maker.id} makes it, so {requester.id} runs again on what {maker.id} posts.",
+                  task_id=requester.id, data={"request": key, "made_by": maker.id})
+        self.refresh(order_id)
+
+    def optional(self, order_id: str, task_id: str) -> bool:
+        """True for a lab task that a request made and that has not posted yet: no result stands on it, so the order can
+        go on without it (DESIGN §4.8). A task of the blueprint is never optional."""
+        with self._lock:
+            return (self.task_def(order_id, task_id).dynamic
+                    and self.store.get_state(order_id, task_id).result_version == 0)
+
+    def _end_lab(self, order_id: str, d: TaskDef, argument: str) -> None:
+        """The council lets a requested lab task go. It counts as done, its request says why, and the task that asked
+        loses the link and keeps the result it has. Called inside the caller's lock and transaction."""
+        st = self.store.get_state(order_id, d.id)
+        st.result_version = 1
+        st.status, st.step = Status.READY, Step.READY       # refresh derives DONE
+        st.lease = st.lease_expires = st.progress = st.approach_hint = None
+        st.stale = st.restart = st.run_open = False
+        st.reopened, st.reopened_read, st.errors = [], 0, 0
+        self.store.save_state(st)
+        for other in self.store.list_states(order_id):
+            if d.id in other.extra_uses:
+                other.extra_uses.remove(d.id)
+                other.inputs.pop(d.id, None)
+                other.claim_inputs.pop(d.id, None)
+                self.store.save_state(other)
+        self._graphs.pop(order_id, None)
+        self.store.put_entry(order_id, self._default_page(d), f"{d.id}/summary",
+                             f"Not made. The council let this request go: {argument}", author=d.id)
+        for key in d.req:
+            e = self.store.latest(order_id, "requests", key)
+            if e is not None and isinstance(e.value, dict):
+                self.store.put_entry(order_id, "requests", key, {**e.value, "status": "noted", "let_go": argument},
+                                     author="council")
+
+    def asked_for(self, order_id: str, task_id: str) -> list[str]:
+        """What a task asked for, one line each, oldest first: "Q-24: <title> (<the task that makes it>, <its status
+        now>)", "(noted)" for a request nobody works on, or why the council let it go."""
+        with self._lock:
+            mine = [e for e in self.store.entries(order_id, "requests")
+                    if isinstance(e.value, dict) and e.value.get("from_task") == task_id]
+            mine.sort(key=lambda e: _request_number(e.key))
+            lines = []
+            for e in mine:
+                title = e.value.get("title", "")
+                maker = e.value.get("lab_task") or next(iter(e.value.get("tasks") or []), None)
+                if e.value.get("let_go") is not None:
+                    lines.append(f"{e.key}: {title} (the council let it go: {e.value['let_go']})")
+                elif maker is None or e.value.get("status") == "noted":
+                    lines.append(f"{e.key}: {title} (noted)")
+                else:
+                    lines.append(f"{e.key}: {title} ({maker}, {self.state(order_id, maker).status.value})")
+            return lines
 
     def _journal(self, order_id: str, task_id: str, text: str, kind: str = "finding",
                  rerun: str | None = None, tripwire: str | None = None) -> Entry:
@@ -1563,11 +2203,15 @@ class Engine:
             for need in graph.tasks[task_id].needs:
                 home = self._default_page(graph.tasks[need])
                 summ = self.store.latest(order_id, home, f"{need}/summary") if home else None
+                decided = self.decisions(order_id, need)
+                newest = decided[-1] if decided else None
                 out.append({"task": need, "name": graph.tasks[need].name,
                             "version": states[need].result_version,
                             "summary": summ.value if summ is not None else "",
                             "numbers": self._need_numbers(order_id, need),
-                            "files": self._need_files(order_id, need)})
+                            "files": self._need_files(order_id, need),
+                            "decision": ({k: newest.get(k) for k in ("question", "choice", "argument", "tripwire")}
+                                         if newest is not None else None)})
             return out
 
     def sign(self, order_id: str, task_id: str, signer: str, note: str = "",
@@ -1638,19 +2282,61 @@ class Engine:
         lines = report.strip().splitlines()
         self.store.finish_attempt(a.id, "pass" if accepted else "fail", a.cost_usd, lines[0] if lines else "")
 
-    def foundry_result(self, order_id: str, task_id: str, accepted: bool, report: str) -> None:
-        """The foundry's answer. Accepted posts; rejected reopens finish-gdsii and the outside task's needs."""
+    def _signed_files(self, order_id: str, task_id: str) -> list[dict]:
+        """The files a person signed for this outside task: [{"task","name","sha256"}] from its signatures."""
+        graph = self.graph(order_id)
+        out: list[dict] = []
+        for need in graph.tasks[task_id].needs:
+            if graph.tasks[need].kind != "person":
+                continue
+            e = self.store.latest(order_id, "orders", f"{need}/signature")
+            if e is not None and isinstance(e.value, dict):
+                out.extend(e.value.get("files") or [])
+        return out
+
+    def _checksums_shown(self, order_id: str, task_id: str, checksums: str | None, none_shown: bool) -> str:
+        """Check the checksums the foundry shows against the signed files (DESIGN 5.5 P). Returns what was found.
+
+        Every 64-digit hex string in the text is one checksum. Each must be a signed file's, and each signed layout
+        file must have one. ValueError in plain words when not.
+        """
+        shown = [h.lower() for h in re.findall(r"\b[0-9a-fA-F]{64}\b", checksums or "")]
+        if not shown:
+            if none_shown:
+                return "the foundry showed none"
+            raise ValueError("Paste the checksums the foundry shows, or say that it shows none.")
+        signed = self._signed_files(order_id, task_id)
+        signed_sha = {f["sha256"] for f in signed}
+        for h in shown:
+            if h not in signed_sha:
+                raise ValueError(f"The foundry holds a file that was not signed: {h[:12]}…")
+        for f in signed:
+            if Path(f["name"]).suffix.lower() in LAYOUT_SUFFIXES and f["sha256"] not in shown:
+                raise ValueError(f"The foundry shows no checksum for {f['name']}.")
+        return "all equal the signed ones"
+
+    def foundry_result(self, order_id: str, task_id: str, accepted: bool, report: str,
+                       checksums: str | None = None, none_shown: bool = False) -> None:
+        """The foundry's answer. Accepted posts; rejected reopens finish-gdsii and the outside task's needs.
+
+        On the manual foundry an accepted answer is checked against the signed checksums first (ValueError if not).
+        """
         with self._lock, self.store.transaction():
             self.refresh(order_id)
             st = self.store.get_state(order_id, task_id)
             if st.status is not Status.ACTIVE or st.lease != FOUNDRY_LEASE:
                 raise ValueError(f"{task_id} is not at the foundry.")
             graph = self.graph(order_id)
+            shown = None
+            if accepted and self.order_settings(order_id).foundry == "manual":
+                shown = self._checksums_shown(order_id, task_id, checksums, none_shown)
             self._close_foundry_attempt(order_id, accepted, report)
             self._mark(order_id)
             if accepted:
-                _, wrote = self.store.put_entry(order_id, "orders", f"{task_id}/accepted",
-                                                {"accepted": True, "report": report}, author=task_id,
+                value = {"accepted": True, "report": report}
+                if shown is not None:
+                    value["checksums"] = shown
+                _, wrote = self.store.put_entry(order_id, "orders", f"{task_id}/accepted", value, author=task_id,
                                                 inputs=self._provenance(order_id, task_id))
                 changed = wrote or st.result_version == 0
                 self._land(order_id, task_id, st.claim_inputs, changed, "foundry",
@@ -1741,6 +2427,9 @@ class Engine:
                 "order_cap_usd": Settings.from_dict(order["settings"]).order_cap_usd,
                 "hold": self.holding(order_id),
                 "finished": order["status"] == OrderStatus.FINISHED.value,
+                "finish_text": (self.finish_text(order_id)
+                                if order["status"] == OrderStatus.FINISHED.value else None),
+                "stages": self.stage_money(order_id),
                 "running": order["status"] == OrderStatus.RUNNING.value,
             }
 

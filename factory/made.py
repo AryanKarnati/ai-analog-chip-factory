@@ -42,6 +42,9 @@ FAULT_EXIT = 97                         # the exit code for a mistake of the tes
 FAULT_MARK = "made.py: "
 EMPTY_ANSWER = {"summary": "", "numbers": [], "artifacts": [], "library": [], "requests": [], "tools": [],
                 "journal": [], "seal": [], "decision_needed": None}
+# The words a number of an answer may hold, as in factory/contracts.py: this file also runs alone, in an agent's folder.
+WORDS = {"rung": ("ref", "guess", "model", "spice", "layout"),
+         "page": ("orders", "tests", "library", "requests", "journal", "tools")}
 
 ROOT = Path(__file__).resolve().parent
 _inner: list[str] = []                  # the prefix of the second sandbox, when the factory gave one
@@ -82,7 +85,9 @@ def run(argv, timeout: float = TIMEOUT_S, files: dict | None = None, input: str 
     files: {name: text, bytes or a Path} to put in its folder first, such as a bench of your own. check: raise Failed
     when it ends with another exit code than 0. Paths are relative to its folder: "outputs/plan.py"."""
     argv = shlex.split(argv) if isinstance(argv, str) else [str(a) for a in argv]
+    paths = [a for a in argv if os.sep in a]             # a word like "sealed" is no path, even if a folder has that name
     argv = [a.replace(f"{ROOT}{os.sep}", "") for a in argv]
+    paths = [a.replace(f"{ROOT}{os.sep}", "") for a in paths]
     if argv and argv[0].endswith(".py"):
         argv.insert(0, "python")
     if not argv or argv == ["python"]:
@@ -95,7 +100,7 @@ def run(argv, timeout: float = TIMEOUT_S, files: dict | None = None, input: str 
     if name.startswith(tuple(f"{sub}/" for sub in WORK)) and not _there(folder, name):
         raise Failed(f"{name} is not there")
     for a in argv[1:]:
-        if not _there(folder, a) and _exists(ROOT / a):
+        if not _there(folder, a) and _exists(ROOT / a) and (a in paths or (ROOT / a).is_file()):
             _fault(f"{a} is not in the folder the program runs in. Hand it over with files={{...}}.")
     code, out, err = _process([sys.executable, *argv[1:]] if python else argv, folder, input, timeout, name)
     if check and code != 0:
@@ -187,7 +192,9 @@ def _process(argv: list[str], folder: Path, data: str | None, timeout: float, na
     finally:
         _mine.on = False
     texts, too_much = _listen(proc, data, timeout)
-    _finished(folder)
+    link = _finished(folder)
+    if link:
+        raise Failed(f"{name} left a link that leads out of its folder", link)
     if too_much:
         raise Failed(f"{name} printed more than {MOST_OUTPUT // 1024 ** 2} MB")
     if texts is None:
@@ -239,19 +246,39 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
-def _finished(folder: Path) -> None:
-    """Keep a finished run's folder to read, and drop the oldest ones when they are too big together."""
-    size = 0
-    for where, _, names in os.walk(folder):
+def _finished(folder: Path) -> str | None:
+    """Keep a finished run's folder to read, and drop the oldest ones when they are too big together. Returns the
+    first link in it that leads where only the test can look, if there is one."""
+    size, link = 0, None
+    for where, folders, names in os.walk(folder):
         for name in names:
             try:
                 size += os.lstat(os.path.join(where, name)).st_size
             except OSError:
                 pass
+        for path in (os.path.join(where, name) for name in (*folders, *names)):
+            if link is None and os.path.islink(path) and _leads_out(path, folder):
+                link = os.path.relpath(path, folder)
     with _lock:
         _folders.append((folder, size))
         while len(_folders) > 1 and sum(s for _, s in _folders) > KEEP_BYTES:
             shutil.rmtree(_folders.pop(0)[0], ignore_errors=True)
+    return link
+
+
+def _leads_out(link: str, folder: Path) -> bool:
+    """Whether a link that a run left leads where the program could not look but the test can: the test's own folder,
+    /tmp, /proc or /dev. The test would follow it to a hidden file and take that for the program's work. A link to a
+    process kit or the model is fine: the program can read those itself."""
+    to = os.path.realpath(link)
+    own = (os.path.realpath(folder), *(os.path.realpath(ROOT / sub) for sub in ("inputs", "tools")))
+    if any(_lies_in(to, place) for place in own):
+        return False
+    return any(_lies_in(to, place) for place in (str(ROOT), "/tmp", "/proc", "/dev"))
+
+
+def _lies_in(path: str, folder: str) -> bool:
+    return f"{path}{os.sep}".startswith(f"{folder}{os.sep}")
 
 
 def _last_lines(text: str) -> str:
@@ -321,6 +348,8 @@ def _made_by_agents(name) -> bool:
 def _loads(args) -> None:
     """exec (a code object), import (name, file) and dlopen (file): code from the work folders stays out."""
     name = getattr(args[0], "co_filename", None) or (args[1] if len(args) > 1 else args[0])
+    if isinstance(name, str) and name.startswith("<"):      # <string>: Python's own library builds small classes that way
+        return
     if isinstance(name, (str, bytes)) and _made_by_agents(name):
         _fault(f"The test loads {os.path.relpath(os.fsdecode(name), ROOT)} into itself. Use made.call or made.run.")
 
@@ -337,7 +366,7 @@ def _starts(args) -> None:
 
 def _unpickles(args) -> None:
     _fault(f"The test opens a pickle ({args[0]}.{args[1]}), and a pickle can run code. Read JSON, or numpy and torch "
-           "files without pickles.")
+           "files without pickles, and give a DataLoader no workers.")
 
 
 _WATCHED = {"exec": _loads, "import": _loads, "ctypes.dlopen": _loads, "pickle.find_class": _unpickles,
@@ -392,6 +421,9 @@ def _try_here(names: list[str]) -> int:
     names = names or sorted(p.name for p in ROOT.glob("test_*.py"))
     if not (work / "outputs").is_dir() or not any((work / "outputs").iterdir()):
         print("Nothing is made yet, so every test should fail.")
+    draft, refused = _draft(work / RESULT)
+    for line in refused:
+        print(line)
     passed = 0
     for name in names:
         with tempfile.TemporaryDirectory(prefix="made-") as tmp:
@@ -404,8 +436,7 @@ def _try_here(names: list[str]) -> int:
                 if not (root / sub).exists() and (work / sub).is_dir():
                     (root / sub).symlink_to((work / sub).resolve(), target_is_directory=True)
                 (root / sub).mkdir(exist_ok=True)
-            answer = work / RESULT
-            (root / RESULT).write_bytes(answer.read_bytes() if answer.is_file() else json.dumps(EMPTY_ANSWER).encode())
+            (root / RESULT).write_text(draft, encoding="utf-8")
             env = {**os.environ, "FACTORY_RESULT": str(root / RESULT), "PYTHONDONTWRITEBYTECODE": "1",
                    **{f"FACTORY_{sub.upper()}": str(root / sub) for sub in links}}
             done = subprocess.run([sys.executable, Path(__file__).name, name], cwd=root, env=env, text=True,
@@ -421,7 +452,28 @@ def _try_here(names: list[str]) -> int:
         why = said.get("case") or done.stderr.strip()[-1500:] or 'it ended without its last line {"pass": true or false}'
         print(f"{name}: passed" if ok else f"{name}: failed (exit code {done.returncode}): {why}")
     print(f"{passed} of {len(names)} passed.")
-    return 0 if names and passed == len(names) else 1
+    return 0 if names and passed == len(names) and not refused else 1
+
+
+def _draft(path: Path) -> tuple[str, list[str]]:
+    """The draft of an answer as the factory will read it: a part that is left out or null is empty. And one line for
+    each word in its numbers that the factory does not take: no answer can hold it, whatever a test asks for."""
+    text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "{}"
+    try:
+        draft = json.loads(text)
+    except ValueError:                  # not JSON yet: the tests say so
+        return text, []
+    if not isinstance(draft, dict):
+        return text, []
+    draft = {**EMPTY_ANSWER, **{part: value for part, value in draft.items() if value is not None}}
+    refused = []
+    if isinstance(draft["numbers"], list):
+        draft["numbers"] = [{"unit": "", "note": "", **n} if isinstance(n, dict) else n for n in draft["numbers"]]
+        refused = [f"result.json: the {part} of {n.get('name')} is {n[part]!r}. The factory takes only {', '.join(words)}. "
+                   "A test that asks for another word is wrong."
+                   for n in draft["numbers"] if isinstance(n, dict) for part, words in WORDS.items()
+                   if n.get(part) is not None and n[part] not in words]
+    return json.dumps(draft), refused
 
 
 def main(argv: list[str]) -> int:

@@ -1,4 +1,5 @@
 """Tests for factory/engine.py (DESIGN.md §4). No network, no model calls."""
+import dataclasses
 import threading
 import time
 
@@ -8,6 +9,7 @@ from factory.blueprint import Blueprint
 from factory.contracts import FOUNDRY_LEASE, Attempt, Settings, Status, Step
 from factory.engine import Engine, LeaseLost
 from factory.store import Store
+from factory.tools import ToolRegistry
 
 FIRST_SEVEN = {"trace-ops", "define-evals", "run-reference", "seal-tests",
                "survey-prior", "set-envelope", "clear-rights"}
@@ -624,7 +626,9 @@ def test_whole_order_finishes_with_the_blueprint_sentence(eng, bp):
     assert snap["finished"] and not snap["running"]
     last = eng.store.events(oid, limit=100000)[-1]
     assert last.kind == "finish"
-    assert last.message == bp.raw["meta"]["finished"]
+    assert last.message == eng.finish_text(oid) == \
+        "Dry run finished: every task of order 1 is done and the simulated foundry accepted its files. " \
+        "No chip was designed: the files are placeholders."
 
 
 # ───────────────────────── 14. shapes for the UI ─────────────────────────
@@ -634,7 +638,7 @@ def test_snapshot_and_order_spec_shapes(eng, bp):
     snap = eng.snapshot(oid)
     assert set(snap) == {"order", "counts", "tasks", "ready", "leases", "waiting", "events",
                          "last_event", "spent_usd", "p5_ok", "live", "order_cap_usd", "hold",
-                         "finished", "running"}
+                         "finished", "finish_text", "stages", "running"}
     assert sum(snap["counts"].values()) == 65
     assert set(snap["ready"]) == FIRST_SEVEN
     t = snap["tasks"]["trace-ops"]
@@ -1198,12 +1202,12 @@ def test_rung_gaps_measure_an_estimate_and_ignore_ref_and_missing(eng):
     if eng.state(oid, "define-evals").lease != "loop-01":
         take(eng, oid, "define-evals")
     eng.post(oid, "define-evals", "loop-01", None, body([
-        {"name": "x", "value": 12, "rung": "spice", "checks": "trace-ops/x"},
-        {"name": "z", "value": 3, "rung": "spice", "checks": "trace-ops/w"},
-        {"name": "q", "value": 3, "rung": "spice", "checks": "define-evals/q"}]),
+        {"name": "x", "value": 12, "rung": "model", "checks": "trace-ops/x"},
+        {"name": "z", "value": 3, "rung": "model", "checks": "trace-ops/w"},
+        {"name": "q", "value": 3, "rung": "model", "checks": "define-evals/q"}]),
         dict(eng.state(oid, "define-evals").claim_inputs), None)
     gaps = eng.rung_gaps(oid)
-    assert [(g["from"], g["to"], g["count"]) for g in gaps] == [("guess", "spice", 1)]
+    assert [(g["from"], g["to"], g["count"]) for g in gaps] == [("guess", "model", 1)]
     assert gaps[0]["median"] == pytest.approx(2 / 12) and gaps[0]["worst"] == pytest.approx(2 / 12)
     gap = eng.store.latest(oid, "tests", "rung-gap/define-evals.x").value
     assert gap["estimate"] == {"key": "trace-ops/x", "value": 10, "unit": None}
@@ -1585,3 +1589,750 @@ def test_the_last_posts_attempt_is_kept_and_a_held_post_says_so(eng):
     eng.post(oid, "trace-ops", "loop-01", a, answer(eng, oid, "trace-ops"), {}, None, held=True)
     assert "trace-ops still holds: its earlier result passed its test on the numbers as they are now." in messages(eng, oid)
     assert eng.state(oid, "trace-ops").result_version == 1
+
+
+def test_a_voided_try_counts_but_journals_and_tests_nothing(eng):
+    """A breach of P5 or P8 ends the try: the try counts, and no journal entry or test case is written (round 6)."""
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    assert eng.fail_try(oid, tid, "loop-01", "a maker read the hidden test", None, kind="void") == "retry"
+    st = eng.state(oid, tid)
+    assert st.tries == 2 and st.last_outcome == "fail"
+    assert eng.store.entries(oid, "tests", prefix=f"{tid}/case/", include_hidden=True) == []
+    assert not any(e.value.get("text") == "a maker read the hidden test"
+                   for e in eng.store.entries(oid, "journal", author=tid))
+    ev = eng.store.events(oid)[-1]
+    assert ev.kind == "fail" and ev.message == f"{tid} broke a rule on try 1, so the try was voided."
+
+
+def test_asked_for_lists_each_request_with_its_lab_task_status(eng):
+    oid = new_order(eng)
+    eng.open_request(oid, "set-targets", "block", "Need a bias block", "A bias stage.")
+    eng.open_request(oid, "set-targets", "answer", "Need a value", "What is the value?")
+    assert eng.asked_for(oid, "set-targets") == ["Q-24: Need a bias block (lab-q24, blocked)",
+                                                 "Q-25: Need a value (lab-q25, ready)"]
+    eng.open_request(oid, "lab-q25", "answer", "A lab's own question", "detail")
+    assert eng.asked_for(oid, "lab-q25") == ["Q-26: A lab's own question (noted)"]
+    take(eng, oid, "lab-q25")
+    post_task(eng, oid, "lab-q25")
+    assert eng.asked_for(oid, "lab-q25") == ["Q-26: A lab's own question (noted)"]
+    assert eng.asked_for(oid, "set-targets")[1] == "Q-25: Need a value (lab-q25, done)"
+
+
+def test_a_task_gets_at_most_four_lab_tasks_from_its_requests(eng):
+    oid = new_order(eng)
+    for word in ("one", "two", "three", "four"):
+        eng.open_request(oid, "set-targets", "answer", f"Need {word}", "detail")
+    n = len(eng.task_defs(oid))
+    key = eng.open_request(oid, "set-targets", "answer", "Need five", "detail")
+    assert key == "Q-28"
+    assert len(eng.task_defs(oid)) == n
+    entry = eng.store.latest(oid, "requests", key).value
+    assert entry["status"] == "noted" and entry["lab_task"] is None
+    assert eng.store.events(oid)[-1].message == (
+        "set-targets asked for Need five. It already has 4 lab tasks, so this is only noted on the requests page.")
+    assert eng.asked_for(oid, "set-targets")[-1] == "Q-28: Need five (noted)"
+
+
+def test_a_request_is_the_same_whatever_its_capitals_spaces_or_punctuation(eng):
+    oid = new_order(eng)
+    assert eng.open_request(oid, "set-targets", "block", "Need a bias block!", "A bias stage.") == "Q-24"
+    assert eng.open_request(oid, "set-targets", "block", "need a  bias-block", "other") == "Q-24"
+    assert len(eng.store.entries(oid, "requests")) == len(eng.blueprint.req_ids()) + 1
+
+
+def test_a_lab_task_gets_the_tools_its_kind_needs(eng):
+    oid = new_order(eng)
+    eng.open_request(oid, "set-targets", "block", "Need a block", "A block.")
+    eng.open_request(oid, "set-targets", "answer", "Need an answer", "An answer.")
+    eng.open_request(oid, "set-targets", "tool", "Need a tool", "A tool.")
+    eng.open_request(oid, "set-targets", "test", "Need a test", "A test.")
+    tools = {t.name: t.tools for t in eng.task_defs(oid).values() if t.dynamic}
+    assert tools == {"Lab: Need a block": ("spice-optimize", "run-corners"),
+                     "Lab: Need an answer": ("search-papers",),
+                     "Lab: Need a tool": (), "Lab: Need a test": ()}
+
+
+def test_a_lab_task_first_post_marks_its_request_done_without_making_anything_stale(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    eng.open_request(oid, "trace-ops", "answer", "Need a value", "What is the value?")
+    assert eng.store.latest(oid, "requests", "Q-24").value["status"] == "open"
+    take(eng, oid, "lab-q24")
+    post_task(eng, oid, "lab-q24")
+    assert eng.store.latest(oid, "requests", "Q-24").value["status"] == "done"
+    stale = [e.message for e in eng.store.events(oid) if e.kind == "stale"]
+    assert stale == ["lab-q24 moved. trace-ops reruns on the real numbers."]
+
+
+def test_a_lab_task_adds_the_tool_it_was_asked_for_and_the_asker_gets_it(eng, tmp_path):
+    """DESIGN §7.2: the blueprint's Tools page grows by requests, and nobody else can take the name or overwrite it."""
+    oid, folder = new_order(eng), tmp_path / "work"
+    (folder / "outputs").mkdir(parents=True)
+    script = folder / "outputs" / "fit_tail.py"
+    script.write_text("print('v1')\n", encoding="utf-8")
+
+    def tool(name):
+        return {"tools": [{"name": name, "description": "Fits a tail.", "file": "outputs/fit_tail.py"}]}
+
+    eng.open_request(oid, "trace-ops", "tool", "Need a tail fitter", "Fits the tail of a histogram.")
+    take(eng, oid, "lab-q24")
+    post_task(eng, oid, "lab-q24", extra=tool("fit-tail"), approach_dir=folder)
+    page = eng.store.latest(oid, "tools", "fit-tail")
+    assert (page.author, page.value["ruler"], page.value["builders"], page.value["status"]) == (
+        "lab-q24", False, ["lab-q24"], "ready")
+    defs = eng.task_defs(oid)
+    assert "fit-tail" in defs["lab-q24"].tools
+    assert defs["trace-ops"].tools == (*eng.blueprint.tasks["trace-ops"].tools, "fit-tail")
+    assert "fit-tail" not in defs["profile-ranges"].tools
+    mat = ToolRegistry(eng.blueprint, runs_dir=eng.runs_dir).materialize(
+        oid, eng.store, tmp_path / "tools", list(defs["trace-ops"].tools))
+    assert (tmp_path / "tools" / mat["index"]["fit-tail"]["file"]).read_text(encoding="utf-8") == "print('v1')\n"
+    assert mat["index"]["fit-tail"]["ruler"] is False and mat["index"]["fit-tail"]["description"] == "Fits a tail."
+
+    script.write_text("print('v2')\n", encoding="utf-8")           # its own tool: the lab task may change it later
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["lab-q24"]})
+    take(eng, oid, "lab-q24")
+    post_task(eng, oid, "lab-q24", value=2, extra=tool("fit-tail"), approach_dir=folder)
+    assert eng.store.latest(oid, "tools", "fit-tail").version == 2
+
+    eng.open_request(oid, "set-targets", "tool", "Need another fitter", "The same name again.")
+    take(eng, oid, "lab-q25")
+    post_task(eng, oid, "lab-q25", extra=tool("fit-tail"), approach_dir=folder)
+    assert "lab-q25 may not add fit-tail: lab-q24 made a tool with that name." in messages(eng, oid)
+    for name in ("sim-vs-spice", "../up", "search-papers"):
+        eng.apply_council(oid, "trace-ops", {"choice": "more budget", "reopen": ["lab-q25"]})
+        take(eng, oid, "lab-q25")
+        post_task(eng, oid, "lab-q25", extra=tool(name), approach_dir=folder)
+    assert "lab-q25 tried to change the ruler sim-vs-spice. Rulers change only by council vote." in messages(eng, oid)
+    assert "lab-q25 may not change ../up." in messages(eng, oid)
+    assert eng.store.latest(oid, "tools", "fit-tail").version == 2 and eng.task_defs(oid)["lab-q25"].tools == ()
+
+
+def test_only_a_task_that_was_asked_for_a_tool_adds_one(eng, tmp_path):
+    oid, folder = new_order(eng), tmp_path / "work"
+    (folder / "outputs").mkdir(parents=True)
+    (folder / "outputs" / "x.py").write_text("print('x')\n", encoding="utf-8")
+    offer = {"tools": [{"name": "fit-tail", "description": "", "file": "outputs/x.py"}]}
+    eng.open_request(oid, "trace-ops", "answer", "Need a value", "What is it?")
+    for tid in ("trace-ops", "lab-q24"):
+        take(eng, oid, tid)
+        post_task(eng, oid, tid, extra=offer, approach_dir=folder)
+        assert f"{tid} may not change fit-tail." in messages(eng, oid)
+    assert eng.store.latest(oid, "tools", "fit-tail") is None
+
+
+def test_a_block_lab_may_change_its_maker_tool_like_the_blueprints_lab_tasks(eng):
+    oid = new_order(eng)
+    eng.open_request(oid, "set-targets", "block", "Need a block", "A block.")
+    eng.open_request(oid, "set-targets", "answer", "Need an answer", "An answer.")
+    defs = eng.task_defs(oid)
+    assert defs["lab-q24"].writes == eng.blueprint.tasks["lab-kv"].writes == ("library", "journal", "tools")
+    assert defs["lab-q24"].tools == eng.blueprint.tasks["lab-kv"].tools
+    assert defs["lab-q25"].writes == ("library", "journal")
+
+
+def test_the_blueprints_lab_tasks_answer_their_requests_too(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",), hold=("lab-kv",))
+    assert eng.store.latest(oid, "requests", "Q-22").value["status"] == "planned"
+    assert {eng.store.latest(oid, "requests", q).value["status"] for q in ("Q-16", "Q-18", "Q-19", "Q-21")} == {"done"}
+    assert eng.store.latest(oid, "requests", "Q-18").value["tasks"], "the tasks that cite it stay on the page"
+
+
+# ───────────────────────── round 7: the engine's half of the shared pages ─────────────────────────
+
+LIVE_MANUAL = {"maker": {"type": "claude-code", "model": "opus", "family": "anthropic"}, "foundry": "manual"}
+
+
+def test_finish_text_says_what_the_finish_proves_by_foundry_kind(eng):
+    """Part 1. Each foundry kind gets its own sentence, and the manual one names this order."""
+    oid = new_order(eng)
+    assert eng.finish_text(oid).startswith("Dry run finished: every task of order 1 is done")
+    eng.update_order_settings(oid, Settings.from_dict({**LIVE_MANUAL, "foundry": "dryrun"}))
+    assert eng.finish_text(oid) == ("Every task of order 1 is done. The foundry was simulated, so nobody has checked "
+                                    "or accepted these files yet.")
+    eng.update_order_settings(oid, Settings.from_dict({**LIVE_MANUAL, "foundry": "local-precheck"}))
+    assert eng.finish_text(oid) == ("Every task of order 1 is done. The precheck on this computer passed the signed "
+                                    "files, but no foundry has seen them yet.")
+    second = new_order(eng)
+    eng.update_order_settings(second, Settings.from_dict(LIVE_MANUAL))
+    assert eng.finish_text(second) == eng.blueprint.raw["meta"]["finished"].replace("order 1", "order 2")
+    assert eng.snapshot(second)["finish_text"] is None
+
+
+def test_change_order_writes_one_event_and_tests_every_result_again(eng):
+    """Part 2. The changed fields, nested ones dotted; posted make and lab tasks go stale, one at work restarts."""
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    _lease(eng, oid, "run-reference")                     # at work when the order changes
+    form = dict(eng.store.latest(oid, "orders", "order/form").value)
+    changed = eng.change_order(oid, {**form, "budget_usd": 5000, "targets": {"tokens_per_s": 10000}})
+    assert changed == ["budget_usd", "targets.tokens_per_s"]
+    assert eng.state(oid, "trace-ops").stale is True
+    assert eng.state(oid, "run-reference").restart is True
+    assert eng.state(oid, "sign-access").stale is False
+    assert messages(eng, oid)[-1] == ("A person changed the order: budget_usd none → 5000, "
+                                      "targets.tokens_per_s none → 10000. Every result is tested again on it.")
+    latest = eng.store.latest(oid, "orders", "order/form")
+    assert latest.version == 2 and latest.author == "person" and latest.value["targets"] == {"tokens_per_s": 10000}
+    moved = next(m for m in eng.rerun_context(oid, "trace-ops")["moved"] if m["key"] == "order/form")
+    assert moved["old"] == {"budget_usd": None, "targets.tokens_per_s": None}
+    assert moved["new"] == {"budget_usd": 5000, "targets.tokens_per_s": 10000}
+
+
+def test_change_order_refuses_and_writes_nothing_when_nothing_changed(eng):
+    oid = new_order(eng)
+    form = dict(eng.store.latest(oid, "orders", "order/form").value)
+    count = len(messages(eng, oid))
+    assert eng.change_order(oid, dict(form)) == []
+    assert eng.store.latest(oid, "orders", "order/form").version == 1 and len(messages(eng, oid)) == count
+    eng.store.update_order(oid, status="finished")
+    with pytest.raises(ValueError, match="This order is finished. Place a new one."):
+        eng.change_order(oid, {**form, "budget_usd": 1})
+
+
+def test_an_order_at_the_foundry_cannot_change(eng):
+    """The foundry is checking files that were made for the order as it was."""
+    oid = new_order(eng)
+    _manual_foundry_at_gate(eng, oid)
+    form = dict(eng.store.latest(oid, "orders", "order/form").value)
+    with pytest.raises(ValueError, match="The files are at the foundry. Record its answer first."):
+        eng.change_order(oid, {**form, "budget_usd": 1})
+    assert eng.state(oid, "trace-ops").stale is False
+
+
+def test_change_order_cuts_a_long_value_to_sixty_characters(eng):
+    oid = new_order(eng)
+    form = dict(eng.store.latest(oid, "orders", "order/form").value)
+    eng.change_order(oid, {**form, "note": "x" * 100})
+    shown = messages(eng, oid)[-1].split("note none → ", 1)[1].split(". Every result")[0]
+    assert len(shown) == 60 and shown.endswith("…")
+
+
+def test_library_tools_and_journal_come_from_earlier_orders_and_nothing_hidden(eng, tmp_path, runs_dir):
+    """Part 3. Oldest first, the newest copy wins. Tests, decisions and tripwires stay behind, and so do sealed items."""
+    old = new_order(eng)
+    rel, sha, n = eng._stash_bytes(old, "blocks", "good.py", b"print('good block')\n")
+    eng.store.put_entry(old, "library", "good", {"description": "d", "files": [{"name": "good.py", "path": rel,
+                                                                              "sha256": sha, "bytes": n}],
+                                                 "task": "trace-ops", "rung": "spice"},
+                        author="trace-ops", rung="spice")
+    leak_rel, leak_sha, leak_n = eng._stash_bytes(old, "blocks", "leak.py", b"print('secret item text here')\n")
+    eng.store.put_entry(old, "library", "leak", {"description": "d", "files": [{"name": "leak.py", "path": leak_rel,
+                                                                              "sha256": leak_sha, "bytes": leak_n}],
+                                                 "task": "trace-ops", "rung": "spice"}, author="trace-ops")
+    tool_rel, tool_sha, tool_n = eng._stash_bytes(old, "tools/my-tool", "my_tool.py", b"print('{}')\n")
+    eng.store.put_entry(old, "tools", "my-tool", {"name": "my-tool", "description": "a tool", "ruler": False,
+                                                 "status": "ready", "path": tool_rel, "sha256": tool_sha,
+                                                 "builders": ["trace-ops"]}, author="trace-ops")
+    d = eng.task_def(old, "trace-ops")
+    eng.store.update_order_task(old, dataclasses.replace(d, tools=(*d.tools, "my-tool")))
+    eng._graphs.pop(old, None)
+    eng.journal(old, "trace-ops", "a case that broke it", "case")
+    eng.journal(old, "trace-ops", "a finding", "finding")
+    eng.journal(old, "trace-ops", "a council note", "council")
+    eng.store.put_entry(old, "tests", "trace-ops/open", {"text": "open"}, author="checker")
+    eng.store.put_entry(old, "tests", "trace-ops/hidden", {"text": "hidden"}, author="checker", hidden=True)
+    eng.store.put_entry(old, "tests", "seal-tests/sealed/items", {"items": ["secret item text here"]},
+                        author="factory", hidden=True)
+    eng.store.put_entry(old, "tests", "trace-ops/decision/1", {"choice": "x"}, author="council")
+    new = new_order(eng)
+    lib = eng.store.latest(new, "library", "good")
+    assert lib.author == "factory" and lib.rung == "spice"
+    assert lib.value["from"] == {"order": old, "name": "Test order", "process": None}
+    assert (runs_dir / new / rel).read_bytes() == b"print('good block')\n"
+    assert eng.store.latest(new, "library", "leak") is None
+    assert eng.store.latest(new, "tools", "my-tool").value["from"]["order"] == old
+    assert "my-tool" in eng.task_def(new, "trace-ops").tools
+    assert sorted(e.key.split("/", 1)[1] for e in eng.store.entries(new, "journal")) == \
+        sorted(e.key.split("/", 1)[1] for e in eng.store.entries(old, "journal")
+               if e.value["kind"] in ("case", "finding"))
+    assert all(e.value["from"]["order"] == old for e in eng.store.entries(new, "journal"))
+    assert {e.author for e in eng.store.entries(new, "journal") if e.value["text"] == "a finding"} == {"trace-ops"}
+    assert eng.store.entries(new, "tests") == []
+    assert ("Order 2 starts with 1 library block, 1 tool and 2 journal entries from earlier orders."
+            in messages(eng, new))
+
+
+def _library_block(eng, oid, name, description="d") -> None:
+    rel, sha, n = eng._stash_bytes(oid, "blocks", f"{name}.py", f"print('{name}')\n".encode())
+    eng.store.put_entry(oid, "library", name, {"description": description, "task": "trace-ops", "files": [
+        {"name": f"{name}.py", "path": rel, "sha256": sha, "bytes": n}]}, author="trace-ops")
+
+
+def test_a_live_order_never_starts_with_what_a_dry_run_made_up(eng):
+    """And a dry run never starts with a live order's work. Each block keeps the order it was first made in."""
+    dry = new_order(eng)
+    _library_block(eng, dry, "made-up")
+    eng.update_settings(Settings.from_dict(LIVE_MANUAL))
+    live = new_order(eng)
+    assert eng.store.entries(live, "library") == []
+    _library_block(eng, live, "real")
+    second = new_order(eng)
+    assert [e.key for e in eng.store.entries(second, "library")] == ["real"]
+    third = new_order(eng)                                  # it finds the block in both earlier live orders
+    assert eng.store.latest(third, "library", "real").value["from"]["order"] == live
+    eng.update_settings(Settings())
+    assert [e.key for e in eng.store.entries(new_order(eng), "library")] == ["made-up"]
+
+
+def test_words_that_hold_a_sealed_item_and_unfinished_tools_stay_behind(eng):
+    """A sealed item may hide in a description or in a journal line, not only in a file."""
+    old = new_order(eng)
+    eng.store.put_entry(old, "tests", "seal-tests/sealed/items", {"items": ["secret item text here"]},
+                        author="factory", hidden=True)
+    _library_block(eng, old, "tells", description="it answers: secret item text here")
+    _library_block(eng, old, "fine")
+    eng.journal(old, "trace-ops", "it broke on: secret item text here", "case")
+    eng.journal(old, "trace-ops", "it broke on a long prompt", "case")
+    rel, sha, _ = eng._stash_bytes(old, "tools/half", "half.py", b"print('{}')\n")
+    eng.store.put_entry(old, "tools", "half", {"name": "half", "status": "missing", "path": rel, "sha256": sha},
+                        author="factory")
+    new = new_order(eng)
+    assert [e.key for e in eng.store.entries(new, "library")] == ["fine"]
+    assert [e.value["text"] for e in eng.store.entries(new, "journal")] == ["it broke on a long prompt"]
+    assert eng.store.latest(new, "tools", "half") is None
+
+
+def test_inheritance_is_skipped_when_a_file_changed(eng, runs_dir):
+    """Part 3. A block whose file no longer matches its sha256 is left out."""
+    old = new_order(eng)
+    rel, sha, n = eng._stash_bytes(old, "blocks", "b.py", b"print(1)\n")
+    eng.store.put_entry(old, "library", "b", {"description": "d", "files": [{"name": "b.py", "path": rel,
+                                                                           "sha256": sha, "bytes": n}]},
+                        author="trace-ops")
+    (runs_dir / old / rel).write_bytes(b"print('changed')\n")
+    new = new_order(eng)
+    assert eng.store.latest(new, "library", "b") is None
+    assert not any("starts with" in m for m in messages(eng, new))
+
+
+def test_a_changed_ruler_tests_every_posted_task_that_lists_it_in_one_event(eng, tmp_path):
+    """Part 4. The task that asked is left out; the event names what was judged."""
+    oid = new_order(eng)
+    src = tmp_path / "check_trace.py"
+    src.write_text("print('{}')\n", encoding="utf-8")
+    eng.register_ruler(oid, "freeze-spec", "trace-requirements", src, "Checks the trace.")
+    claim_post(eng, oid, "trace-ops")
+    src2 = tmp_path / "check_trace2.py"
+    src2.write_text("print('{\"ok\": 1}')\n", encoding="utf-8")
+    d = eng.task_def(oid, "trace-ops")                  # trace-ops lists the ruler too, so it judged the ruler
+    eng.store.update_order_task(oid, dataclasses.replace(d, tools=(*d.tools, "trace-requirements")))
+    eng._graphs.pop(oid, None)
+    before = len(messages(eng, oid))
+    assert eng.change_ruler(oid, "freeze-spec", "trace-requirements", src2, "Stricter.", {"id": 7, "reopen": []})
+    new = messages(eng, oid)[before:]
+    assert new == ["The council accepted freeze-spec's change to the ruler trace-requirements. "
+                   "What it judged is tested again: trace-ops."]
+    assert eng.state(oid, "trace-ops").stale is True
+
+
+def test_a_tool_version_change_reruns_the_tasks_whose_redo_says_so(eng):
+    """Part 5. flow-check's redo says a tool version changes, and it lists read-pdk, so it goes stale."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"))
+    assert eng.state(oid, "flow-check").stale is False
+    eng._stale_on_tool_change(oid, {"read-pdk"}, exclude="device-data")
+    assert eng.state(oid, "flow-check").stale is True
+    assert eng.state(oid, "device-data").stale is False
+    assert eng._stale_on_tool_change(oid, {"check-rules"}, exclude="flow-check") == []
+
+
+def test_a_ruler_that_another_checker_writes_reruns_the_task_whose_redo_says_so(eng, tmp_path):
+    """Part 5, the ruler hook. flow-check posted while check-rules was missing; mvm-layout's checker then writes it."""
+    oid = new_order(eng)
+    st = eng.state(oid, "flow-check")
+    st.status, st.result_version = Status.DONE, 1
+    eng.store.save_state(st)
+    src = tmp_path / "check_rules.py"
+    src.write_text("print('{}')\n", encoding="utf-8")
+    assert eng.register_ruler(oid, "mvm-layout", "check-rules", src, "Runs the rule deck.") is True
+    assert eng.state(oid, "flow-check").stale is True
+
+
+def test_the_process_kit_change_reruns_flow_check_and_is_not_a_tool(eng):
+    """Part 5. The first look only stores; a changed version reruns flow-check; the key never counts as a move."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"))
+    assert eng.check_machine(oid, {"ngspice": "42"}) == []
+    assert not any("This computer changed" in m for m in messages(eng, oid))
+    assert eng.check_machine(oid, {"ngspice": "42"}) == []
+    assert eng.check_machine(oid, {"ngspice": "43"}) == ["ngspice"]
+    assert messages(eng, oid)[-1] == "This computer changed: ngspice 42 → 43. flow-check runs again."
+    assert eng.state(oid, "flow-check").stale is True
+    assert eng.store.latest(oid, "tools", "machine/versions").value == {"ngspice": "43"}
+    assert eng.store.latest(oid, "tools", "machine/versions").author == "factory"
+    assert Engine._never_moves("machine/versions") is True
+
+
+def test_a_rung_above_the_tasks_own_is_kept_at_its_rung_with_one_error(eng):
+    """Part 6. define-evals is a ref task: it may post guess or model, never spice."""
+    oid = new_order(eng)
+    rung_for = Engine._rung_for
+    ref, guess = eng.task_def(oid, "define-evals"), eng.task_def(oid, "set-targets")
+    assert [rung_for(ref, r) for r in ("spice", "model", "ref", "guess", None)] == \
+        ["ref", "model", "ref", "guess", "ref"]
+    assert [rung_for(guess, r) for r in ("model", "guess", "ref")] == ["guess", "guess", "guess"]
+    take(eng, oid, "define-evals")
+    eng.post(oid, "define-evals", "loop-01", None, {
+        "summary": "s", "numbers": [{"name": "x", "value": 1, "rung": "spice"}], "artifacts": [], "library": [],
+        "requests": [], "tools": [], "journal": [], "decision_needed": None},
+        dict(eng.state(oid, "define-evals").claim_inputs), None)
+    assert eng._find_latest(oid, "define-evals/x").rung == "ref"
+    assert messages(eng, oid).count("define-evals claimed a rung it does not reach for x. They are kept at ref.") == 1
+
+
+def _lease(eng, oid, tid, loop="loop-01"):
+    """The loop holds tid: take it, unless an earlier take already put it on this loop's lease."""
+    if eng.state(oid, tid).lease != loop:
+        take(eng, oid, tid, loop)
+
+
+def _post_estimate(eng, oid, value=10, unit="nJ", band=(5, 8)):
+    """trace-ops posts its estimate x, with the band it assumed (DESIGN 5.5 band)."""
+    _lease(eng, oid, "trace-ops")
+    number = {"name": "x", "value": value, "rung": "guess", "unit": unit}
+    if band is not None:
+        number["band"] = list(band)
+    eng.post(oid, "trace-ops", "loop-01", None, {
+        "summary": "s", "numbers": [number], "artifacts": [], "library": [], "requests": [], "tools": [],
+        "journal": [], "decision_needed": None}, dict(eng.state(oid, "trace-ops").claim_inputs), None)
+
+
+def _measure(eng, oid, value, unit="nJ", checks="trace-ops/x"):
+    """define-evals measures x again at the model rung and names the estimate it checks."""
+    _lease(eng, oid, "define-evals")
+    eng.post(oid, "define-evals", "loop-01", None, {
+        "summary": "s", "numbers": [{"name": "x", "value": value, "rung": "model", "unit": unit, "checks": checks}],
+        "artifacts": [], "library": [], "requests": [], "tools": [], "journal": [], "decision_needed": None},
+        dict(eng.state(oid, "define-evals").claim_inputs), None)
+
+
+def test_a_number_outside_the_band_reopens_the_estimates_task(eng):
+    """Part 7. The band is stored beside the notes; a measurement outside it reopens the estimate's task."""
+    oid = new_order(eng)
+    _post_estimate(eng, oid)
+    assert eng.store.latest(oid, "orders", "trace-ops/bands").value == {"x": [5.0, 8.0]}
+    _measure(eng, oid, 12)
+    assert eng.state(oid, "trace-ops").stale is True
+    assert eng.state(oid, "define-evals").stale is False
+    assert Engine._never_moves("trace-ops/bands")
+    assert "define-evals measured trace-ops/x outside its band. trace-ops runs again." in messages(eng, oid)
+    assert any(e.data == {"band": "trace-ops/x"} for e in eng.store.events(oid, limit=10000))
+
+
+def test_a_bad_band_is_ignored_and_a_value_inside_the_band_reopens_nothing(eng):
+    oid = new_order(eng)
+    _post_estimate(eng, oid, band=(9, 3))                  # low above high: not a band
+    assert eng.store.latest(oid, "orders", "trace-ops/bands") is None
+    oid = new_order(eng)
+    _post_estimate(eng, oid, band=(5, 8))
+    for value in (6, 5, 8):                                # the ends belong to the band
+        eng._band_check(oid, "define-evals", "trace-ops/x", value, None)
+    _measure(eng, oid, 6)
+    assert eng.state(oid, "trace-ops").stale is False
+
+
+def test_units_that_differ_are_not_compared(eng):
+    """Part 7 (coordinator rule). A value in nJ is never checked against a band in pJ, and the same units are."""
+    oid = new_order(eng)
+    _post_estimate(eng, oid, value=6, unit="pJ")
+    eng._band_check(oid, "define-evals", "trace-ops/x", 12, "nJ")
+    assert eng.state(oid, "trace-ops").stale is False and eng.state(oid, "trace-ops").reopened == []
+    assert "define-evals measured trace-ops/x in nJ, but its band is in pJ, so they were not compared." in \
+        [e.value["text"] for e in eng.store.entries(oid, "journal", author="define-evals")]
+    eng._band_check(oid, "define-evals", "trace-ops/x", 12, "pJ")
+    assert eng.state(oid, "trace-ops").stale is True
+
+
+def test_a_unit_that_is_missing_is_compared_as_before(eng):
+    oid = new_order(eng)
+    _post_estimate(eng, oid, value=6, unit=None, band=(5, 8))
+    _measure(eng, oid, 12, unit="nJ")
+    assert eng.state(oid, "trace-ops").stale is True
+
+
+def test_a_task_is_never_reopened_for_its_own_estimate(eng):
+    oid = new_order(eng)
+    _post_estimate(eng, oid)
+    eng._band_check(oid, "trace-ops", "trace-ops/x", 12, "nJ")
+    assert eng.state(oid, "trace-ops").reopened == []
+
+
+def test_a_band_reopens_at_most_three_times_per_estimate(eng):
+    """Part 7. The fourth outside value is only a finding."""
+    oid = new_order(eng)
+    _post_estimate(eng, oid)
+    for _ in range(4):
+        eng._band_check(oid, "define-evals", "trace-ops/x", 12, "nJ")
+    assert sum(1 for m in messages(eng, oid)
+               if m == "define-evals measured trace-ops/x outside its band. trace-ops runs again.") == 3
+    assert any(e.value["text"] == "define-evals measured trace-ops/x outside its band again. It was reopened 3 "
+               "times for this already." for e in eng.store.entries(oid, "journal", author="define-evals"))
+
+
+def test_the_fallback_starts_with_the_runner_up_of_the_newest_decision(eng):
+    """Part 8. The task's own decision first; a need's decision when the task has none."""
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "use the table"})
+    assert eng.state(oid, "trace-ops").approach_hint == "use the table"
+    eng.apply_decision(oid, "trace-ops", {"question": "Which?", "choice": "A", "argument": "A is simpler",
+                                          "runner_up": "B, a bias-first sizing"})
+    assert eng.runner_up(oid, "trace-ops") == {"task": "trace-ops", "question": "Which?",
+                                               "runner_up": "B, a bias-first sizing"}
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "use the table"})
+    assert eng.state(oid, "trace-ops").approach_hint == "The fallback is: B, a bias-first sizing. use the table"
+    eng.apply_decision(oid, "set-targets", {"question": "Q?", "choice": "C", "argument": "",
+                                            "runner_up": "D"})
+    assert eng.runner_up(oid, "set-targets") == {"task": "set-targets", "question": "Q?", "runner_up": "D"}
+
+
+def test_a_need_decision_gives_the_fallback_hint_its_runner_up(eng):
+    """Part 8. profile-ranges needs trace-ops, so trace-ops' runner-up is its fallback."""
+    oid = new_order(eng)
+    eng.apply_decision(oid, "trace-ops", {"question": "Which?", "choice": "A", "argument": "",
+                                          "runner_up": "B"})
+    eng.apply_council(oid, "profile-ranges", {"choice": "the fallback", "argument": "try again"})
+    assert eng.state(oid, "profile-ranges").approach_hint == "The fallback is: B. try again"
+
+
+def test_a_signature_shows_each_needs_newest_decision(eng):
+    """Part 9. covers() adds the newest council decision of each need, or None."""
+    oid = new_order(eng)
+    assert all(c["decision"] is None for c in eng.covers(oid, "set-targets"))
+    eng.apply_decision(oid, "define-evals", {"question": "Q?", "choice": "C", "argument": "why", "tripwire": "t"})
+    got = {c["task"]: c["decision"] for c in eng.covers(oid, "set-targets")}
+    assert got["define-evals"] == {"question": "Q?", "choice": "C", "argument": "why", "tripwire": "t"}
+
+
+def _manual_foundry_at_gate(eng, oid):
+    """Manual foundry, with the foundry step waiting for the files."""
+    eng.update_order_settings(oid, Settings.from_dict(LIVE_MANUAL))
+    drive_until(eng, oid, sign=("sign-access",), hold=("foundry-accept",))
+    eng.sign(oid, "sign-tapeout", "Ada")
+    take(eng, oid, "foundry-accept")
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+
+
+def test_the_manual_foundry_needs_checksums_or_none_shown(eng, monkeypatch):
+    """Part 9. Checksums are checked against the signed files; the record says what the foundry showed."""
+    oid = new_order(eng)
+    _manual_foundry_at_gate(eng, oid)
+    with pytest.raises(ValueError, match="Paste the checksums the foundry shows, or say that it shows none."):
+        eng.foundry_result(oid, "foundry-accept", True, "ok")
+    with pytest.raises(ValueError, match="The foundry holds a file that was not signed: "):
+        eng.foundry_result(oid, "foundry-accept", True, "ok", checksums="ab" * 32)
+    eng.foundry_result(oid, "foundry-accept", True, "ok", none_shown=True)
+    assert eng.store.latest(oid, "orders", "foundry-accept/accepted").value["checksums"] == "the foundry showed none"
+
+
+def test_the_checksums_must_cover_every_signed_gds_file(eng, monkeypatch):
+    """Part 9. A signed .gds file with no checksum shown is refused, and a matching set is accepted."""
+    oid = new_order(eng)
+    _manual_foundry_at_gate(eng, oid)
+    signed = [{"task": "finish-gdsii", "name": "chip.GDS", "sha256": "ab" * 32},
+              {"task": "finish-gdsii", "name": "notes.txt", "sha256": "cd" * 32}]
+    monkeypatch.setattr(eng, "_signed_files", lambda order_id, task_id: signed)
+    with pytest.raises(ValueError, match="The foundry shows no checksum for chip.GDS."):
+        eng.foundry_result(oid, "foundry-accept", True, "ok", checksums="cd" * 32)
+    eng.foundry_result(oid, "foundry-accept", True, "ok", checksums=f"{'ab' * 32}\n{'cd' * 32}")
+    assert eng.store.latest(oid, "orders", "foundry-accept/accepted").value["checksums"] == "all equal the signed ones"
+
+
+def test_requests_no_lab_task_answers_are_done_when_their_tasks_post(eng):
+    """Part 10. A planned request is done once every task it names has posted."""
+    oid = new_order(eng)
+    eng.store.put_entry(oid, "requests", "Q-90", {"status": "planned", "tasks": ["trace-ops", "define-evals"]},
+                        author="factory")
+    _lease(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    assert eng.store.latest(oid, "requests", "Q-90").value["status"] == "planned"
+    _lease(eng, oid, "define-evals")
+    post_task(eng, oid, "define-evals")
+    assert eng.store.latest(oid, "requests", "Q-90").value["status"] == "done"
+    eng.store.put_entry(oid, "requests", "Q-91", {"status": "planned", "tasks": []}, author="factory")
+    eng._finish_planned(oid)
+    assert eng.store.latest(oid, "requests", "Q-91").value["status"] == "planned"      # nothing posted for it
+
+
+def test_stage_money_caps_the_task_and_its_stage(eng):
+    """Part 11. A posted spend cap for the stage; money_left takes the smaller room; the stage can end a try."""
+    oid = new_order(eng)
+    stage = eng.task_def(oid, "trace-ops").stage
+    take(eng, oid, "trace-ops")
+    eng.add_spend(oid, "trace-ops", 3)
+    eng.store.put_entry(oid, "orders", f"trace-ops/spend_cap_{stage}_usd", 10, author="trace-ops")
+    assert eng.stage_money(oid)[stage] == {"spent": 3.0, "cap": 10.0}
+    assert eng.money_left(oid, "trace-ops") == pytest.approx(2.0)
+    eng.store.put_entry(oid, "orders", f"trace-ops/spend_cap_{stage}_usd", 4, author="trace-ops")
+    assert eng.money_left(oid, "trace-ops") == pytest.approx(1.0)       # the stage's room is the smaller one
+    eng.store.put_entry(oid, "orders", f"trace-ops/spend_cap_{stage}_usd", 10, author="trace-ops")
+    assert eng.snapshot(oid)["stages"][stage]["cap"] == 10.0
+    eng.add_spend(oid, "trace-ops", 7, counts_to_cap=False)
+    assert eng.fail_try(oid, "trace-ops", "loop-01", "case", None) == "council"
+
+
+def test_a_cap_that_is_not_a_positive_number_does_not_count(eng):
+    oid = new_order(eng)
+    stage = eng.task_def(oid, "trace-ops").stage
+    eng.store.put_entry(oid, "orders", f"trace-ops/spend_cap_{stage}_usd", 0, author="trace-ops")
+    assert eng.stage_money(oid)[stage]["cap"] is None
+
+
+def test_more_budget_raises_the_stage_cap_to_the_larger_room(eng):
+    oid = new_order(eng)
+    stage = eng.task_def(oid, "trace-ops").stage
+    eng.store.put_entry(oid, "orders", f"trace-ops/spend_cap_{stage}_usd", 10, author="trace-ops")
+    eng.add_spend(oid, "trace-ops", 10, counts_to_cap=False)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "argument": "more money"})
+    assert eng.state(oid, "trace-ops").cap_usd == 10.0
+    assert eng.stage_money(oid)[stage]["cap"] == 20.0          # max(2 * 10, 10 spent + the task's new cap 10)
+    assert eng.store.latest(oid, "orders", f"stage-cap/{stage}").author == "council"
+    assert Engine._never_moves(f"stage-cap/{stage}")
+
+
+def test_a_new_maker_tool_version_reruns_a_posted_task_whose_redo_says_so(eng, tmp_path):
+    """Part 5, the post hook. flow-check lists trace-model and its redo says a tool version changes."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"))
+    d = eng.task_def(oid, "flow-check")
+    eng.store.update_order_task(oid, dataclasses.replace(d, tools=(*d.tools, "trace-model")))
+    eng._graphs.pop(oid, None)
+    eng.store.update_order(oid, status="running")          # a finished order hands out no work: reopen it for the test
+    st = eng.state(oid, "trace-ops")
+    st.stale = True                                        # trace-ops reruns, so it may post a new tool
+    eng.store.save_state(st)
+    eng.refresh(oid, force=True)
+    _lease(eng, oid, "trace-ops")
+    approach = tmp_path / "maker"
+    approach.mkdir()
+    (approach / "m.py").write_text("print('{}')\n", encoding="utf-8")
+    ans = answer(eng, oid, "trace-ops", value=2, extra={"tools": [
+        {"name": "trace-model", "file": "m.py", "description": "a new version"}]})
+    eng.post(oid, "trace-ops", "loop-01", None, ans, dict(eng.state(oid, "trace-ops").claim_inputs), approach)
+    assert eng.store.latest(oid, "tools", "trace-model").value["description"] == "a new version"
+    assert eng.state(oid, "flow-check").stale is True
+    assert eng.state(oid, "trace-ops").stale is False       # the poster is not reopened for its own tool
+
+
+def test_a_closing_council_sits_again_once_all_before_it_stands_still(eng):
+    """Round 7. predict-lock is tested again only when nothing before it is changing and it is not waiting already."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    assert eng.state(oid, "predict-lock").status is Status.DONE
+    st = eng.state(oid, "fault-sim")
+    st.stale = True
+    eng.store.save_state(st)
+    eng.refresh(oid, force=True)
+    assert eng.sit_again(oid, "predict-lock") is False and eng.state(oid, "predict-lock").stale is False
+    _lease(eng, oid, "fault-sim")
+    post_task(eng, oid, "fault-sim")                       # the same numbers as before: nothing moves
+    assert eng.state(oid, "predict-lock").stale is False
+    assert eng.sit_again(oid, "predict-lock") is True and eng.state(oid, "predict-lock").stale is True
+    assert eng.sit_again(oid, "predict-lock") is False, "it waits already"
+
+
+# ───────────────────────── round 8: what the second live trial showed (DESIGN §4.8) ─────────────────────────
+
+def test_a_request_for_what_another_task_makes_links_the_two_and_starts_no_lab_task(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    before = len(eng.task_defs(oid))
+    key = eng.open_request(oid, "trace-ops", "answer", "The list of prior chips", "Which chips?", made_by="survey-prior")
+    e = eng.store.latest(oid, "requests", key).value
+    assert (e["status"], e["lab_task"], e["tasks"]) == ("planned", None, ["survey-prior"])
+    assert len(eng.task_defs(oid)) == before, "survey-prior makes it already"
+    assert eng.state(oid, "trace-ops").extra_uses == ["survey-prior"]
+    assert eng.asked_for(oid, "trace-ops") == [
+        f"{key}: The list of prior chips (survey-prior, {eng.state(oid, 'survey-prior').status.value})"]
+    assert messages(eng, oid)[-1] == ("trace-ops asked for The list of prior chips. survey-prior makes it, so trace-ops "
+                                      "runs again on what survey-prior posts.")
+    assert eng.state(oid, "trace-ops").stale is False
+    _lease(eng, oid, "survey-prior")
+    post_task(eng, oid, "survey-prior")
+    assert eng.state(oid, "trace-ops").stale is True, "it runs again on the survey's numbers"
+    assert eng.store.latest(oid, "requests", key).value["status"] == "done"
+
+
+def test_a_request_to_a_task_that_stands_on_the_one_that_asks_is_only_noted(eng):
+    """They would wait for each other."""
+    oid = new_order(eng)
+    assert "trace-ops" in eng.task_def(oid, "profile-ranges").needs
+    key = eng.open_request(oid, "trace-ops", "answer", "The ranges", "Which?", made_by="profile-ranges")
+    assert eng.store.latest(oid, "requests", key).value["status"] == "noted"
+    assert eng.state(oid, "trace-ops").extra_uses == []
+    assert eng.asked_for(oid, "trace-ops") == [f"{key}: The ranges (noted)"]
+
+
+def test_an_input_is_not_linked_twice_and_an_unknown_maker_leaves_an_ordinary_request(eng):
+    oid = new_order(eng)
+    assert "define-evals" in eng.task_def(oid, "run-reference").uses
+    eng.open_request(oid, "run-reference", "answer", "The scorecard", "Which prompts?", made_by="define-evals")
+    assert eng.state(oid, "run-reference").extra_uses == []
+    for n, wrong in enumerate(("nobody", "run-reference", "sign-access", "")):
+        key = eng.open_request(oid, "run-reference", "answer", f"Need {'abcd'[n]}", "?", made_by=wrong)
+        assert eng.store.latest(oid, "requests", key).value["lab_task"] == f"lab-q{key[2:]}", wrong
+
+
+def test_the_council_can_let_a_requested_lab_task_go_and_the_order_goes_on(eng):
+    """A request for something this computer lacks must not stop the order: no request goes to a person."""
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={"requests": [
+        {"kind": "tool", "title": "A GPU", "detail": "To measure tokens/J."}]})
+    assert eng.state(oid, "trace-ops").extra_uses == ["lab-q24"]
+    assert eng.optional(oid, "lab-q24") and not eng.optional(oid, "trace-ops")
+    take(eng, oid, "lab-q24", loop="loop-02")
+    eng.apply_council(oid, "lab-q24", {"choice": "the fallback", "argument": "There is no GPU here."})
+    st = eng.state(oid, "lab-q24")
+    assert st.status is Status.DONE and st.lease is None and st.max_tries == 3
+    assert messages(eng, oid)[-1] == "The council let lab-q24 go. The order goes on without it."
+    assert eng.state(oid, "trace-ops").extra_uses == [] and eng.state(oid, "trace-ops").stale is False
+    e = eng.store.latest(oid, "requests", "Q-24").value
+    assert e["status"] == "noted" and e["let_go"] == "There is no GPU here."
+    assert eng.asked_for(oid, "trace-ops") == ["Q-24: A GPU (the council let it go: There is no GPU here.)"]
+    assert eng.store.latest(oid, "library", "lab-q24/summary").value == \
+        "Not made. The council let this request go: There is no GPU here."
+    for tid in eng.task_defs(oid):                        # what the loops took on the way to these two
+        if (lease := eng.state(oid, tid).lease) is not None:
+            eng.release(oid, tid, lease, "not now")
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"))
+    assert order_status(eng, oid) == "finished"
+
+
+def test_only_a_lab_task_that_never_posted_can_be_let_go(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    eng.apply_council(oid, "trace-ops", {"choice": "the fallback", "argument": "Take the plain way."})
+    st = eng.state(oid, "trace-ops")
+    assert st.status is Status.ACTIVE and st.max_tries == 5 and st.approach_hint == "Take the plain way."
+    post_task(eng, oid, "trace-ops", extra={"requests": [{"kind": "answer", "title": "A value", "detail": "Which?"}]})
+    take(eng, oid, "lab-q24", loop="loop-02")
+    post_task(eng, oid, "lab-q24", loop="loop-02")
+    assert not eng.optional(oid, "lab-q24"), "trace-ops may stand on it now"
+
+
+def test_a_makers_request_keeps_who_makes_it_and_an_empty_unit_is_none(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops", extra={
+        "numbers": [{"name": "count", "value": 3, "unit": "", "rung": None, "page": None, "note": ""}],
+        "requests": [{"kind": "answer", "title": "Prior chips", "detail": "Which?", "made_by": "survey-prior"}]})
+    assert eng.state(oid, "trace-ops").extra_uses == ["survey-prior"]
+    page = eng.home_page(oid, "trace-ops")
+    assert eng.store.latest(oid, page, "trace-ops/count").unit is None
+
+
+def test_a_lab_tasks_own_numbers_stay_with_its_order_and_its_block_goes_along(eng):
+    """Lab tasks write their numbers and summary on the library page too. A second order crashed on them."""
+    old = new_order(eng)
+    _library_block(eng, old, "lab-kv-block")
+    eng.store.put_entry(old, "library", "lab-kv/gain", 3, author="lab-kv", rung="spice")
+    eng.store.put_entry(old, "library", "lab-kv/summary", "Made it.", author="lab-kv")
+    eng.store.put_entry(old, "library", "lab-kv/artifacts", {"files": []}, author="lab-kv")
+    new = new_order(eng)
+    assert [e.key for e in eng.store.entries(new, "library")] == ["lab-kv-block"]

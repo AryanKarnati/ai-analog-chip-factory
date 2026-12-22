@@ -56,8 +56,8 @@ class Blueprint:
         return sorted({tool for t in self.task_list for tool in t.tools})
 
     def is_ruler(self, name: str) -> bool:
-        """A ruler is a tool the maker may never change (checksum-locked)."""
-        return name not in self.maker_tools
+        """A ruler is a tool of the blueprint that the maker may never change (checksum-locked)."""
+        return name in self.tool_names() and name not in self.maker_tools
 
     def tool_builders(self, name: str) -> list[str]:
         """Tasks that may build the tool, as exported in the blueprint's toolBuilders (empty if none)."""
