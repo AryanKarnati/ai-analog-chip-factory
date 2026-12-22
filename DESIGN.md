@@ -148,19 +148,19 @@ tests) never runs inside the lock.
 ```
 posted(t)        = state(t).result_version >= 1
 needs_on_pages   = all(posted(n) for n in def.needs)
+holds_still      = every task in graph.before(t) is posted, not stale and not active      (§5.5 T)
 if state.status == ACTIVE (lease held):  stays ACTIVE
-elif not posted(t):  status = (PERSON if kind == 'person' else READY) if needs_on_pages else BLOCKED
-# kind 'outside' only: needs_on_pages also requires every need DONE (posted, not stale, not active),
-# so the foundry only ever receives files whose signature is current.
-elif state.stale:    status = PERSON if kind == 'person' else READY
-else:                status = DONE
+kind person:   DONE if posted and not stale, else PERSON if holds_still, else BLOCKED
+kind outside:  BLOCKED unless holds_still, else DONE if posted and not stale, else READY
+others:        DONE if posted and not stale, else READY if posted or needs_on_pages, else BLOCKED
 ```
 
 `refresh(order_id)` applies `_derive` to every task, expires leases (`lease_expires < now` and lease is a loop) and
 checks the finish line. It logs only transitions: blocked→ready `"{id} is ready: everything it needs is on the pages."`,
 →person `"{id} is waiting for a person."`. These sentences are the blueprint's (graph.js); reuse them verbatim.
 
-A task whose need is rerunning still has that need's last result on the pages, so its lock stays open.
+A task whose need is rerunning still has that need's last result on the pages, so its lock stays open. The two
+exceptions are a signature and the foundry step (§5.5 T).
 
 **Finish line:** every task posted, not stale, not active → order `finished`, `finished_at` set, event kind
 `finish` with message `blueprint.raw["meta"]["finished"]`.
@@ -263,8 +263,8 @@ A lab task's own requests are recorded on the page but create no further lab tas
   `req` ids as `{"status":"planned","tasks":[…]}`. Status `running` if `settings.autostart` else `paused`.
   Event kind `order`: `"Order {n} placed: {model}. Every task waits for its needs, and tasks with none are ready."`
 - `sign(order_id, task_id, signer: str, note: str = "")`: allowed only for kind `person` in status PERSON, else
-  `ValueError` with a plain sentence. Before signing, every need must be DONE (not stale, not active), else
-  `ValueError("{need} is rerunning. Sign once it posts again.")` — this is sign-tapeout's own test: the signature
+  `ValueError` with a plain sentence. Before signing, everything upstream must hold still (§5.5 T), else
+  `ValueError("{task} is rerunning. Sign once it posts again.")` — this is sign-tapeout's own test: the signature
   covers the files the predictions were made on. Writes `{task}/signature` =
   `{"signer","note","signed_at","covers":{need: result_version}}`, then the same as a post (result_version += 1,
   inputs = covers, DONE, propagate). Event kind `sign`: for `sign-access` →
@@ -624,6 +624,53 @@ artifacts. `engine.covers(order_id, task_id) -> [{"task", "name", "version", "su
 the sign dialog shows. A signer's name is required. The bundle checks every file against the signed checksum; a
 mismatch is a rejection with that report.
 
+**Q. Only this computer, only this page.** The server has no login. It answers only when the Host header names this
+computer (or a name given with `serve --host/--allow-host`), and it refuses a POST, PUT or DELETE that another web
+site sends (Origin or Sec-Fetch-Site from elsewhere). Otherwise any page open in the person's browser could start a
+live order or sign one. No other site may show the dashboard in a frame.
+
+**R. Tests run in the sandbox too.** A test runs code that agents wrote: the maker's files and the checker's tests. In a
+live order with the sandbox, every test, check and ruler self-test starts under bubblewrap (`machine.jail`): the disk is
+read-only, the person's private files and the whole runs folder are hidden, `/tmp` is empty, there is no network, and
+only the test's own folder can be written. Its environment (`machine.test_env`) carries no secret-looking variable and
+no login of the agents. Every test, also outside the sandbox, reads the factory's own `inputs/` and `tools/`, never the
+maker's copies: a maker that edits a limit in its folder changes nothing. The sandbox shows them read-only. Checked on 2026-12-21: torch, ngspice and KLayout work inside it, and starting it takes 20 ms.
+
+**S. Agents know their limits.** The maker's and the checker's prompts say how many minutes and dollars the call has, and
+that an unfinished answer is lost when they run out.
+
+**T. Nothing that cannot be taken back while something before it is changing.** A signature and the foundry step wait
+until every task upstream of them (`graph.before`: through needs and uses, without tasks that can only run after them)
+has posted, is not stale and is not running. Until then the task is `blocked`, and the snapshot's `waits_for` names what
+it waits for. The task loop asks `engine.holds_still` once more right before it submits. A profile of the dry run found
+why: a rerun that had not reached the GDSII yet left the old signature valid for some seconds, and a loop sent the old
+files to the foundry.
+
+**U. A rerun tests the earlier result first (P6, P7).** An input moved, so the task runs again. The checker brings its
+test up to date (W), and then the test judges the result of the last post, as it is, on the inputs as they are now. If
+it passes, that result is posted again unchanged: `result_version` stays, so nothing that stands on it moves, and no
+maker was called. If it fails, the maker starts, and its prompt says what failed. That is not a failed try. A number
+decides here, not a maker's word. Without this, the floorplan and the ten layouts, which stand on each other, redo each
+other again and again; with it, a block that still fits its box stays as it is. It is the blueprint's own `staleKeep`
+(a rerun keeps a share of the work), and the dry run uses that number as the chance that an earlier result still holds.
+- `engine.last_post` gives the attempt whose folder holds the result (`state.post_attempt`); its `answer.json` holds the
+  answer. Every posted file must still have the posted sha256. If anything is missing or different, the maker runs.
+- The attempt has the role `recheck` and costs nothing, except for a red team where the oracle is judgment.
+- It is skipped when the council reopened the task to be made differently (V), and after the first try of a run.
+
+**V. A reopened task knows why.** `state.reopened` keeps `{by, question, choice, argument, ruler}` for each decision that
+reopened the task, or for the foundry's rejection. The maker and the checker read it as "REOPENED while <task> was
+decided: ...", and the person sees it beside the signature. Without it a maker would see that nothing moved, and post the
+same result again. A reason that arrives while the task runs starts the try over; one that arrives after the last look is
+kept, and the task goes straight back to the ready list. A post settles the reasons its run has read. `ruler` is set when
+the council changed a ruler: then the result only has to be tested again with it. The council cannot reopen the task that
+is deciding, or the foundry step (only a rejection or a new signature does that).
+
+**W. The checker keeps its test.** When a test must change (a moved input, a new case, a decision, a problem), the checker
+starts with the earlier test in `tests/open/` and `tests/hidden/`, and with its canary. The prompt says to keep every part
+that is still right. So the work is always judged by the same ruler, and an update costs less than a new test. A checker
+that stopped before the end is a problem, even though its folder holds an earlier test.
+
 ---------------------------------------------------------------------------------------------------
 
 ## 6. Agents (backends/, prompts.py, council.py)
@@ -729,6 +776,8 @@ find_model(form) -> str | None           form["model_path"] if it is a folder, e
 sandbox_available() -> bool              bwrap and socat are found by which() and bwrap really starts
 facts() -> dict                          {"python","packages","programs","pdks","cpus","memory_gb","sandbox"} for the prompts
 preflight(settings, form=None) -> list   [{"id","ok","name","why","fix"}]: is this machine ready for this order?
+test_env() -> dict[str, str]             agent_env() without the agents' own login variables, for tests and rulers
+jail(root, hide=(), shown={}) -> list    the bubblewrap prefix that runs one test: only root can be written (§5.5 R)
 ```
 `python -m factory setup [--sandbox] [--lab] [--model HF_ID]` (setup.py; no flag = sandbox and lab) prepares it, all
 inside the repo and without root: it unpacks bubblewrap and socat from the Ubuntu or Debian archive into `.tools/`,

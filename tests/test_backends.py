@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+import factory
 from factory.backends import ClaudeCodeBackend, CommandBackend, DryRunBackend, make_backend
 from factory.backends.claude_code import SANDBOX_MISSING, sandbox_available
 from factory.contracts import MAKER_SCHEMA, AgentCall, AgentConfig, Settings
@@ -24,6 +25,36 @@ def _fake_claude_is_executable():
     mode = FAKE_CLAUDE.stat().st_mode
     if not mode & stat.S_IXUSR:
         os.chmod(FAKE_CLAUDE, mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class _MachineStub:
+    """Stands in for factory/machine.py: fixed secret paths, the real PATH lookup, no sandbox unless the tests say so."""
+
+    def __init__(self):
+        self.secrets: list[str] = []
+        self.env_seen: list[dict] = []
+
+    def which(self, name):
+        return shutil.which(name)  # looked up at call time, so a test's monkeypatched shutil.which applies
+
+    def agent_env(self):
+        env = dict(os.environ)
+        self.env_seen.append(env)
+        return env
+
+    def secret_paths(self):
+        return list(self.secrets)
+
+    def sandbox_available(self):
+        return bool(shutil.which("bwrap") and shutil.which("socat"))
+
+
+@pytest.fixture(autouse=True)
+def machine(monkeypatch):
+    stub = _MachineStub()
+    monkeypatch.setitem(sys.modules, "factory.machine", stub)
+    monkeypatch.setattr(factory, "machine", stub, raising=False)
+    return stub
 
 
 def _call(workdir: Path, role="maker", kind="make", try_n=1, approach=0, **meta_extra) -> AgentCall:
@@ -309,13 +340,14 @@ def test_claude_code_ok_mode(tmp_path, fake_claude, monkeypatch):
     for flag, value in [
         ("--output-format", "stream-json"),
         ("--model", "opus"),
-        ("--permission-mode", "bypassPermissions"),
+        ("--permission-mode", "dontAsk"),
         ("--tools", "Bash,Read,Write,Edit,Glob,Grep"),
         ("--max-budget-usd", "1.50"),
         ("--effort", "high"),
     ]:
         assert argv[argv.index(flag) + 1] == value, flag
     assert "--verbose" in argv and "--safe-mode" in argv and "--no-session-persistence" in argv
+    assert "bypassPermissions" not in argv
     assert json.loads(argv[argv.index("--json-schema") + 1]) == MAKER_SCHEMA
 
     # transcript holds every line, on_event got readable lines
@@ -339,6 +371,60 @@ def test_claude_code_model_override_and_roles_tools(tmp_path, fake_claude):
     assert argvs[2][argvs[2].index("--tools") + 1] == ""
     assert "--max-budget-usd" not in argvs[0]
     assert "--effort" not in argvs[0]
+    # the allow rules per role (DESIGN §5.5 K)
+    assert entries[0]["settings"]["permissions"]["allow"] == [
+        "Bash", "Read", "Glob", "Grep", f"Edit(/{(tmp_path / 'm').resolve()}/**)"]
+    assert entries[1]["settings"]["permissions"]["allow"] == ["Read", "Glob", "Grep"]
+    assert entries[2]["settings"]["permissions"]["allow"] == []
+
+
+def test_claude_code_checker_is_allowed_to_write_only_its_folder(tmp_path, fake_claude):
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    workdir = tmp_path / "checker-folder"
+    backend.run(_cc_call(workdir, role="checker"))
+    entry = _logged(fake_claude)[-1]
+    assert entry["settings"]["permissions"]["allow"] == [
+        "Bash", "Read", "Glob", "Grep", f"Edit(/{workdir.resolve()}/**)"]
+    assert entry["argv"][entry["argv"].index("--tools") + 1] == "Bash,Read,Write,Edit,Glob,Grep"
+
+
+def test_web_tools_only_for_web_calls_of_web_roles(tmp_path, fake_claude):
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    web_maker = _cc_call(tmp_path / "wm")
+    web_maker.web = True
+    backend.run(web_maker)
+    entry = _logged(fake_claude)[-1]
+    assert entry["argv"][entry["argv"].index("--tools") + 1] == "Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch"
+    assert entry["settings"]["permissions"]["allow"][-2:] == ["WebSearch", "WebFetch"]
+
+    web_red = _call_role_web(tmp_path / "wr", "redteam")
+    backend.run(web_red)
+    entry = _logged(fake_claude)[-1]
+    assert entry["argv"][entry["argv"].index("--tools") + 1] == "Read,Glob,Grep,WebSearch,WebFetch"
+
+    web_council = _call_role_web(tmp_path / "wc", "council")
+    backend.run(web_council)
+    entry = _logged(fake_claude)[-1]
+    assert entry["argv"][entry["argv"].index("--tools") + 1] == ""
+    assert entry["settings"]["permissions"]["allow"] == []
+
+    plain = _cc_call(tmp_path / "pm")
+    backend.run(plain)
+    entry = _logged(fake_claude)[-1]
+    assert "WebSearch" not in json.dumps(entry["argv"]) and "WebSearch" not in json.dumps(entry["settings"])
+
+
+def _call_role_web(workdir: Path, role: str) -> AgentCall:
+    call = _cc_call(workdir, role=role)
+    call.web = True
+    return call
+
+
+def test_claude_code_gets_its_process_env_from_machine(tmp_path, fake_claude, machine):
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "envcheck"))
+    assert res.ok, res.error
+    assert machine.env_seen, "the process env came from machine.agent_env()"
 
 
 def test_claude_code_error_mode(tmp_path, fake_claude, monkeypatch):
@@ -380,12 +466,82 @@ def test_claude_code_timeout_kills_process(tmp_path, fake_claude, monkeypatch):
         os.kill(pid, 0)
 
 
-def test_claude_code_missing_cli(tmp_path, monkeypatch):
+def test_claude_code_missing_cli_is_unavailable(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CODE_BIN", str(tmp_path / "no-such-claude"))
     backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
     res = backend.run(_cc_call(tmp_path / "missing"))
     assert res.ok is False
-    assert "Claude Code CLI not found" in res.error
+    assert res.unavailable is True
+    assert res.error == "Claude Code is not installed."
+
+
+# ───────────────────────── the service being away (DESIGN §5.5 E) ─────────────────────────
+
+def test_rate_limit_rejected_is_unavailable_with_retry_time(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "limit")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "limit"))
+    assert res.ok is False and res.unavailable is True
+    assert res.error == "Claude's usage limit is reached."
+    assert res.retry_at == 1900000000.0
+    assert res.cost_usd == pytest.approx(0.002), "cost is still reported for a failed call"
+
+
+def test_overloaded_status_is_unavailable_without_retry_time(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "overloaded")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "busy"))
+    assert res.unavailable is True and res.retry_at is None
+    assert res.error == "Claude is overloaded right now."
+
+
+def test_ordinary_api_error_is_a_failed_try_not_away(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "apierr")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "apierr"))
+    assert res.ok is False and res.unavailable is False
+    assert "bad request" in res.error
+
+
+def test_budget_stop_is_not_away_even_with_limit_text(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "budget")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "budget"))
+    assert res.ok is False and res.unavailable is False
+    assert res.cost_usd == pytest.approx(0.5)
+
+
+def test_allowed_rate_limit_warning_on_a_success_is_never_unavailable(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "warning")
+    monkeypatch.setenv("FAKE_CLAUDE_OUTPUT", json.dumps({"summary": "fine", "numbers": []}))
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "warn"))
+    assert res.ok and res.unavailable is False
+
+
+def test_login_failure_without_a_result_is_unavailable(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "login")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "login"))
+    assert res.ok is False and res.unavailable is True
+    assert res.error == "Claude Code is not logged in. Run `claude` once and log in."
+
+
+def test_plain_failures_keep_their_old_errors(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "error")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "plainerr"))
+    assert res.unavailable is False and "fake failure" in res.error
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "noresult")
+    res = backend.run(_cc_call(tmp_path / "plainnores"))
+    assert res.unavailable is False
+
+
+def test_timeout_and_cancel_are_not_away(tmp_path, fake_claude, monkeypatch):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "sleep")
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings())
+    res = backend.run(_cc_call(tmp_path / "slow", timeout_s=1))
+    assert res.unavailable is False and res.error == "timed out after 1 s"
 
 
 # ───────────────────────── command backend ─────────────────────────
@@ -595,11 +751,13 @@ def test_deny_rules_for_folders_and_files(tmp_path, fake_claude, monkeypatch):
     assert res.ok, res.error
     f, d, l = folder.resolve(), db.resolve(), later.resolve()
     assert _sent_settings(fake_claude) == {
-        "permissions": {"deny": [
-            f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)",
-            f"Read(/{d})", f"Edit(/{d})",
-            f"Read(/{l})", f"Edit(/{l})", f"Read(/{l}/**)", f"Edit(/{l}/**)",
-        ]},
+        "permissions": {
+            "allow": ["Bash", "Read", "Glob", "Grep", f"Edit(/{(tmp_path / 'work').resolve()}/**)"],
+            "deny": [
+                f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)",
+                f"Read(/{d})", f"Edit(/{d})",
+                f"Read(/{l})", f"Edit(/{l})", f"Read(/{l}/**)", f"Edit(/{l}/**)",
+            ]},
     }
     assert str(f).startswith("/")
 
@@ -639,13 +797,15 @@ def test_settings_file_is_deleted_when_the_call_fails(tmp_path, fake_claude, mon
     assert not Path(settings_arg).exists()
 
 
-def test_no_settings_flag_when_nothing_to_deny_and_no_sandbox(tmp_path, fake_claude, monkeypatch):
+def test_settings_flag_is_always_sent_with_the_allow_rules(tmp_path, fake_claude, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
     _fake_which(monkeypatch, present=())
     backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="auto"))
     res = backend.run(_call_with_deny(tmp_path / "bare", []))
     assert res.ok, res.error
-    assert _sent_settings(fake_claude) is None
+    assert _sent_settings(fake_claude) == {"permissions": {
+        "allow": ["Bash", "Read", "Glob", "Grep", f"Edit(/{(tmp_path / 'bare').resolve()}/**)"],
+        "deny": []}}
 
 
 def test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist(tmp_path, fake_claude, monkeypatch):
@@ -660,7 +820,9 @@ def test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist(tmp_path, fake_c
     sent = _sent_settings(fake_claude)
     f = str(folder.resolve())
     assert sent == {
-        "permissions": {"deny": [f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)"]},
+        "permissions": {
+            "allow": ["Bash", "Read", "Glob", "Grep", f"Edit(/{(tmp_path / 'work').resolve()}/**)"],
+            "deny": [f"Read(/{f})", f"Edit(/{f})", f"Read(/{f}/**)", f"Edit(/{f}/**)"]},
         "sandbox": {
             "enabled": True,
             "autoAllowBashIfSandboxed": True,
@@ -712,3 +874,45 @@ def test_required_with_programs_present_sends_the_sandbox(tmp_path, fake_claude,
     res = backend.run(_call_with_deny(tmp_path / "req-ok", [tmp_path / "x.sqlite"]))
     assert res.ok, res.error
     assert _sent_settings(fake_claude)["sandbox"]["failIfUnavailable"] is True
+
+
+def test_secret_paths_join_the_deny_rules_and_the_sandbox_denial(tmp_path, fake_claude, monkeypatch, machine):
+    monkeypatch.setenv("FAKE_CLAUDE_MODE", "ok")
+    _fake_which(monkeypatch, present=("bwrap", "socat"))
+    secret = tmp_path / ".ssh"
+    secret.mkdir()
+    machine.secrets = [str(secret)]
+    folder = tmp_path / "checker"
+    folder.mkdir()
+    backend = ClaudeCodeBackend(AgentConfig("claude-code"), _settings(sandbox="auto"))
+    res = backend.run(_call_with_deny(tmp_path / "work", [folder, secret]))
+    assert res.ok, res.error
+    sent = _sent_settings(fake_claude)
+    s_abs = str(secret.resolve())
+    assert f"Read(/{s_abs}/**)" in sent["permissions"]["deny"]
+    assert sent["permissions"]["deny"].count(f"Read(/{s_abs})") == 1, "a path given twice is denied once"
+    assert sent["sandbox"]["filesystem"]["denyRead"] == [str(folder.resolve()), s_abs]
+
+
+def test_command_backend_away_text_on_failure_is_unavailable(tmp_path):
+    script = "import sys; sys.stderr.write('Error: usage limit reached for this key'); sys.exit(2)"
+    cfg = AgentConfig("command", "x", "other", command=[sys.executable, "-c", script])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "away"))
+    assert res.ok is False and res.unavailable is True
+    program = Path(sys.executable).name
+    assert res.error == f"{program}'s usage limit is reached.", "the sentence names the program, not Claude"
+
+
+def test_command_backend_plain_failure_is_not_unavailable(tmp_path):
+    script = "import sys; sys.stderr.write('boom'); sys.exit(2)"
+    cfg = AgentConfig("command", "x", "other", command=[sys.executable, "-c", script])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "plain"))
+    assert res.ok is False and res.unavailable is False
+    assert "command exit 2" in res.error
+
+
+def test_command_backend_uses_the_agent_env(tmp_path, machine):
+    cfg = AgentConfig("command", "x", "other", command=[sys.executable, "-c", "import json; print(json.dumps({'a': 1}))"])
+    res = CommandBackend(cfg, _settings()).run(_cc_call(tmp_path / "envc"))
+    assert res.ok, res.error
+    assert machine.env_seen

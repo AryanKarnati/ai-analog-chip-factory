@@ -16,7 +16,8 @@ EMPTY_ANSWER = {"summary": "made", "numbers": [], "artifacts": [], "library": []
 
 
 class PostingTaskLoop:
-    """Stands in for factory.taskloop.TaskLoop: posts an empty answer for the task it was given."""
+    """Stands in for factory.taskloop.TaskLoop: posts an empty answer for the task it was given (seal-tests seals two
+    made-up items)."""
 
     def __init__(self, engine, fail_first: int = 0, delay: float = 0.0):
         self.engine = engine
@@ -34,7 +35,13 @@ class PostingTaskLoop:
         if failing:
             raise RuntimeError("the fake maker fell over")
         st = self.engine.state(order_id, task_id)
-        self.engine.post(order_id, task_id, loop_id, None, dict(EMPTY_ANSWER), dict(st.claim_inputs), None)
+        answer, folder = dict(EMPTY_ANSWER), None
+        if "seal-tests" in self.engine.task_def(order_id, task_id).tools:
+            folder = self.engine.runs_dir / "fake-maker"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "items.json").write_text('["one", "two"]', encoding="utf-8")
+            answer["seal"] = [{"file": "items.json"}]
+        self.engine.post(order_id, task_id, loop_id, None, answer, dict(st.claim_inputs), folder)
 
 
 @pytest.fixture

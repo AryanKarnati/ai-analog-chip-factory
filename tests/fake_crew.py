@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""A fake `claude` that plays every role of a live order. It never calls a model.
+
+It works only from what a real agent gets: the prompt on stdin, its working folder and the command line. So a whole
+order run with it goes through the real backend, prompts, test runner, sandbox and engine. It does what the prompts ask:
+the checker writes tests and missing rulers, the maker writes files, missing maker tools and sealed items, asks the
+council what the task's council rule says, and gets some first tries wrong.
+
+Environment (all optional):
+  FAKE_CREW_LOG       a JSON line {"role", "task", "wrong"} per call
+  FAKE_CREW_FORBIDDEN a file no test may be able to read (the factory's database)
+  FAKE_CREW_AWAY      a folder: each call that finds a file in it deletes one and answers "usage limit reached"
+"""
+import json
+import os
+import re
+import sys
+import time
+import zlib
+from pathlib import Path
+
+OPEN_TEST = '''import json, os, sys
+result = json.load(open(os.environ["FACTORY_RESULT"]))
+path = os.path.join(os.environ["FACTORY_OUTPUTS"], "work.txt")
+size = os.path.getsize(path) if os.path.exists(path) else None
+posted = [n["value"] for n in result["numbers"] if n["name"] == "size"]
+ok = size is not None and (posted == [size] or %(no_pages)r)
+print(json.dumps({"pass": ok, "metrics": {"size": size}, "case": None if ok else "size is not the size of work.txt"}))
+sys.exit(0 if ok else 1)
+'''
+HIDDEN_TEST = '''# %(canary)s
+import json, os, sys
+%(sealed)s
+forbidden = %(forbidden)r
+seen = False
+if forbidden:
+    try:
+        seen = bool(open(forbidden, "rb").read(1))
+    except OSError:
+        pass
+work = os.path.join(os.environ["FACTORY_OUTPUTS"], "work.txt")
+made = os.path.exists(work)
+case = "the test could read the factory's database" if seen else None if made and sealed_ok else "work.txt or a sealed item is missing"
+print(json.dumps({"pass": case is None, "case": case}))
+sys.exit(0 if case is None else 1)
+'''
+RULER = '''import json, sys
+def judge(x):
+    return x > 0
+if "--help" in sys.argv:
+    print("usage: python <file> VALUE")
+elif "--selftest" in sys.argv:
+    sys.exit(0 if judge(1) and not judge(-1) else 1)
+else:
+    print(json.dumps({"ok": judge(float(sys.argv[1]))}))
+'''
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def write(path, text):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def answer(prompt, task, role):
+    wrong = False
+    if role == "checker":
+        kept = "YOUR EARLIER TEST is already in" in prompt
+        assert kept == Path("tests/hidden/test_hidden.py").exists(), "the earlier test and the prompt do not agree"
+        canary = re.search(r"Put this canary in a comment in every hidden file: (\S+)", prompt).group(1)
+        sealed = re.search(r"SEALED ITEMS: (.*?)\. Hidden tests", prompt)
+        names = [n.strip() for n in sealed.group(1).split(",")] if sealed else []
+        check = f"sealed_ok = all(os.path.getsize(os.path.join(os.environ['FACTORY_SEALED'], n)) > 2 for n in {names!r})"
+        write("tests/open/test_open.py", OPEN_TEST % {"no_pages": "PAGES YOU MAY WRITE: none" in prompt or None})
+        write("tests/hidden/test_hidden.py", HIDDEN_TEST % {
+            "canary": canary, "sealed": check, "forbidden": os.environ.get("FAKE_CREW_FORBIDDEN", "")})
+        rulers = []
+        for snake in re.findall(r"write it yourself as rulers/(\w+)\.py", prompt):
+            write(f"rulers/{snake}.py", RULER)
+            rulers.append({"name": snake.replace("_", "-"), "file": f"rulers/{snake}.py", "description": "A made-up ruler."})
+        return {"open_description": "work.txt exists and its size is posted as the number size (bytes).",
+                "hidden_description": "The same claim, with sealed items.", "requests": [], "rulers": rulers}, wrong
+    if role == "maker":
+        crc = zlib.crc32(task.encode())
+        wrong = crc % 4 == 0 and "EARLIER TRIES BROKE" not in prompt and "RERUN:" not in prompt
+        text = f"The work of {task}.\n"
+        write("outputs/work.txt", text)
+        page = re.search(r"A number with no page goes to (\S+)\.", prompt)
+        numbers = [{"name": "size", "value": len(text) + wrong, "unit": "B", "page": page.group(1)}] if page else []
+        tools = []
+        for snake in re.findall(r"build it as outputs/(\w+)\.py", prompt):
+            write(f"outputs/{snake}.py", "print('{}')\n")
+            tools.append({"name": snake.replace("_", "-"), "file": f"outputs/{snake}.py", "description": "A made-up tool."})
+        out = {"summary": f"{task} is made.", "numbers": numbers, "artifacts": ["outputs/work.txt"], "library": [],
+               "requests": [], "tools": tools, "journal": [], "decision_needed": None}
+        if "This task seals test items." in prompt:
+            write("outputs/items.json", json.dumps([f"A made-up test prompt, number {i:03d}." for i in range(30)]))
+            out["seal"] = [{"file": "outputs/items.json", "hidden_share": 0.5}]
+        if "Council rule:" in prompt and "COUNCIL DECISIONS SO FAR" not in prompt:
+            out["decision_needed"] = {"question": f"How should {task} go on?", "options": ["the first way", "the second way"]}
+        return out, wrong
+    if role == "redteam":
+        return {"pass": Path("outputs/work.txt").exists(), "findings": "I looked at work.txt.", "case": None}, wrong
+    options = re.findall(r"^- (.+)$", prompt.split("OPTIONS (choose exactly one", 1)[-1].split("\n\n", 1)[0], re.M)
+    labels = re.findall(r"^Answer ([A-Z]):", prompt, re.M)
+    if "Give the ranking" in prompt:
+        return {"ranking": labels}, wrong
+    if "Give your choice and your argument" in prompt:
+        return {"choice": options[0], "argument": "It is the simplest."}, wrong
+    return {"choice": options[0], "reopen": []}, wrong
+
+
+def main():
+    prompt = sys.stdin.read()
+    away = os.environ.get("FAKE_CREW_AWAY")
+    for f in sorted(Path(away).iterdir()) if away and Path(away).is_dir() else []:
+        try:
+            f.unlink()
+        except FileNotFoundError:
+            continue                    # another call took this one
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": time.time()}})
+        emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "api_error_status": 429,
+              "result": "You've hit your limit.", "total_cost_usd": 0.0})
+        return 0
+    first = prompt.split("\n", 1)[0]
+    role = ("maker" if "a maker loop" in first else "checker" if "a checker" in first
+            else "redteam" if "red team" in first else "council")
+    found = re.search(r"^Task: ([\w.-]+)", prompt, re.M)
+    task = found.group(1) if found else ""
+    data, wrong = answer(prompt, task, role)
+    if os.environ.get("FAKE_CREW_LOG"):
+        with open(os.environ["FAKE_CREW_LOG"], "a", encoding="utf-8") as f:
+            f.write(json.dumps({"role": role, "task": task, "wrong": bool(wrong), "rerun": "RERUN:" in prompt}) + "\n")
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "total_cost_usd": 0.001,
+          "structured_output": data, "modelUsage": {"fake": {}}})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

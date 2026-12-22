@@ -144,3 +144,16 @@ def test_cycle_raises_value_error(bp: Blueprint) -> None:
 
     with pytest.raises(ValueError):
         Graph([task("a", "b"), task("b", "a")], bp.stage_order)
+
+
+def test_before_is_everything_upstream_except_what_runs_after(bp: Blueprint) -> None:
+    """DESIGN 5.5 T: what must hold still before a signature. A lab task that a signature's own input asked for, but
+    that needs the signature first, is left out: the two would wait for each other."""
+    graph = Graph(bp.task_list, bp.stage_order)
+    assert graph.before("sign-access") == ["survey-prior"]
+    before = graph.before("foundry-accept")
+    assert {"sign-tapeout", "finish-gdsii", "attn-layout", "lab-kv", "trace-ops"} <= set(before)
+    assert "foundry-accept" not in before and before == [t for t in graph.rank if t in before]
+    asked = Graph(bp.task_list, bp.stage_order, extra_uses={"survey-prior": ["lab-kv", "define-evals"]})
+    assert "sign-access" in asked.tasks["lab-kv"].needs
+    assert set(asked.before("sign-access")) == {"survey-prior", "define-evals"}

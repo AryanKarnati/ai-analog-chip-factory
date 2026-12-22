@@ -53,40 +53,52 @@ Run an order without the dashboard:
 
 ## Live mode: real AI agents
 
-In **Settings**, pick the **Live** preset, or run `python -m factory order --live`. Maker, checker and council seats
-then run as real agents through the **Claude Code CLI** (`claude -p`), under your own Claude login. No API key is
-needed. Every agent works in its own folder under `runs/<order>/` and can run `ngspice`, `klayout` and Python there.
+In live mode, makers, checkers and council seats run as real agents through the **Claude Code CLI** (`claude -p`),
+under your own Claude login. No API key is needed. Every agent works in its own folder under `runs/<order>/` and can
+run `ngspice`, `klayout` and Python there.
 
-Things to know before you go live:
+**1. Prepare this computer once.** Everything goes inside this folder, and nothing needs `sudo`:
 
-- **Cost.** Every task has a spend cap (`cap_usd`, default $5 per run). When a task reaches it, the council decides
-  among more budget, another approach, the fallback, or parking the order. The dashboard shows the spend per task and
-  per order. The live preset starts with 3 loops and 1 approach per task, to keep costs down.
-- **Safety.** Live agents run shell commands on this machine, in their task folder.
-  - Install `bubblewrap` and `socat` (`sudo apt install bubblewrap socat`). Their commands then run in Claude Code's
-    sandbox: they can't reach the factory's server or read its database, and they can't write outside their folder.
-  - Without those two programs, the dashboard shows **No sandbox**. Deny rules still block the agents' file tools
-    from the database and the checkers' folders, and every transcript is scanned for attempts to reach the factory's
-    controls. A determined agent with a shell could still get around this, so run live orders on a machine or VM you
-    are comfortable giving that access to.
-  - The **Sandbox** setting chooses `auto` (use it when installed), `required` (refuse to run live agents without
-    it) or `off`.
+```sh
+.venv/bin/python -m factory setup                                      # the sandbox and the agents' Python (about 2 GB)
+.venv/bin/python -m factory setup --model roneneldan/TinyStories-1M    # the Pilot order's model weights
+.venv/bin/python -m factory doctor                                     # what is ready, and how to fix what is not
+```
+
+**2. Place a live order.** In **Settings**, press **Use live**, then place a **Pilot** order. It waits until you press
+**Start**. The start box lists what is ready on this computer and what the order may spend.
+
+What to know before you press Start:
+
+- **Cost.** There are two limits, both in Settings:
+  - Each task run has a spend cap (default $5). At the cap, the council chooses more budget, another approach, the
+    fallback, or parking the order.
+  - The whole order has an AI spend limit (live default $50). At the limit the order parks and waits for you.
+- **Usage limits.** When Claude's usage limit is reached, the order waits and goes on by itself when the limit
+  resets. Waiting never counts as a failed try.
+- **Safety.** Live agents run shell commands on this computer.
+  - With the sandbox (step 1), their commands can write only in their own folder. They have no network, and they
+    can't see the factory's database, the checkers' folders or your private files, such as `~/.ssh`.
+  - The agents' file tools may change only their own folder, with or without the sandbox.
+  - Without the sandbox the dashboard shows **No sandbox**: a determined agent with a shell could still get around the
+    rules, so use a machine you are comfortable giving that access to. Set **Sandbox** to `required` to refuse live
+    agents without it.
 - **Rule P5** says the checker comes from another model family. With only Claude configured, maker and checker share a
   family, and the dashboard shows a P5 warning. Set the checker to another family's CLI in Settings (the `command`
-  backend: an argv template with `{prompt_file}`, `{workdir}`, `{model}`, `{schema_file}`). For example, the
-  installed `gemini` CLI can serve as the checker.
-- **Hidden tests.** Hidden tests live only in the database and in throwaway folders while they run. The checker's
-  own transcript is deleted once its tests are stored. Every maker folder and transcript is scanned for the hidden
-  tests' canary strings. A hit voids the try and is written to the journal as a P5 breach.
+  backend: an argv template with `{prompt_file}`, `{workdir}`, `{model}`, `{schema_file}`). For example, the `gemini`
+  CLI can serve as the checker.
+- **Hidden tests** live only in the database and in throwaway folders that makers can't open. Every maker folder and
+  transcript is scanned for them. A hit voids the try and is written to the journal as a P5 breach.
+- **Measuring tools (rulers).** 11 are built in. The first checker that needs a missing one writes it, with a self-test.
+  From then on it is locked: a maker can only propose a change, and the council votes on it.
 - **What a real order needs.** The blueprint's own tasks need real resources:
-  - the model's weights and a machine that can run them (`run-reference`);
+  - the model's weights and a computer that can run the model;
   - a signed process-kit agreement (`sign-access`);
   - the foundry's rule decks;
   - weeks of agent work.
 
-  The open process kits found on this machine (SKY130, IHP SG13G2) suit a pilot order. The software runs the
-  blueprint faithfully; whether the agents can finish every task of a real 8-billion-weight chip is what a real
-  order will show.
+  The open process kits (SKY130, IHP SG13G2) suit a pilot order. The software runs the blueprint faithfully; whether
+  the agents can finish every task of a real 8-billion-weight chip is what a real order will show.
 
 ## How the blueprint maps to the code
 
@@ -96,7 +108,8 @@ Things to know before you go live:
 | Task loop: claim → read → test first → make → test → post → unlock | `factory/taskloop.py`, `factory/testrun.py` |
 | Six shared pages, versions, provenance | `factory/store.py` (SQLite at `runs/factory.sqlite`) |
 | Checkers, makers, council seats | `factory/backends/` (dry run, Claude Code, any CLI), `factory/prompts.py`, `factory/council.py` |
-| Tools page, ruler locks | `factory/tools/` (11 real wrappers for ngspice, KLayout, checksums and scoring; the others are built by tasks) |
+| Tools page, ruler locks | `factory/tools/` (11 real wrappers for ngspice, KLayout, checksums and scoring; makers build the maker tools, checkers write missing rulers) |
+| This computer: sandbox, Python, model files, readiness | `factory/machine.py`, `factory/setup.py` |
 | The foundry | `factory/foundry.py` (dry run, local precheck, or manual: record the foundry's answer in the dashboard) |
 | Dashboard | `web/`, served by `factory/server.py`; the live work graph reuses the blueprint's own `graph.js` |
 
@@ -105,10 +118,11 @@ Things to know before you go live:
 ## Tests
 
 ```sh
-.venv/bin/python -m pytest -q
+./test.sh                    # every test, in parallel (about 80 seconds)
+./test.sh engine taskloop    # only some files
 ```
 
-The suite makes no model calls and needs no network. It includes a whole dry-run order run to the finish.
+The suite makes no model calls and needs no network. It includes whole dry-run orders run to the finish.
 
 ## Layout
 
@@ -118,4 +132,6 @@ factory/         the factory (python -m factory ...)
 web/             the dashboard
 tests/           the test suite
 runs/            orders, agents' folders and the database (not committed)
+.tools/ .lab/    the sandbox programs and the agents' Python, made by `setup` (not committed)
+models/          model weights (not committed)
 ```

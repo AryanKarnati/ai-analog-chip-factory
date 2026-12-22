@@ -129,6 +129,9 @@ class TaskState:
     claim_inputs: dict[str, int] = field(default_factory=dict)  # dep task id -> result_version when this run read its inputs
     extra_uses: list[str] = field(default_factory=list)         # soft links added at run time (dynamic lab tasks)
     approach_hint: str | None = None    # from the council: another approach / the fallback
+    reopened: list[dict] = field(default_factory=list)   # who reopened it and why: [{by, question, choice, argument, ruler}]
+    reopened_read: int = 0              # how many of these the current run has read
+    post_attempt: int | None = None     # the attempt whose folder holds the result of the last post
     note: str = ""                      # one plain line for the UI
     updated_at: float = field(default_factory=time.time)
 
@@ -178,7 +181,7 @@ class Attempt:
     task_id: str
     try_n: int
     approach: int                 # 0, 1, ... (the unlike approaches made at once)
-    role: str                     # 'maker' | 'checker' | 'redteam' | 'council' | 'foundry'
+    role: str                     # 'maker' | 'checker' | 'redteam' | 'council' | 'foundry' | 'recheck' (no agent)
     workdir: str
     started_at: float = field(default_factory=time.time)
     ended_at: float | None = None
@@ -238,12 +241,14 @@ class AgentResult:
 
 
 class Unavailable(Exception):
-    """An agent service could not work (usage limit, not logged in, outage). The task is held, not failed."""
+    """An agent service could not work (usage limit, not logged in, outage). The task is held, not failed.
+    cost_usd: what the calls before it cost (a council whose later seats could not work)."""
 
-    def __init__(self, reason: str, retry_at: float | None = None):
+    def __init__(self, reason: str, retry_at: float | None = None, cost_usd: float = 0.0):
         super().__init__(reason)
         self.reason = reason
         self.retry_at = retry_at
+        self.cost_usd = cost_usd
 
 
 @runtime_checkable

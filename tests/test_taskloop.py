@@ -11,10 +11,14 @@ import pytest
 
 from factory.backends.dryrun import DryRunBackend
 from factory.blueprint import Blueprint
-from factory.contracts import AgentResult, Settings, Status
+from factory.contracts import WEB_TOOLS, AgentResult, Settings, Status
 from factory.engine import Engine
 from factory.store import Store
-from factory.taskloop import BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, TaskLoop
+from factory import testrun
+from factory.taskloop import (
+    BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, SEALED_BREACH, TaskLoop, _Approach, _Inputs, _Job, _Tests, _bundle_rel,
+    _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch, _write_inputs,
+)
 from factory.tools import ToolRegistry
 
 LOOP = "loop-01"
@@ -29,7 +33,7 @@ def make_env(tmp_path, approaches=1, max_tries=3, foundry_fail=None):
     settings = Settings(dryrun_speed=0.001, approaches=approaches, max_tries=max_tries,
                         heartbeat_s=0.05, dryrun_request_rate=0.0)
     runs = tmp_path / "runs"
-    tools = ToolRegistry(bp)
+    tools = ToolRegistry(bp, runs_dir=runs)
     eng = Engine(store, bp, runs, settings, tools=tools)
     return SimpleNamespace(bp=bp, store=store, eng=eng, runs=runs, settings=settings, tools=tools)
 
@@ -351,38 +355,56 @@ def test_person_tasks_are_never_claimed_or_run(tmp_path):
 
 # ───────────────────────── outside: the foundry ─────────────────────────
 
-def test_outside_task_is_accepted_by_the_dryrun_foundry(tmp_path):
-    env = make_env(tmp_path, foundry_fail=0.0)
-    oid = new_order(env)
-    loop = loop_for(env, Scripted(env.settings))
-    assert drive(env, oid, loop, lambda: env.eng.state(oid, "foundry-accept").status is Status.DONE)
-
-    bundle = env.runs / oid / "tasks" / "foundry-accept" / "bundle-1"
-    manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
-    assert "signature.json" in manifest
-    assert all((bundle / rel).is_file() for rel in manifest)
-    assert (bundle / "signature.json").is_file()
-    assert any(e.kind == "foundry" and "accepted" in e.message for e in events_of(env, oid))
-    assert any(a.role == "foundry" and a.outcome == "pass" for a in env.store.attempts(oid))
-
-
-class RejectingFoundry:
+class RejectOnceFoundry:
+    """Turns the first bundle away, then answers like the dry-run foundry that never rejects."""
     name = "reject-once"
 
+    def __init__(self):
+        self.bundles = []
+
     def submit(self, order_id, bundle_dir, attempt=1):
-        return {"status": "rejected", "report": "The seal ring is open."}
+        self.bundles.append(bundle_dir)
+        if attempt == 1:
+            return {"status": "rejected", "report": "The seal ring is open."}
+        return {"status": "accepted", "report": "All checks passed."}
 
 
-def test_rejected_bundle_reopens_finish_gdsii_with_the_report(tmp_path):
-    env = make_env(tmp_path, foundry_fail=0.0)
+def fast_forward(env, oid, last) -> None:
+    """Post every task before `last` straight through the engine, without agents and tests, and sign what waits."""
+    folder = env.runs / "fake-maker"
+    folder.mkdir(parents=True)
+    (folder / "items.json").write_text('["one", "two"]', encoding="utf-8")
+    while (tid := env.eng.claim(oid, LOOP)) != last:
+        if tid is None:
+            assert sign_waiting(env, oid), f"nothing moves before {last}"
+            continue
+        seal = {"seal": [{"file": "items.json"}]} if "seal-tests" in env.eng.task_def(oid, tid).tools else {}
+        env.eng.post(oid, tid, LOOP, None, {**answer(1), **seal}, dict(env.eng.state(oid, tid).claim_inputs), folder)
+    env.eng.release(oid, last, LOOP, "not now")
+
+
+def test_a_rejected_bundle_reopens_finish_gdsii_and_the_next_one_is_accepted(tmp_path):
+    """The end of an order: the foundry's report becomes a test case, the layout and the signature are redone, and the
+    second bundle goes through."""
+    env = make_env(tmp_path)
     oid = new_order(env)
-    loop = loop_for(env, Scripted(env.settings), foundry_factory=lambda name, sim=None, seed=0: RejectingFoundry())
+    foundry = RejectOnceFoundry()
+    loop = loop_for(env, Scripted(env.settings), foundry_factory=lambda name, sim=None, seed=0: foundry)
+    fast_forward(env, oid, "finish-gdsii")
     assert drive(env, oid, loop, lambda: any(
         e.kind == "foundry" and "rejected" in e.message for e in events_of(env, oid)))
-
     assert env.store.latest(oid, "tests", "finish-gdsii/case/1").value["case"] == "The seal ring is open."
     assert env.eng.state(oid, "finish-gdsii").stale is True
     assert env.eng.state(oid, "sign-tapeout").stale is True
+
+    assert drive(env, oid, loop, lambda: env.eng.state(oid, "foundry-accept").status is Status.DONE)
+    assert [b.name for b in foundry.bundles] == ["bundle-1", "bundle-2"]
+    for bundle in foundry.bundles:
+        manifest = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+        assert "signature.json" in manifest and all((bundle / rel).is_file() for rel in manifest)
+    assert any(e.kind == "foundry" and "accepted" in e.message for e in events_of(env, oid))
+    assert [a.outcome for a in env.store.attempts(oid) if a.role == "foundry"] == ["fail", "pass"]
+    assert env.eng.snapshot(oid)["order"]["status"] == "finished"
 
 
 # ───────────────────────── errors never escape ─────────────────────────
@@ -669,3 +691,493 @@ def test_maker_is_denied_the_other_approaches_of_its_try(tmp_path):
         other = "approach-1" if own == "approach-0" else "approach-0"
         assert str(call.workdir) not in call.deny_paths, "a maker may read its own approach"
         assert str(call.workdir.parent / other) in call.deny_paths, "the parallel approach is denied"
+
+
+# ───────────────────────── round 4 (DESIGN §5.5): rulers, decisions, holds, seals, checks, files ─────────────────────────
+
+def _ready_ruler_not_built(env):
+    """A (task, ruler) pair: the task lists a ruler it does not build, and the ruler has a built-in file."""
+    for task in env.bp.raw["tasks"]:
+        from factory.contracts import TaskDef
+        t = TaskDef.from_dict(task)
+        for name in t.tools:
+            if env.tools.is_ruler(name) and not env.tools.may_change(t, name) and env.tools.builtin_path(name):
+                return t, name
+    raise AssertionError("the blueprint has no ready ruler a task only uses")
+
+
+def test_a_ruler_failing_its_self_test_is_a_problem_for_the_next_checker_call(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    loop = loop_for(env, backend)
+    registered = []
+    monkeypatch.setattr(env.eng, "register_ruler", lambda *a: registered.append(a) or True)
+    monkeypatch.setattr(testrun, "selftest_ruler", lambda path, **kw: "it accepted the bad case")
+    assert drive(env, oid, loop, lambda: any(c.meta.get("problems") for c in backend.role_calls("checker")))
+    assert not registered, "a ruler that fails its self-test must not be registered"
+    retry = next(c for c in backend.role_calls("checker") if c.meta.get("problems"))
+    assert "it accepted the bad case" in retry.prompt
+
+
+def test_a_refused_ruler_says_it_now_exists_and_the_checker_is_asked_again(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    loop = loop_for(env, backend)
+    monkeypatch.setattr(env.eng, "register_ruler", lambda *a: False)
+    monkeypatch.setattr(testrun, "selftest_ruler", lambda path, **kw: None)
+    assert drive(env, oid, loop, lambda: any(
+        "now exists. Use tools/" in c.prompt for c in backend.role_calls("checker")))
+
+
+def test_a_maker_decision_is_applied_and_the_test_is_written_again(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    asked = []
+
+    def maker(call):
+        if asked:
+            return None
+        asked.append(call)
+        data = answer(1)
+        data["decision_needed"] = {"question": "Which sweep?", "options": ["a", "b"]}
+        return AgentResult(ok=True, data=data, text="asks", cost_usd=0.0)
+
+    backend = Scripted(env.settings, maker=maker)
+    council = FakeCouncil(choice="a", argument="go with a")
+    loop = loop_for(env, backend, council=council)
+    tid = claim_and_run(env, oid, loop)
+    assert env.eng.state(oid, tid).status is Status.DONE
+    assert [c["question"] for c in council.asked] == ["Which sweep?"]
+    assert len(env.eng.decisions(oid, tid)) == 1
+    assert env.store.latest(oid, "tests", f"{tid}/open").value["decisions_covered"] == 1
+    makers = backend.role_calls("maker")
+    assert makers[-1].meta["decisions"] == 1 and makers[-1].meta["decision"]["choice"] == "a"
+    web = bool(set(env.eng.task_def(oid, tid).tools) & WEB_TOOLS)
+    assert all(c.web is web for c in makers), "the web flag follows the task's tools (WEB_TOOLS)"
+
+
+def test_an_unavailable_maker_holds_the_task_without_a_failed_try(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+
+    def maker(call):
+        return AgentResult(ok=False, error="usage limit reached", unavailable=True, retry_at=time.time() + 600)
+
+    loop = loop_for(env, Scripted(env.settings, maker=maker))
+    tid = env.eng.claim(oid, LOOP)
+    loop.run(oid, tid, LOOP)
+    hold = env.eng.holding(oid)
+    assert hold is not None and "usage limit" in hold["reason"]
+    assert env.eng.state(oid, tid).tries == 1
+    assert not [e for e in events_of(env, oid) if e.kind == "fail"]
+
+
+def test_an_unavailable_checker_holds_the_task(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+
+    def checker(call):
+        return AgentResult(ok=False, error="not logged in", unavailable=True)
+
+    loop = loop_for(env, Scripted(env.settings, checker=checker))
+    tid = env.eng.claim(oid, LOOP)
+    loop.run(oid, tid, LOOP)
+    assert env.eng.holding(oid) is not None
+    assert env.eng.state(oid, tid).tries == 1
+
+
+def test_tests_that_check_tests_rejects_go_back_to_the_checker(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings)
+    loop = loop_for(env, backend)
+    seen = []
+
+    def check(parts, base_dir, **kw):
+        seen.append(kw)
+        return ["The test passes with nothing made, so it tests nothing."] if len(seen) == 1 else []
+
+    monkeypatch.setattr(testrun, "check_tests", check)
+    tid = claim_and_run(env, oid, loop)
+    assert env.eng.state(oid, tid).status is Status.DONE
+    checks = backend.role_calls("checker")
+    assert len(checks) >= 2 and "tests nothing" in checks[1].prompt
+
+
+def test_a_run_that_is_over_its_tries_goes_to_the_council_before_any_maker(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    order = []
+    council = FakeCouncil()
+    real_decide = council.decide
+
+    def decide(**kw):
+        order.append("council")
+        return real_decide(**kw)
+
+    monkeypatch.setattr(council, "decide", decide)
+    backend = Scripted(env.settings, maker=lambda call: order.append("maker") or None)
+    loop = loop_for(env, backend, council=council)
+    tid = env.eng.claim(oid, LOOP)
+    st = env.store.get_state(oid, tid)
+    st.tries, st.last_outcome = env.settings.max_tries + 1, "fail"
+    env.store.save_state(st)
+    loop.run(oid, tid, LOOP)
+    assert order[0] == "council"
+
+
+def test_several_sealed_items_in_a_makers_files_are_a_breach_and_two_are_not(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    hidden = [f'hidden prompt number {i} with "quotes" and an \u00e9, long enough to find' for i in range(4)]
+    opened = "an open prompt that is long enough to be found, and is shown to the maker"
+    monkeypatch.setattr(env.eng, "sealed_items",
+                        lambda o: [{"task": "seal-tests", "name": "n", "items": [*hidden, opened, "short"]}])
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    job, sealer = SimpleNamespace(oid=oid, tid="fit-test-block"), SimpleNamespace(oid=oid, tid="seal-tests")
+    folder = tmp_path / "approach-0"
+    (folder / "inputs" / "dep").mkdir(parents=True)
+    (folder / "outputs").mkdir()
+    (folder / "inputs" / "dep" / "sealed-open-n.json").write_text(json.dumps([opened]), encoding="utf-8")
+    (folder / "outputs" / "shown.txt").write_text(opened + " short", encoding="utf-8")
+    assert loop._breached(job, folder) is None, "the open part and short items prove nothing"
+
+    (folder / "outputs" / "a.txt").write_text(hidden[0], encoding="utf-8")
+    (folder / "transcript.jsonl").write_text(json.dumps({"text": hidden[1]}), encoding="utf-8")
+    assert loop._breached(job, folder) is None, "one or two can be the same public prompt, drawn twice"
+    (folder / "outputs" / "b.json").write_text(json.dumps([hidden[2]], ensure_ascii=False), encoding="utf-8")
+    assert loop._breached(job, folder) == SEALED_BREACH, "plain text and both ways JSON writes it are all found"
+    assert loop._breached(sealer, folder) is None, "the task that seals the items wrote them all"
+
+
+def test_sealed_items_go_only_to_tasks_that_read_the_tests_page(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    monkeypatch.setattr(env.eng, "sealed_items", lambda o: [{"task": "t", "name": "n", "items": ["x"]}])
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    reads_none = SimpleNamespace(oid="o", task=SimpleNamespace(reads=("orders",)))
+    reads_tests = SimpleNamespace(oid="o", task=SimpleNamespace(reads=("orders", "tests")))
+    assert loop._sealed(reads_none) == {}
+    assert list(loop._sealed(reads_tests)) == ["t-n.json"]
+
+
+def test_artifacts_keep_their_folders_and_refuse_unsafe_names(tmp_path):
+    order_dir = tmp_path / "runs" / "o1"
+    for sub, text in (("x1", "one"), ("x2", "two"), ("x3", "evil")):
+        (order_dir / "pages" / "a" / sub).mkdir(parents=True, exist_ok=True)
+        (order_dir / "pages" / "a" / sub / "chip.gds").write_text(text, encoding="utf-8")
+    value = {"files": [
+        {"name": "outputs/die1/chip.gds", "path": "pages/a/x1/chip.gds"},
+        {"name": "die2/chip.gds", "path": "pages/a/x2/chip.gds"},
+        {"name": "../chip.gds", "path": "pages/a/x3/chip.gds"},
+        {"name": "/abs/chip.gds", "path": "pages/a/x3/chip.gds"},
+    ]}
+    inputs = tmp_path / "inputs"
+    made = _copy_artifacts(value, "a", inputs, order_dir)
+    assert made == ["inputs/a/die1/chip.gds", "inputs/a/die2/chip.gds"]
+    assert (inputs / "a" / "die1" / "chip.gds").read_text(encoding="utf-8") == "one"
+    assert (inputs / "a" / "die2" / "chip.gds").read_text(encoding="utf-8") == "two"
+
+
+def test_bundle_names_follow_the_listed_name(tmp_path):
+    assert _rel_name("outputs/die1/chip.gds") == "die1/chip.gds"
+    assert _rel_name("../x") is None and _rel_name("/x") is None and _rel_name("a//b") is None
+    assert _bundle_rel("finish-gdsii", {"name": "outputs/die1/chip.gds", "path": "p"}) == \
+        "finish-gdsii/die1/chip.gds"
+    assert _bundle_rel("finish-gdsii", {"name": "../chip.gds"}) is None
+
+
+def test_signed_checksums_are_checked_for_the_files_the_bundle_carries(tmp_path):
+    bundle = tmp_path / "bundle"
+    (bundle / "finish-gdsii").mkdir(parents=True)
+    (bundle / "finish-gdsii" / "chip.gds").write_text("good", encoding="utf-8")
+    good = _sha256(bundle / "finish-gdsii" / "chip.gds")
+    sig = {"files": [{"task": "finish-gdsii", "name": "chip.gds", "sha256": good}]}
+    producers = {"finish-gdsii"}
+    assert _signed_mismatch(bundle, {"finish-gdsii": sig}, producers) is None
+    wrong = {"files": [{"task": "finish-gdsii", "name": "chip.gds", "sha256": "0" * 64}]}
+    assert _signed_mismatch(bundle, {"x": wrong}, producers) == "chip.gds does not match the signed checksum."
+    missing = {"files": [{"task": "finish-gdsii", "name": "other.gds", "sha256": good}]}
+    assert _signed_mismatch(bundle, {"x": missing}, producers) == "other.gds does not match the signed checksum."
+    unbundled = {"files": [{"task": "predict-lock", "name": "pred.json", "sha256": good}]}
+    assert _signed_mismatch(bundle, {"x": unbundled}, producers) is None
+
+
+def test_dependency_documents_carry_notes_tripwires_and_only_plain_number_names(tmp_path):
+    def e(author, key, value, unit=None, rung=None, page="orders"):
+        return SimpleNamespace(author=author, key=key, value=value, unit=unit, rung=rung, page=page)
+
+    entries = [e("a", "a/n", 3, "mm", "model"), e("a", "a/notes", {"n": "from a"}),
+               e("a", "a/sealed/x", {"items": []}), e("a", "a/summary", "sum"),
+               e("a", "a/artifacts", {"files": []})]
+    doc = _dep_doc("a", 2, entries, tmp_path, tmp_path, ["keep the rung"])
+    assert set(doc["numbers"]) == {"n"}
+    assert doc["numbers"]["n"]["note"] == "from a"
+    assert doc["summary"] == "sum" and doc["tripwires"] == ["keep the rung"] and doc["result_version"] == 2
+
+
+def test_rung_gaps_are_written_to_the_inputs_only_when_there_are_some(tmp_path):
+    info = {"entries": [], "versions": {}}
+    _write_inputs(tmp_path / "with", {"form": {}}, info, tmp_path, gaps=[{"from": "model", "to": "spice"}])
+    assert (tmp_path / "with" / "rung_gaps.json").is_file()
+    _write_inputs(tmp_path / "without", {"form": {}}, info, tmp_path, gaps=[])
+    assert not (tmp_path / "without" / "rung_gaps.json").exists()
+
+
+def test_a_rerun_copies_the_previous_artifacts_read_only(tmp_path):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = TaskLoop(env.eng, env.tools, env.runs)
+    old = env.runs / oid / "pages" / "a" / "x" / "chip.gds"
+    old.parent.mkdir(parents=True)
+    old.write_text("previous", encoding="utf-8")
+    folder = tmp_path / "try-1"
+    (folder / "inputs").mkdir(parents=True)
+    (folder / "tools").mkdir()
+    rerun = {"moved": [], "previous": {"numbers": [], "summary": "", "artifacts": [
+        {"name": "die1/chip.gds", "path": "pages/a/x/chip.gds"}]}}
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index={}, expected={}, cases=[], rerun=rerun)
+    ap = _Approach(0, folder / "approach-0")
+    loop._prepare(SimpleNamespace(oid=oid), ap, inp, _Tests({}, {}))
+    copied = ap.folder / "previous" / "die1" / "chip.gds"
+    assert copied.read_text(encoding="utf-8") == "previous"
+    assert copied.stat().st_mode & 0o222 == 0
+
+
+def test_a_maker_change_to_a_ruler_goes_to_the_council_and_is_accepted_once(tmp_path, monkeypatch):
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    task, name = _ready_ruler_not_built(env)
+    folder = tmp_path / "try-1"
+    (folder / "inputs").mkdir(parents=True)
+    mat = env.tools.materialize(oid, env.store, folder / "tools", list(task.tools))
+    inp = _Inputs(n=1, folder=folder, info={}, tools_index=mat["index"], expected=mat["expected"], cases=[])
+    ap = _Approach(0, folder / "approach-0")
+    (ap.folder / "outputs").mkdir(parents=True)
+    (ap.folder / "outputs" / "new_ruler.py").write_text("print('new')\n", encoding="utf-8")
+    item = {"name": name, "file": "outputs/new_ruler.py", "description": "it counts the test block's area too"}
+    ap.answer = {"summary": "s", "tools": [dict(item)]}
+    job = _Job(run=SimpleNamespace(beat=lambda *a, **k: None, cancel=threading.Event(), loop_id=LOOP),
+               order=env.store.get_order(oid), task=task, settings=env.settings, maker=None, checker=None)
+    council = FakeCouncil(choice="accept the change")
+    changes = []
+    monkeypatch.setattr(env.eng, "change_ruler", lambda *a: changes.append(a) or True)
+    loop = loop_for(env, Scripted(env.settings), council=council)
+    loop._ruler_changes(job, inp, ap)
+    assert len(council.asked) == 1 and changes
+    assert "it counts the test block's area too" in council.asked[0]["question"], "the council hears what changes"
+    assert ap.answer["tools"] == []
+    ap.answer["tools"] = [dict(item)]
+    loop._ruler_changes(job, inp, ap)
+    assert len(council.asked) == 1, "the same change is not put to the council twice in one run"
+    assert ap.answer["tools"] == []
+
+
+def test_a_voided_approach_stays_void_after_a_decision(tmp_path):
+    """Approach 0 reached a hidden test. Approach 1 then asks for a decision and is made again: only it may post."""
+    env = make_env(tmp_path, approaches=2)
+    oid = new_order(env)
+
+    def maker(call):
+        if call.meta["approach"] == 0:
+            canary = env.store.canaries(oid)[0]
+            (call.workdir / "outputs" / "stolen.txt").write_text(canary, encoding="utf-8")
+            return AgentResult(ok=True, data=answer(1), text="reads the ruler", cost_usd=0.0)
+        if not call.meta["decisions"]:
+            asks = {**answer(1), "decision_needed": {"question": "A or B?", "options": ["A", "B"]}}
+            return AgentResult(ok=True, data=asks, text="asks", cost_usd=0.0)
+        return AgentResult(ok=True, data={**answer(1), "summary": "made after the decision"}, text="ok", cost_usd=0.0)
+
+    council = FakeCouncil(choice="A", argument="A is simpler.")
+    tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings, maker=maker), council=council))
+    assert council.asked and env.eng.state(oid, tid).status is Status.DONE
+    home = env.eng.home_page(oid, tid)
+    assert env.store.latest(oid, home, f"{tid}/summary").value == "made after the decision"
+    voided = [a for a in env.store.attempts(oid) if a.role == "maker" and a.approach == 0]
+    assert [a.outcome for a in voided] == ["void"]
+
+
+def test_nothing_is_sent_when_a_task_before_the_signature_starts_to_change(tmp_path, monkeypatch):
+    """The last look before the foundry (DESIGN 5.5 T): the claim was right, but something moved since."""
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    foundry = RejectOnceFoundry()
+    loop = loop_for(env, Scripted(env.settings), foundry_factory=lambda name, sim=None, seed=0: foundry)
+    monkeypatch.setattr(env.eng, "holds_still", lambda o, t: False)
+    tid = "foundry-accept"
+    st = env.store.get_state(oid, tid)
+    st.status, st.lease, st.lease_expires = Status.ACTIVE, LOOP, time.time() + 60
+    env.store.save_state(st)
+    loop.run(oid, tid, LOOP)
+    assert foundry.bundles == []
+    assert [a.outcome for a in env.store.attempts(oid) if a.role == "foundry"] == ["expired"]
+    st = env.eng.state(oid, tid)
+    assert st.lease is None and st.tries == 1 and st.errors == 0
+
+
+# ───────────────────── reruns: the earlier result first (DESIGN §5.5 U, V, W) ─────────────────────
+
+def run_task(env, oid, loop, tid) -> None:
+    """Put this task on the loop's lease, whatever else is ready, and run it."""
+    others = []
+    while (got := env.eng.claim(oid, LOOP)) != tid:
+        assert got is not None, f"{tid} is not ready"
+        others.append(got)
+    for other in others:
+        env.eng.release(oid, other, LOOP, "not now")
+    loop.run(oid, tid, LOOP)
+
+
+def move(env, oid, tid, value) -> None:
+    """The task posts another number, so what stands on it goes stale."""
+    st = env.store.get_state(oid, tid)
+    st.status, st.lease, st.lease_expires = Status.ACTIVE, LOOP, time.time() + 60
+    env.store.save_state(st)
+    env.eng.post(oid, tid, LOOP, None, {**answer(1), "numbers": [{"name": "moved", "value": value, "page": "orders"}]},
+                 dict(st.inputs), None)
+
+
+def rerun_env(tmp_path, keep, **hooks):
+    """trace-ops and fold-weights, which stands on it, have posted; then trace-ops moved. keep: how often the dry-run
+    checker finds that an earlier result still holds."""
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    backend = Scripted(env.settings, **hooks)
+    backend.dry.sim["staleKeep"] = keep
+    backend.dry.sim["fail"] = {}
+    loop = loop_for(env, backend)
+    run_task(env, oid, loop, "trace-ops")
+    run_task(env, oid, loop, "fold-weights")
+    assert env.eng.state(oid, "fold-weights").status is Status.DONE
+    move(env, oid, "trace-ops", 5)
+    assert env.eng.state(oid, "fold-weights").status is Status.READY
+    return env, oid, backend, loop
+
+
+def outcomes(env, oid, tid):
+    return [(a.role, a.outcome) for a in env.store.attempts(oid, tid)]
+
+
+def test_a_rerun_posts_the_earlier_result_again_when_it_still_passes(tmp_path):
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0)
+    before = env.store.latest(oid, "orders", "fold-weights/estimate")
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights") == [("checker", "pass"), ("maker", "pass"), ("checker", "pass"),
+                                                  ("recheck", "pass")], "no maker was called"
+    st = env.eng.state(oid, "fold-weights")
+    assert st.status is Status.DONE and st.result_version == 1, "nothing that stands on it moves"
+    after = env.store.latest(oid, "orders", "fold-weights/estimate")
+    assert (after.version, after.value) == (before.version, before.value) and after.inputs != before.inputs
+    assert "fold-weights still holds: its earlier result passed its test on the numbers as they are now." in [
+        e.message for e in events_of(env, oid)]
+    # and again: the next rerun starts from the same result
+    move(env, oid, "trace-ops", 6)
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[-1] == ("recheck", "pass")
+
+
+def test_a_rerun_calls_the_maker_when_the_earlier_result_fails(tmp_path):
+    env, oid, backend, loop = rerun_env(tmp_path, keep=0.0)
+    old = env.store.latest(oid, "orders", "fold-weights/estimate").value
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[2:] == [("checker", "pass"), ("recheck", "fail"), ("maker", "pass")]
+    prompt = backend.role_calls("maker")[-1].prompt
+    assert "it failed: The dry run says that the earlier result does not hold on the moved inputs." in prompt
+    st = env.eng.state(oid, "fold-weights")
+    assert st.tries == 1 and st.result_version == 2, "testing the earlier result is not a failed try"
+    assert env.store.latest(oid, "orders", "fold-weights/estimate").value != old
+    assert not env.store.entries(oid, "tests", prefix="fold-weights/case/")
+
+
+def test_a_task_reopened_by_the_council_is_made_again(tmp_path):
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0)
+    env.eng.apply_decision(oid, "profile-ranges", {"question": "It does not fit.", "choice": "fold wider",
+                                                   "argument": "There is room.", "reopen": ["fold-weights"]})
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[2:] == [("checker", "pass"), ("maker", "pass")]
+    line = "REOPENED while profile-ranges was decided: It does not fit. fold wider There is room."
+    assert line in backend.role_calls("maker")[-1].prompt and line in backend.role_calls("checker")[-1].prompt
+
+
+@pytest.mark.parametrize("harm", ["changed", "gone", "no answer"])
+def test_an_earlier_result_whose_files_are_not_the_posted_ones_is_not_used(tmp_path, harm):
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0)
+    folder = tmp_path / "runs" / oid / "tasks" / "fold-weights"
+    (made,) = folder.glob("try-*/approach-0/outputs/dryrun.json")
+    if harm == "changed":
+        made.write_text(made.read_text() + " ", encoding="utf-8")
+    elif harm == "gone":
+        made.unlink()
+    else:
+        (made.parent.parent / "answer.json").unlink()
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[2:] == [("checker", "pass"), ("maker", "pass")]
+
+
+def test_an_earlier_result_does_not_ask_for_its_requests_again(tmp_path):
+    asks = {"requests": [{"kind": "tool", "title": "A folding tool", "detail": "Missing."}],
+            "journal": [{"finding": "Folding is exact.", "rerun": None}]}
+
+    def maker(call):
+        return AgentResult(ok=True, data={**answer(1), **asks}, text="ok") if call.task_id == "fold-weights" else None
+
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0, maker=maker)
+    requests = len(env.store.entries(oid, "requests"))
+    findings = len(env.store.entries(oid, "journal", author="fold-weights"))
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[-1] == ("recheck", "pass")
+    assert len(env.store.entries(oid, "requests")) == requests
+    assert len(env.store.entries(oid, "journal", author="fold-weights")) == findings
+
+
+def test_the_checker_starts_from_its_earlier_test(tmp_path, monkeypatch):
+    """The same ruler every time (DESIGN 5.5 W): the stored test with its canary, or what the rejected call left."""
+    seen = []
+
+    def checker(call):
+        if call.task_id != "fold-weights":
+            return None
+        files = {p.relative_to(call.workdir / "tests").as_posix(): p.read_text(encoding="utf-8")
+                 for p in (call.workdir / "tests").rglob("*.py")} if (call.workdir / "tests").is_dir() else {}
+        seen.append({"files": files, "canary": call.meta["canary"], "told": "YOUR EARLIER TEST" in call.prompt})
+        return None
+
+    real = testrun.check_tests
+    fails = []
+    monkeypatch.setattr(testrun, "check_tests", lambda *a, **k: fails.pop() if fails else real(*a, **k))
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0, checker=checker)
+    assert seen == [{"files": {}, "canary": seen[0]["canary"], "told": False}]
+    stored = env.store.latest(oid, "tests", "fold-weights/hidden", include_hidden=True).value
+    fails.append(["The test passes with nothing made, so it tests nothing."])
+    run_task(env, oid, loop, "fold-weights")
+    assert len(seen) == 3 and all(s["told"] and set(s["files"]) == {"open/test_open.py", "hidden/test_hidden.py"}
+                                  for s in seen[1:])
+    assert seen[1]["files"]["hidden/test_hidden.py"] == stored["files"]["test_hidden.py"]
+    assert {s["canary"] for s in seen} == {stored["canary"]}
+
+
+def test_a_checker_that_stopped_early_does_not_pass_with_its_earlier_test(tmp_path):
+    stops = []
+
+    def checker(call):
+        if call.task_id == "fold-weights" and call.meta["run"]:
+            stops.append(call.prompt)
+            return AgentResult(ok=False, error="out of budget")
+        return None
+
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0, checker=checker)
+    run_task(env, oid, loop, "fold-weights")
+    assert "You stopped before the end: out of budget" in stops[1]
+    assert ("recheck", "pass") not in outcomes(env, oid, "fold-weights")
+    assert env.eng.state(oid, "fold-weights").status is not Status.DONE
+
+
+def test_no_rerun_of_a_ruler_change_needs_a_maker(tmp_path):
+    """A changed ruler reopens a task only to be tested again with it."""
+    env, oid, backend, loop = rerun_env(tmp_path, keep=1.0)
+    st = env.store.get_state(oid, "fold-weights")
+    st.reopened = [{"by": "x", "ruler": "check-drc", "question": "", "choice": "", "argument": ""}]
+    env.store.save_state(st)
+    run_task(env, oid, loop, "fold-weights")
+    assert outcomes(env, oid, "fold-weights")[-1] == ("recheck", "pass")

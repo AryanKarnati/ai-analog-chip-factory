@@ -4,13 +4,20 @@ The prompt goes on stdin, the working folder is the cwd, and every stream-json l
 <workdir>/transcript.jsonl. A watchdog kills the whole process group when the time limit passes or when the
 call's cancel event is set (the lease was lost). The group is killed whenever the call ends, even if the main
 process has already exited, because a grandchild may still hold stdout open.
+
+Least privilege (DESIGN §5.5 K): every call runs with --permission-mode dontAsk and a private --settings file.
+Its allow rules name only the tools the role needs; its deny rules keep the agent out of the call's denied paths
+and the person's secret paths; the sandbox block (when bwrap and socat exist) covers the same paths for Bash.
+Anything not allowed is refused without asking.
+
+A service that cannot work (usage limit, login, outage, no network) is not a failed try: the result comes back
+with unavailable=True (DESIGN §5.5 E).
 """
 from __future__ import annotations
 
 import json
 import os
 import queue
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -19,22 +26,43 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from factory.backends._away import away_reason
 from factory.contracts import SANDBOX_MODES, AgentCall, AgentConfig, AgentResult, Settings
 
 _TOOLS_WRITE = "Bash,Read,Write,Edit,Glob,Grep"   # maker and checker
 _TOOLS_READ = "Read,Glob,Grep"                    # red team reads files, runs nothing
 _TOOLS_NONE = ""                                  # council answers only
+_WEB_TOOLS = ["WebSearch", "WebFetch"]
+_WEB_ROLES = ("maker", "checker", "redteam")
 _WATCH_EVERY_S = 0.5        # how often the watchdog checks the deadline and the cancel event
 _STRAGGLER_GRACE_S = 2.0    # after the main process exits, wait this long for stdout to close
 _MIN_BUDGET_USD = 0.01
+NOT_INSTALLED = "Claude Code is not installed."
 
 
-def _tools_for(role: str) -> str:
-    if role in ("maker", "checker"):
-        return _TOOLS_WRITE
-    if role == "redteam":
-        return _TOOLS_READ
-    return _TOOLS_NONE
+def _tools_for(call: AgentCall) -> str:
+    if call.role in ("maker", "checker"):
+        base = _TOOLS_WRITE
+    elif call.role == "redteam":
+        base = _TOOLS_READ
+    else:
+        return _TOOLS_NONE
+    if call.web and call.role in _WEB_ROLES:
+        base += "," + ",".join(_WEB_TOOLS)
+    return base
+
+
+def _allow_rules(call: AgentCall) -> list[str]:
+    """Permission rules that let the role work. Anything not listed is refused (dontAsk)."""
+    if call.role in ("maker", "checker"):
+        rules = ["Bash", "Read", "Glob", "Grep", f"Edit(/{_abs(call.workdir)}/**)"]
+    elif call.role == "redteam":
+        rules = ["Read", "Glob", "Grep"]
+    else:
+        rules = []
+    if call.web and call.role in _WEB_ROLES:
+        rules += list(_WEB_TOOLS)
+    return rules
 
 
 def _short(text: str, n: int = 120) -> str:
@@ -45,12 +73,19 @@ SANDBOX_MISSING = "The sandbox is required but bubblewrap and socat are not inst
 
 
 def sandbox_available() -> bool:
-    """True when both bubblewrap (bwrap) and socat are on PATH: the two programs the sandbox needs."""
-    return shutil.which("bwrap") is not None and shutil.which("socat") is not None
+    """True when machine.sandbox_available() says bubblewrap and socat both work here."""
+    from factory import machine
+    return bool(machine.sandbox_available())
 
 
 def _abs(path) -> str:
     return str(Path(path).resolve())
+
+
+def _denied(call: AgentCall) -> list[str]:
+    """The call's denied paths and the person's secret paths, without repeats, in order."""
+    from factory import machine
+    return list(dict.fromkeys([*call.deny_paths, *machine.secret_paths()]))
 
 
 def _deny_rules(deny_paths: list) -> list[str]:
@@ -86,18 +121,33 @@ def _write_settings_file(settings: dict) -> str:
 
 
 def _settings_for(call: AgentCall, mode: str, sandbox_domains: list[str]) -> dict:
-    """The --settings object for one call: permission deny rules, and the sandbox block when it applies."""
-    settings: dict = {"permissions": {"deny": _deny_rules(call.deny_paths)}}
+    """The --settings object for one call: allow and deny rules, and the sandbox block when it applies."""
+    denied = _denied(call)
+    settings: dict = {"permissions": {"allow": _allow_rules(call), "deny": _deny_rules(denied)}}
     if mode != "off" and sandbox_available():
         settings["sandbox"] = {
             "enabled": True,
             "autoAllowBashIfSandboxed": True,
             "allowUnsandboxedCommands": False,
             "failIfUnavailable": True,
-            "filesystem": {"denyRead": [_abs(p) for p in call.deny_paths]},
+            "filesystem": {"denyRead": [_abs(p) for p in denied]},
             "network": {"allowedDomains": list(sandbox_domains)},
         }
     return settings
+
+
+def _rejected(rate: dict | None) -> bool:
+    return bool(rate) and rate.get("status") == "rejected"
+
+
+def _retry_at(rate: dict | None) -> float | None:
+    """The unix time a rejected rate limit resets, or None when the service did not say."""
+    if not _rejected(rate):
+        return None
+    try:
+        return float(rate["resetsAt"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 class ClaudeCodeBackend:
@@ -108,16 +158,16 @@ class ClaudeCodeBackend:
         self.settings = settings
         self.family = cfg.family
 
-    def _argv(self, exe: str, call: AgentCall, settings_path: str | None = None) -> list[str]:
+    def _argv(self, exe: str, call: AgentCall, settings_path: str) -> list[str]:
         argv = [
             exe, "-p",
             "--output-format", "stream-json",
             "--verbose",
             "--model", call.model or self.cfg.model or "opus",
-            "--permission-mode", "bypassPermissions",
+            "--permission-mode", "dontAsk",
             "--safe-mode",
             "--no-session-persistence",
-            "--tools", _tools_for(call.role),
+            "--tools", _tools_for(call),
         ]
         if call.schema:
             argv += ["--json-schema", json.dumps(call.schema)]
@@ -125,11 +175,12 @@ class ClaudeCodeBackend:
             argv += ["--max-budget-usd", f"{max(_MIN_BUDGET_USD, call.max_budget_usd):.2f}"]
         if self.cfg.effort:
             argv += ["--effort", self.cfg.effort]
-        if settings_path:
-            argv += ["--settings", settings_path]
+        argv += ["--settings", settings_path]
         return argv
 
     def run(self, call: AgentCall, on_event: Callable[[str], None] | None = None) -> AgentResult:
+        from factory import machine
+
         workdir = Path(call.workdir)
         workdir.mkdir(parents=True, exist_ok=True)
         transcript = workdir / "transcript.jsonl"
@@ -139,26 +190,21 @@ class ClaudeCodeBackend:
             return AgentResult(ok=False, error=SANDBOX_MISSING, transcript_path=str(transcript))
         settings = _settings_for(call, mode, self.settings.sandbox_domains)
 
-        exe = shutil.which(os.environ.get("CLAUDE_CODE_BIN", "claude"))
+        exe = machine.which(os.environ.get("CLAUDE_CODE_BIN", "claude"))
         if exe is None:
-            return AgentResult(
-                ok=False,
-                error="Claude Code CLI not found; install it or set $CLAUDE_CODE_BIN",
-                transcript_path=str(transcript),
-            )
+            return AgentResult(ok=False, unavailable=True, error=NOT_INSTALLED, transcript_path=str(transcript))
 
         # The settings go to a private file, not the command line. It is deleted when the call ends, however it ends.
-        settings_path = None
-        if settings.get("permissions", {}).get("deny") or "sandbox" in settings:
-            settings_path = _write_settings_file(settings)
+        settings_path = _write_settings_file(settings)
         try:
             return self._execute(call, exe, transcript, settings_path, on_event)
         finally:
-            if settings_path:
-                Path(settings_path).unlink(missing_ok=True)
+            Path(settings_path).unlink(missing_ok=True)
 
-    def _execute(self, call: AgentCall, exe: str, transcript: Path, settings_path: str | None,
+    def _execute(self, call: AgentCall, exe: str, transcript: Path, settings_path: str,
                  on_event: Callable[[str], None] | None) -> AgentResult:
+        from factory import machine
+
         started = time.monotonic()
         workdir = Path(call.workdir)
         argv = self._argv(exe, call, settings_path)
@@ -166,6 +212,7 @@ class ClaudeCodeBackend:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(workdir),
+                env=machine.agent_env(),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -231,6 +278,7 @@ class ClaudeCodeBackend:
         err_thread.start()
 
         result_event: dict | None = None
+        last_rate: dict | None = None
         gone_at: float | None = None
         try:
             try:
@@ -262,6 +310,10 @@ class ClaudeCodeBackend:
                     except json.JSONDecodeError:
                         continue
                     if not isinstance(event, dict):
+                        continue
+                    if event.get("type") == "rate_limit_event":
+                        info = event.get("rate_limit_info")
+                        last_rate = info if isinstance(info, dict) else None
                         continue
                     if on_event is not None:
                         try:
@@ -314,6 +366,12 @@ class ClaudeCodeBackend:
             )
 
         if result_event is None:
+            reason = away_reason(stderr_text, rate_rejected=_rejected(last_rate))
+            if reason:
+                return AgentResult(
+                    ok=False, unavailable=True, error=reason, retry_at=_retry_at(last_rate),
+                    duration_s=duration, transcript_path=str(transcript),
+                )
             tail = stderr_text[-2000:] if stderr_text else "(no stderr)"
             return AgentResult(
                 ok=False,
@@ -322,7 +380,7 @@ class ClaudeCodeBackend:
                 transcript_path=str(transcript),
             )
 
-        return self._result(call, result_event, duration, str(transcript))
+        return self._result(call, result_event, duration, str(transcript), last_rate, stderr_text)
 
     # ------------------------------------------------------------------ helpers
 
@@ -344,7 +402,8 @@ class ClaudeCodeBackend:
                 lines.append(_short(block.get("text", "")))
         return [x for x in lines if x]
 
-    def _result(self, call: AgentCall, event: dict, duration: float, transcript: str) -> AgentResult:
+    def _result(self, call: AgentCall, event: dict, duration: float, transcript: str,
+                last_rate: dict | None = None, stderr_text: str = "") -> AgentResult:
         is_error = bool(event.get("is_error"))
         subtype = event.get("subtype")
         text = event.get("result") or ""
@@ -355,6 +414,16 @@ class ClaudeCodeBackend:
         ok = (not is_error) and subtype == "success"
         error = None
         if not ok:
+            # A budget stop is the call's own limit, never the service being away.
+            if subtype != "error_max_budget_usd":
+                reason = away_reason(f"{text}\n{stderr_text}", event.get("api_error_status"),
+                                     rate_rejected=_rejected(last_rate))
+                if reason:
+                    return AgentResult(
+                        ok=False, text=text, cost_usd=cost, duration_s=duration, error=reason,
+                        unavailable=True, retry_at=_retry_at(last_rate), transcript_path=transcript,
+                        model=model,
+                    )
             error = f"Claude Code finished with subtype {subtype!r}: {str(text)[-2000:]}"
 
         data = event.get("structured_output")

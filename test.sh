@@ -60,7 +60,8 @@ export -f run_chunk
 
 began=$(date +%s)
 find "$OUT" -name 'chunk-*' ! -name '*.log' ! -name '*.tmp' -print0 | sort -z | xargs -0 -P "$JOBS" -I{} bash -c 'run_chunk "$1"' _ {}
-ran=$(cat "$OUT"/chunk-*.log | grep -oE '[0-9]+ (passed|skipped|failed|error|xfailed|xpassed)' | awk '{s += $1} END {print s + 0}')
+# pytest's own totals are the last line of each log; a log's other lines can hold look-alikes ("19:25:26 error")
+ran=$(for log in "$OUT"/chunk-*.log; do tail -1 "$log"; done | grep -oE '[0-9]+ (passed|skipped|failed|error|xfailed|xpassed)' | awk '{s += $1} END {print s + 0}')
 if [ -e "$OUT/failed" ]; then echo "Some tests failed ($ran of $total ran, $(($(date +%s) - began)) s)."; exit 1; fi
 if [ "$ran" != "$total" ]; then echo "Only $ran of $total tests ran."; exit 1; fi
 echo "All $total tests ran, none failed ($(($(date +%s) - began)) s)."

@@ -11,7 +11,8 @@ import sys
 import time
 from pathlib import Path
 
-from factory import contracts, presets
+from factory import contracts, machine, presets
+from factory import setup as factory_setup
 from factory.blueprint import Blueprint
 from factory.contracts import FOUNDRY_LEASE, Settings
 from factory.engine import Engine
@@ -48,11 +49,23 @@ def _need_order(store, oid: str) -> dict | None:
 
 # ───────────────────────── commands ─────────────────────────
 
+LOCAL_HOSTS = ("127.0.0.1", "localhost")
+OPEN_WARNING = "Anyone who can reach this address can use the factory: it has no login."
+
+
 def cmd_serve(args) -> int:
     import uvicorn
     from factory.server import create_app
 
-    app = create_app(runs_dir=Path(args.runs) if args.runs else None)
+    if args.allow_host and args.host != "0.0.0.0":
+        print("--allow-host only works with --host 0.0.0.0.", file=sys.stderr)
+        return 1
+    kwargs = {}
+    if args.host not in LOCAL_HOSTS:
+        hosts = [args.host, *args.allow_host] if args.host == "0.0.0.0" else [args.host]
+        kwargs["allowed_hosts"] = tuple(hosts)
+        print(OPEN_WARNING, flush=True)
+    app = create_app(runs_dir=Path(args.runs) if args.runs else None, **kwargs)
     print(f"The factory is on http://{args.host}:{args.port}/", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
@@ -61,7 +74,7 @@ def cmd_serve(args) -> int:
 def cmd_order(args) -> int:
     store, engine, _, _ = _open(args.runs)
     try:
-        form = presets.order_form({"preset": args.preset})
+        form = presets.order_form({"preset": args.preset, "name": args.name, "model_path": args.model_path})
         if args.live:
             old = engine.settings
             engine.update_settings(Settings.from_dict(presets.SETTINGS_PRESETS["live"]))
@@ -102,6 +115,10 @@ def cmd_run(args) -> int:
         if o["status"] == "finished":
             print(f"{oid} is already finished.")
             return 0
+        if Settings.from_dict(o.get("settings")).live():
+            for item in machine.preflight(Settings.from_dict(o.get("settings")), o["form"]):
+                if not item["ok"]:
+                    print(f"Not ready: {item['name']}. {item['why']} Fix: {item['fix']}", flush=True)
         last = store.last_event_id(oid)
         try:
             engine.set_order_status(oid, "running")
@@ -114,8 +131,15 @@ def cmd_run(args) -> int:
         sup.start()
         deadline = time.monotonic() + args.timeout if args.timeout else None
         code = 1
+        shown_hold = None
         while True:
             snap = engine.snapshot(oid, after_event=last)
+            hold = snap.get("hold")
+            if not hold:
+                shown_hold = None
+            elif hold != shown_hold:
+                shown_hold = hold
+                print(f"Waiting: {hold.get('reason', hold) if isinstance(hold, dict) else hold}", flush=True)
             for ev in snap["events"]:
                 print(_line(ev), flush=True)
                 last = max(last, ev["id"])
@@ -220,6 +244,13 @@ def cmd_foundry(args) -> int:
         store.close()
 
 
+def cmd_setup(args) -> int:
+    sandbox, lab = args.sandbox, args.lab
+    if not (args.sandbox or args.lab or args.model):
+        sandbox = lab = True
+    return factory_setup.run_setup(sandbox, lab, args.model)
+
+
 def cmd_doctor(args) -> int:
     store, engine, tools, _ = _open(args.runs)
     try:
@@ -231,17 +262,23 @@ def cmd_doctor(args) -> int:
             for name, path in items.items():
                 mark = "found  " if path else "missing"
                 print(f"  {mark} {name:<16} {path or ''}")
-        sandbox = health["sandbox"]
-        if sandbox["available"]:
-            print("sandbox: available (bubblewrap and socat found)")
+        if machine.sandbox_available():
+            print("sandbox: available (bubblewrap and socat start)")
+        elif machine.which("bwrap") and machine.which("socat"):
+            print("sandbox: found, but bubblewrap can't start here. Live agents' shell commands are not isolated.")
         else:
             print("sandbox: missing. Live agents' shell commands are not isolated. "
-                  "Install with: sudo apt install bubblewrap socat")
+                  f"Install with: {machine.SETUP} --sandbox (or: sudo apt install bubblewrap socat)")
         s = engine.settings
         print(f"sandbox setting: {s.sandbox}")
         print("P5 (the checker is from another model family than the maker):")
         verdict = "ok" if s.p5_ok() else "NOT OK"
         print(f"  {verdict}: maker family {s.maker.family!r}, checker family {s.checker.family!r}")
+        print("Ready for live orders:")
+        for item in machine.preflight(Settings.from_dict(presets.SETTINGS_PRESETS["live"])):
+            print(f"  {'ok ' if item['ok'] else 'NO '} {item['name']}: {item['why']}")
+            if not item["ok"]:
+                print(f"       fix: {item['fix']}")
         if args.ping:
             claude = os.environ.get("CLAUDE_CODE_BIN") or "claude"
             try:
@@ -268,12 +305,17 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("serve", help="run the web server and the dashboard")
     sp.add_argument("--host", default="127.0.0.1")
     sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--allow-host", action="append", default=[], metavar="NAME",
+                    help="another host name the dashboard may be reached by (with --host 0.0.0.0; repeatable)")
     runs_arg(sp)
     sp.set_defaults(func=cmd_serve)
 
     sp = sub.add_parser("order", help="place an order and print its id")
     sp.add_argument("--preset", choices=sorted(presets.PRESETS), default="order1")
     sp.add_argument("--live", action="store_true", help="use the live settings for this order")
+    sp.add_argument("--name", default=None, metavar="TEXT", help="the order's name")
+    sp.add_argument("--model-path", default=None, metavar="DIR",
+                    help="a folder with the model's files (default: models/<id> when it exists)")
     runs_arg(sp)
     sp.set_defaults(func=cmd_order)
 
@@ -305,6 +347,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--report", default="", metavar="TEXT")
     runs_arg(sp)
     sp.set_defaults(func=cmd_foundry)
+
+    sp = sub.add_parser("setup", help="prepare the sandbox, the lab Python and a model's files (no root)")
+    sp.add_argument("--sandbox", action="store_true", help="bubblewrap and socat for agents' shell commands")
+    sp.add_argument("--lab", action="store_true", help="the lab Python with numpy, scipy, torch and more (about 2 GB)")
+    sp.add_argument("--model", default=None, metavar="HF_ID", help="fetch a Hugging Face model into models/")
+    sp.set_defaults(func=cmd_setup)
 
     sp = sub.add_parser("doctor", help="check the programs, the process kits and the P5 setting")
     sp.add_argument("--ping", action="store_true", help="also make one tiny `claude -p` call")

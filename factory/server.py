@@ -7,15 +7,22 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import os
+import re
+import tempfile
+import zipfile
 from contextlib import asynccontextmanager
 from dataclasses import asdict, fields
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
-from factory import contracts, presets
+from factory import contracts, machine, presets
 from factory.blueprint import Blueprint
 from factory.contracts import FOUNDRY_LEASE, PAGES, SANDBOX_MODES, Settings, Status
 from factory.engine import Engine
@@ -29,6 +36,13 @@ WEB = contracts.REPO_ROOT / "web"
 BLUEPRINT_DIR = contracts.REPO_ROOT / "parallel"
 SETTINGS_NOTE = ("The new settings apply to orders placed from now on. Running orders keep the settings "
                  "they were placed with. The number of loops changes now.")
+ORDER_SETTINGS_NOTE = "These settings apply to this order from its next runs on. Its caps change now."
+NO_BUNDLE = "There is no bundle yet. It is made after the tapeout signature."
+SIGN_NAME_NEEDED = "Type your name to sign."
+ALLOWED_HOSTS = ("127.0.0.1", "localhost", "[::1]", "testserver")
+WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+HOST_REFUSED = "This factory only answers on this computer."
+ORIGIN_REFUSED = "The request came from another site, so it was refused."
 FOUNDRY_NONE = "Nothing is waiting for the foundry."
 TAIL_DEFAULT = 200
 TRANSCRIPT_FILES = ("transcript.jsonl", "transcript.txt")
@@ -54,6 +68,96 @@ def _make_taskloop(engine, tools, runs: Path):
         log.warning("factory/taskloop.py is missing; loops will log errors instead of running tasks")
         return _MissingTaskLoop()
     return TaskLoop(engine, tools, runs)
+
+
+def check_settings(raw: dict) -> None:
+    """Plain sentences for the settings a person can get wrong. Raises 422 on the first problem."""
+    for label, cfg in [("The maker", raw.get("maker")), ("The checker", raw.get("checker"))] + \
+            [("A council member", c) for c in (raw.get("council") or [])]:
+        kind = cfg.get("type") if isinstance(cfg, dict) else None
+        if kind not in AGENT_TYPES:
+            raise HTTPException(422, f"{label} uses an agent type that is not known: {kind}. "
+                                     f"The agent types are: {', '.join(AGENT_TYPES)}.")
+    if raw.get("foundry") not in FOUNDRIES:
+        raise HTTPException(422, f"The foundry {raw.get('foundry')} is not known. "
+                                 f"The foundries are: {', '.join(FOUNDRIES)}.")
+    if raw.get("sandbox") not in SANDBOX_MODES:
+        raise HTTPException(422, f"The sandbox mode {raw.get('sandbox')} is not known. "
+                                 f"The sandbox modes are: {', '.join(SANDBOX_MODES)}.")
+    try:
+        loops = int(raw.get("pool_size"))
+    except (TypeError, ValueError):
+        loops = None
+    if loops is None or not POOL_MIN <= loops <= POOL_MAX:
+        raise HTTPException(422, f"The number of loops must be from {POOL_MIN} to {POOL_MAX}.")
+    try:
+        limit = float(raw.get("order_cap_usd"))
+    except (TypeError, ValueError):
+        limit = -1.0
+    if not math.isfinite(limit) or limit < 0:
+        raise HTTPException(422, "The AI spend limit per order must be a number, 0 or more.")
+
+
+def merged_settings(current: dict, body: dict) -> Settings:
+    """The settings after a partial body is merged into current. Shared by the global and the order's settings."""
+    names = {f.name for f in fields(Settings)}
+    for k, v in body.items():
+        if k in names:
+            current[k] = v            # maker, checker and council are replaced whole when given
+    check_settings(current)
+    try:
+        new = Settings.from_dict(current)
+        new.pool_size = int(new.pool_size)
+        new.approaches = int(new.approaches)
+        new.max_tries = int(new.max_tries)
+        new.cap_usd = float(new.cap_usd)
+        new.order_cap_usd = float(new.order_cap_usd)
+    except (TypeError, ValueError) as e:
+        raise HTTPException(422, f"The settings could not be read: {e}")
+    if new.approaches < 1 or new.max_tries < 1 or not (0 < new.cap_usd < math.inf):
+        raise HTTPException(422, "Loops, approaches and max tries must be 1 or more, and the spend cap above zero.")
+    return new
+
+
+def newest_bundle(folder: Path) -> Path | None:
+    """The bundle-<n> folder with the highest n. Symlinks are never followed."""
+    if not folder.is_dir() or folder.is_symlink():
+        return None
+    best: tuple[int, Path] | None = None
+    for p in folder.iterdir():
+        m = re.fullmatch(r"bundle-(\d+)", p.name)
+        if m and p.is_dir() and not p.is_symlink() and (best is None or int(m.group(1)) > best[0]):
+            best = (int(m.group(1)), p)
+    return best[1] if best else None
+
+
+def zip_folder(folder: Path, dest: Path) -> None:
+    """Zip every regular file under folder. Symlinks, inside or pointing out, are left out."""
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+        for dirpath, dirnames, filenames in os.walk(folder, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
+            for name in filenames:
+                p = Path(dirpath) / name
+                if p.is_symlink() or not p.is_file():
+                    continue
+                z.write(p, p.relative_to(folder).as_posix())
+
+
+def same_origin_problem(method: str, headers, allowed: tuple) -> str | None:
+    """None when the request may go on. Hosts must be this computer's names (DNS rebinding); a write from a
+    browser must come from this same origin."""
+    host = headers.get("host", "")
+    name = host[: host.find("]") + 1] if host.startswith("[") else host.split(":")[0]
+    if name.lower() not in [a.lower() for a in allowed]:
+        return HOST_REFUSED
+    if method in WRITE_METHODS:
+        origin = headers.get("origin")
+        if origin is not None and urlsplit(origin).netloc.lower() != host.lower():
+            return ORIGIN_REFUSED
+        fetch_site = headers.get("sec-fetch-site")
+        if fetch_site is not None and fetch_site not in ("same-origin", "none"):
+            return ORIGIN_REFUSED
+    return None
 
 
 def _settings_view(settings: Settings) -> dict:
@@ -107,7 +211,8 @@ def _attempt_folder(workdir: str, runs: Path, oid: str) -> Path | None:
     return None
 
 
-def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings: Settings | None = None) -> FastAPI:
+def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings: Settings | None = None,
+               allowed_hosts: tuple | None = None) -> FastAPI:
     runs = Path(runs_dir) if runs_dir is not None else contracts.RUNS_DIR
     runs.mkdir(parents=True, exist_ok=True)
     store = Store(runs / "factory.sqlite")
@@ -138,6 +243,16 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     app.state.taskloop = taskloop
     app.state.pool = pool
     app.state.supervisor = supervisor
+    hosts = (*ALLOWED_HOSTS, *(allowed_hosts or ()))
+
+    @app.middleware("http")
+    async def same_origin_guard(request: Request, call_next):
+        problem = same_origin_problem(request.method, request.headers, hosts)
+        if problem:
+            return JSONResponse({"detail": problem}, status_code=403)
+        response = await call_next(request)
+        response.headers["Content-Security-Policy"] = "frame-ancestors 'self'"   # no other site may frame the page
+        return response
 
     # ───────────────────────── helpers ─────────────────────────
 
@@ -159,34 +274,13 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     def counts(oid: str) -> dict:
         return engine.snapshot(oid, after_event=2 ** 62)["counts"]
 
-    def check_settings(raw: dict) -> None:
-        """Plain sentences for the settings a person can get wrong. Raises 422 on the first problem."""
-        for label, cfg in [("The maker", raw.get("maker")), ("The checker", raw.get("checker"))] + \
-                [("A council member", c) for c in (raw.get("council") or [])]:
-            kind = cfg.get("type") if isinstance(cfg, dict) else None
-            if kind not in AGENT_TYPES:
-                raise HTTPException(422, f"{label} uses an agent type that is not known: {kind}. "
-                                         f"The agent types are: {', '.join(AGENT_TYPES)}.")
-        if raw.get("foundry") not in FOUNDRIES:
-            raise HTTPException(422, f"The foundry {raw.get('foundry')} is not known. "
-                                     f"The foundries are: {', '.join(FOUNDRIES)}.")
-        if raw.get("sandbox") not in SANDBOX_MODES:
-            raise HTTPException(422, f"The sandbox mode {raw.get('sandbox')} is not known. "
-                                     f"The sandbox modes are: {', '.join(SANDBOX_MODES)}.")
-        try:
-            loops = int(raw.get("pool_size"))
-        except (TypeError, ValueError):
-            loops = None
-        if loops is None or not POOL_MIN <= loops <= POOL_MAX:
-            raise HTTPException(422, f"The number of loops must be from {POOL_MIN} to {POOL_MAX}.")
-
     def order_view(oid: str) -> dict:
         o = need_order(oid)
         s = engine.order_settings(oid)
         return {"id": o["id"], "name": o["name"], "status": o["status"], "note": o["note"],
                 "created_at": o["created_at"], "finished_at": o["finished_at"], "form": o["form"],
                 "counts": counts(oid), "spent_usd": engine.spent(oid),
-                "settings": _settings_view(s)}
+                "settings": _settings_view(s), "live": s.live(), "hold": engine.holding(oid)}
 
     def public_entries(entries) -> list[dict]:
         return [e.to_dict(redact_hidden=True) for e in entries if not e.hidden]
@@ -207,22 +301,7 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
 
     @app.put("/api/settings")
     def put_settings(body: dict = Body(...)):
-        current = engine.settings.to_dict()
-        names = {f.name for f in fields(Settings)}
-        for k, v in body.items():
-            if k in names:
-                current[k] = v            # maker, checker and council are replaced whole when given
-        check_settings(current)
-        try:
-            new = Settings.from_dict(current)
-            new.pool_size = int(new.pool_size)
-            new.approaches = int(new.approaches)
-            new.max_tries = int(new.max_tries)
-            new.cap_usd = float(new.cap_usd)
-        except (TypeError, ValueError) as e:
-            raise HTTPException(422, f"The settings could not be read: {e}")
-        if new.approaches < 1 or new.max_tries < 1 or new.cap_usd <= 0:
-            raise HTTPException(422, "Loops, approaches and max tries must be 1 or more, and the spend cap above zero.")
+        new = merged_settings(engine.settings.to_dict(), body)
         engine.update_settings(new)
         pool.resize(new.pool_size)
         return {**_settings_view(new), "note": SETTINGS_NOTE}
@@ -262,6 +341,62 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     def get_order(oid: str):
         return order_view(oid)
 
+    @app.put("/api/orders/{oid}/settings")
+    def put_order_settings(oid: str, body: dict = Body(...)):
+        need_order(oid)
+        new = merged_settings(engine.order_settings(oid).to_dict(), body)
+        try:
+            engine.update_order_settings(oid, new)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return {**_settings_view(new), "note": ORDER_SETTINGS_NOTE}
+
+    @app.post("/api/orders/{oid}/retry")
+    def retry_order(oid: str):
+        need_order(oid)
+        try:
+            engine.clear_hold(oid)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        return {"ok": True}
+
+    @app.get("/api/orders/{oid}/covers/{tid}")
+    def covers(oid: str, tid: str):
+        need_task(oid, tid)
+        return engine.covers(oid, tid)
+
+    @app.get("/api/orders/{oid}/rungs")
+    def rungs(oid: str):
+        need_order(oid)
+        return engine.rung_gaps(oid)
+
+    @app.get("/api/orders/{oid}/bundle")
+    def bundle(oid: str):
+        need_order(oid)
+        folder = newest_bundle(runs / oid / "tasks" / "foundry-accept")
+        if folder is None:
+            raise HTTPException(404, NO_BUNDLE)
+        fd, name = tempfile.mkstemp(suffix=".zip")
+        os.close(fd)
+        try:
+            zip_folder(folder, Path(name))
+        except Exception:
+            os.remove(name)
+            raise
+        return FileResponse(name, media_type="application/zip", filename=f"{oid}-bundle.zip",
+                            background=BackgroundTask(os.remove, name))
+
+    @app.get("/api/preflight")
+    def preflight(order: str | None = None):
+        if order:
+            need_order(order)
+            settings = engine.order_settings(order)
+            form = store.get_order(order)["form"]
+        else:
+            settings, form = engine.settings, None
+        items = machine.preflight(settings, form)
+        return {"items": items, "ready": all(bool(i.get("ok")) for i in items)}
+
     def set_status(oid: str, status: str) -> dict:
         o = need_order(oid)
         if o["status"] != status:
@@ -293,6 +428,8 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         need_order(oid)
         snap = engine.snapshot(oid, after_event=after)
         snap["spent_usd"] = engine.spent(oid)     # the total over every run, not this run's
+        snap["order_cap_usd"] = engine.order_settings(oid).order_cap_usd
+        snap["hold"] = engine.holding(oid)
         return snap
 
     @app.get("/api/orders/{oid}/tasks")
@@ -374,7 +511,9 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
     def sign(oid: str, tid: str, body: dict | None = Body(default=None)):
         need_task(oid, tid)
         body = body or {}
-        signer = str(body.get("signer") or "person").strip() or "person"
+        signer = str(body.get("signer") or "").strip()
+        if not signer:
+            raise HTTPException(422, SIGN_NAME_NEEDED)
         try:
             engine.sign(oid, tid, signer, str(body.get("note") or ""))
         except ValueError as e:

@@ -187,6 +187,7 @@ class Store:
             self._path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")   # with WAL: a power cut can lose the last writes, never the file
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.execute("PRAGMA busy_timeout=5000")
         with self._lock:
@@ -327,12 +328,17 @@ class Store:
 
         The same value re-proven at a higher rung is a new version carrying the new rung. inputs, attempt and
         hidden do not decide whether a version is new. Hidden versions count here: versions never reuse a number.
+        The same value confirmed on newer inputs keeps its version, and its provenance becomes those inputs.
         """
         new_json = _dump(value)
         with self.transaction():
             latest = self._latest_row(order_id, page, key)
             if (latest is not None and latest["value"] == new_json
                     and latest["rung"] == rung and latest["unit"] == unit):
+                stood_on = _dump(list(inputs))
+                if inputs and latest["inputs"] != stood_on:
+                    self._conn.execute("UPDATE entries SET inputs = ? WHERE id = ?", (stood_on, latest["id"]))
+                    latest = self._latest_row(order_id, page, key)
                 return _entry(latest), False
             version = 1 if latest is None else latest["version"] + 1
             now = time.time()
@@ -389,6 +395,15 @@ class Store:
         with self._lock:
             rows = self._conn.execute(" ".join(sql), args).fetchall()
             return [_entry(r) for r in rows]
+
+    def canaries(self, order_id: str) -> list[str]:
+        """The canary of every hidden test of the order, older versions too. Read inside SQLite: the tests are long."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT json_extract(value, '$.canary') AS canary FROM entries"
+                " WHERE order_id = ? AND page = 'tests' AND hidden = 1 AND json_type(value, '$.canary') = 'text'",
+                (order_id,)).fetchall()
+            return [r["canary"] for r in rows if r["canary"]]
 
     # ───────────────────────── attempts ─────────────────────────
 

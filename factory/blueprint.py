@@ -60,8 +60,8 @@ class Blueprint:
         return name not in self.maker_tools
 
     def tool_builders(self, name: str) -> list[str]:
-        """Tasks that list the tool and write the tools page explicitly: the only tasks that may build it."""
-        return [t.id for t in self.task_list if name in t.tools and "tools" in t.writes]
+        """Tasks that may build the tool, as exported in the blueprint's toolBuilders (empty if none)."""
+        return list(self.raw.get("toolBuilders", {}).get(name, []))
 
     def req_ids(self) -> list[str]:
         """Every requirement id any task cites, sorted."""
@@ -152,10 +152,33 @@ class Graph:
             key=lambda i: (-self.remaining[i], stage_index[self.tasks[i].stage], self.step[i], i),
         )
         self.critical: set[str] = {i for i in ids if self.step[i] + self.remaining[i] == self.max_step}
+        self._before: dict[str, list[str]] = {}
 
     def uses_of(self, task_id: str) -> list[str]:
         """Static uses plus any extra uses for this task."""
         return list(self._uses[task_id])
+
+    def before(self, task_id: str) -> list[str]:
+        """Everything upstream of a task, through needs and uses, in rank order: what must hold still before a person
+        signs it or the foundry gets it (DESIGN.md §5.5 T). A task that can only run after this one is left out, or the
+        two would wait for each other."""
+        if task_id not in self._before:
+            after = self._reach(task_id, lambda t: self.feeds[t])
+            found = self._reach(task_id, lambda t: [*self.tasks[t].needs, *self._uses[t]], skip=after)
+            self._before[task_id] = [t for t in self.rank if t in found]
+        return self._before[task_id]
+
+    @staticmethod
+    def _reach(start: str, step, skip: set[str] | None = None) -> set[str]:
+        """Every task reached from start (not start itself) by repeating step, never through one in skip."""
+        seen: set[str] = set()
+        todo = [start]
+        while todo:
+            for n in step(todo.pop()):
+                if n != start and n not in seen and n not in (skip or ()):
+                    seen.add(n)
+                    todo.append(n)
+        return seen
 
     def dependents(self, task_id: str) -> list[str]:
         """Tasks that feed this one or use it, no duplicates, feeds first."""

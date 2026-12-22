@@ -65,7 +65,7 @@
 <dialog id="order-dialog" class="d-dialog d-dialog-wide" aria-labelledby="order-title">
   <form method="dialog" class="d-dialog-form" id="order-form">
     <h2 class="v-h2" id="order-title">New order</h2>
-    <p class="fine">Pick a preset to fill the form in, then change anything you like. Nothing runs until you press Start.</p>
+    <p class="fine" id="order-mode">Pick a preset to fill the form in, then change anything you like.</p>
     <fieldset class="d-presets">
       <legend class="d-label">Preset</legend>
       <label class="d-radio"><input type="radio" name="preset" value="order1" checked>
@@ -81,17 +81,33 @@
       <label class="field"><span>Users per chip</span><input name="users_per_chip" type="number" min="1" step="1" title="How many people can use one chip at the same time"></label>
       <label class="field"><span>Tokens per joule (optional)</span><input name="tokens_per_j" type="number" min="0" step="any" title="Energy efficiency target: output per unit of energy"></label>
       <label class="field"><span>Accuracy floor (optional, 0 to 1)</span><input name="accuracy_floor" type="number" min="0" max="1" step="0.01" title="The lowest accuracy the chip may show against the reference model"></label>
-      <label class="field"><span>Budget (US dollars)</span><input name="budget_usd" type="number" min="1" step="1" title="Most money the factory may spend on agents for this order"></label>
+      <label class="field"><span>Chip budget (US dollars, optional)</span><input name="budget_usd" type="number" min="1" step="1" title="What making this chip may cost: masks or a shuttle seat, wafers, packaging, test and licences. The cost task checks its total against this."></label>
       <label class="field"><span>Process candidates</span><input name="process_candidates" title="Which manufacturing process kits may be used"></label>
-      <label class="field"><span>Outside adapters allowed</span>
-        <select name="adapters_allowed" title="Whether the factory may use outside tools and services"><option value="yes">yes</option><option value="no">no</option></select></label>
+      <label class="field"><span>Small adapters allowed</span>
+        <select name="adapters_allowed" title="Whether a few small extra weights may be loaded beside the fixed ones, if the untouched model can't bear the chip's noise. The model itself is never retrained."><option value="yes">yes</option><option value="no">no</option></select></label>
+      <label class="field"><span>Model folder on this computer (optional)</span><input name="model_path" title="The folder with the trained weights. Real agents need it. The dry run does not."></label>
     </div>
-    <label class="d-check"><input type="checkbox" name="give_up_first"> Give-up-first order: if it cannot be done, park it early and say why</label>
+    <label class="field"><span>Give up first, in this order</span><input name="give_up_first" title="If a target can't be met, the council relaxes targets in this order. Separate them with commas."></label>
     <label class="field"><span>Notes</span><textarea name="notes" rows="2" maxlength="500"></textarea></label>
     <p class="d-notice-inline" id="order-error" role="alert" hidden></p>
     <div class="d-dialog-act">
       <button class="btn" value="cancel" type="submit" formnovalidate>Cancel</button>
       <button class="btn primary" type="button" id="order-submit">Place order</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="sign-dialog" class="d-dialog d-dialog-wide" aria-labelledby="sign-title">
+  <form method="dialog" class="d-dialog-form" id="sign-form">
+    <h2 class="v-h2" id="sign-title">Sign</h2>
+    <p class="d-muted">This is what your signature covers. Each file is listed with the first 12 characters of its checksum.</p>
+    <div id="sign-what" class="d-stack"></div>
+    <label class="field"><span>Your name</span><input name="signer" required maxlength="80" autocomplete="name"></label>
+    <label class="field"><span>Note (optional)</span><textarea name="note" rows="2" maxlength="500"></textarea></label>
+    <p class="d-notice-inline" id="sign-error" role="alert" hidden></p>
+    <div class="d-dialog-act">
+      <button class="btn" value="cancel" type="submit" formnovalidate>Cancel</button>
+      <button class="btn person" type="button" id="sign-ok">Sign</button>
     </div>
   </form>
 </dialog>

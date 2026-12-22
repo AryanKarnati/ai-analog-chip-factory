@@ -56,8 +56,14 @@ def answer(eng, oid, tid, value=1, extra=None):
 
 
 def post_task(eng, oid, tid, loop="loop-01", value=1, extra=None, approach_dir=None):
-    st = eng.state(oid, tid)
-    eng.post(oid, tid, loop, None, answer(eng, oid, tid, value, extra), dict(st.claim_inputs), approach_dir)
+    """Post a fake answer. A task that seals test items hands over two short ones."""
+    ans = answer(eng, oid, tid, value, extra)
+    if "seal-tests" in eng.task_def(oid, tid).tools and "seal" not in ans:
+        approach_dir = eng.runs_dir / "fake-maker"
+        approach_dir.mkdir(parents=True, exist_ok=True)
+        (approach_dir / "items.json").write_text('["one", "two"]', encoding="utf-8")
+        ans["seal"] = [{"file": "items.json"}]
+    eng.post(oid, tid, loop, None, ans, dict(eng.state(oid, tid).claim_inputs), approach_dir)
 
 
 def work(eng, oid, hold=(), loop="loop-01"):
@@ -488,6 +494,33 @@ def test_sign_refused_while_a_need_is_stale(eng):
         in messages(eng, oid)
 
 
+def test_nobody_signs_and_nothing_is_sent_while_a_task_far_upstream_is_redone(eng):
+    """DESIGN 5.5 T. attn-layout is several steps before the signature: its rerun has not reached the GDSII yet."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    eng.apply_council(oid, "floorplan", {"choice": "more budget", "reopen": ["attn-layout"]})
+    assert eng.state(oid, "finish-gdsii").status is Status.DONE
+    snap = eng.snapshot(oid)
+    assert snap["tasks"]["sign-tapeout"]["status"] == "blocked"
+    assert snap["tasks"]["sign-tapeout"]["waits_for"] == ["attn-layout"] and not snap["waiting"]
+    with pytest.raises(ValueError, match="attn-layout is rerunning. Sign once it posts again."):
+        eng.sign(oid, "sign-tapeout", "Ada")
+    take(eng, oid, "attn-layout")
+    post_task(eng, oid, "attn-layout")                                   # the same numbers: nothing moved
+    eng.sign(oid, "sign-tapeout", "Ada")
+    assert eng.state(oid, "foundry-accept").status is Status.READY and eng.holds_still(oid, "foundry-accept")
+
+    eng.apply_council(oid, "floorplan", {"choice": "more budget", "reopen": ["attn-layout"]})
+    assert eng.state(oid, "sign-tapeout").status is Status.DONE, "nothing it covers has moved yet"
+    assert eng.state(oid, "foundry-accept").status is Status.BLOCKED and not eng.holds_still(oid, "foundry-accept")
+    take(eng, oid, "attn-layout")
+    post_task(eng, oid, "attn-layout", value=2)                          # now it moved: what stands on it goes first
+    assert "assemble-chip" in eng.snapshot(oid)["tasks"]["foundry-accept"]["waits_for"]
+    work(eng, oid, hold=("foundry-accept",))
+    assert eng.state(oid, "sign-tapeout").status is Status.DONE, "the reruns gave the same files: the signature holds"
+    assert eng.state(oid, "foundry-accept").status is Status.ACTIVE
+
+
 def test_signed_task_needs_signing_again_when_a_need_moves(eng):
     oid = new_order(eng)
     drive_until(eng, oid, sign=("sign-access",))
@@ -526,7 +559,8 @@ def test_foundry_wait_rejection_and_acceptance(eng):
 
     eng.foundry_result(oid, "foundry-accept", False, "metal2 spacing fails DRC")
     assert eng.state(oid, "finish-gdsii").stale
-    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
+    assert eng.state(oid, "sign-tapeout").stale
+    assert eng.snapshot(oid)["tasks"]["sign-tapeout"]["waits_for"] == ["finish-gdsii"]
     assert eng.store.latest(oid, "tests", "finish-gdsii/case/1").value["case"] == "metal2 spacing fails DRC"
     assert any(e.value["text"] == "metal2 spacing fails DRC" for e in eng.store.entries(oid, "journal", author="foundry-accept"))
     assert "The foundry rejected the files. finish-gdsii reopens with the foundry's report as a new test." \
@@ -564,12 +598,14 @@ def test_snapshot_and_order_spec_shapes(eng, bp):
     oid = new_order(eng)
     snap = eng.snapshot(oid)
     assert set(snap) == {"order", "counts", "tasks", "ready", "leases", "waiting", "events",
-                         "last_event", "spent_usd", "p5_ok", "finished", "running"}
+                         "last_event", "spent_usd", "p5_ok", "live", "order_cap_usd", "hold",
+                         "finished", "running"}
     assert sum(snap["counts"].values()) == 65
     assert set(snap["ready"]) == FIRST_SEVEN
     t = snap["tasks"]["trace-ops"]
     assert set(t) >= {"status", "step", "tries", "progress", "lease", "stale", "restart",
-                      "result_version", "spent_usd", "cap_usd", "last_outcome", "failed", "dynamic", "note"}
+                      "result_version", "spent_usd", "cap_usd", "errors", "councils", "last_outcome", "failed",
+                      "dynamic", "note"}
     assert t["dynamic"] is False and t["failed"] is False
 
     drive_until(eng, oid, sign=("sign-access",))
@@ -725,6 +761,18 @@ def test_recover_releases_loop_leases_and_keeps_the_foundry_lease(eng):
         assert f"The factory restarted. {tid} goes back to the ready list." in messages(eng, oid)
     assert eng.state(oid, c).lease == FOUNDRY_LEASE
     assert eng.recover() == 0
+
+
+def test_recover_deletes_the_hidden_tests_a_crash_left_behind(eng):
+    oid = new_order(eng)
+    checker = eng.runs_dir / oid / "checker"
+    for rel in ("run/factory-hidden-1/test_a.py", "trace-ops/try-1-ab/tests/hidden/test_a.py",
+                "trace-ops/try-1-ab/sealed/items.json", "trace-ops/try-1-ab/tests/open/test_b.py"):
+        (checker / rel).parent.mkdir(parents=True, exist_ok=True)
+        (checker / rel).write_text("x", encoding="utf-8")
+    eng.recover()
+    assert [p.relative_to(checker).as_posix() for p in checker.rglob("*") if p.is_file()] == [
+        "trace-ops/try-1-ab/tests/open/test_b.py"]
 
 
 def test_resigning_the_same_covers_does_not_make_dependents_stale(eng):
@@ -993,3 +1041,453 @@ def test_fallback_registry_gets_the_engines_runs_dir(tmp_path, bp, runs_dir, mon
         assert seen["runs_dir"] == engine.runs_dir == runs_dir
     finally:
         store.close()
+
+
+# ───────────────────── round 4 (DESIGN 5.5): rulers, councils, moves, gaps, sealing, holds, limits ─────────────────────
+
+
+def claim_post(eng, oid, tid, value=1, extra=None, ans=None):
+    """Claim and post until tid is posted (with ans, if given). Other tasks claimed on the way are posted too."""
+    for _ in range(500):
+        got = eng.claim(oid, "loop-01")
+        assert got is not None, f"{tid} never became ready"
+        if got == tid:
+            if ans is None:
+                post_task(eng, oid, tid, value=value, extra=extra)
+            else:
+                eng.post(oid, tid, "loop-01", None, ans, dict(eng.state(oid, tid).claim_inputs), None)
+            return
+        post_task(eng, oid, got)
+    raise AssertionError("claim_post did not settle")
+
+
+def test_checker_registers_a_missing_ruler_once_and_only_for_its_task(eng, bp, tmp_path):
+    oid = new_order(eng)
+    src = tmp_path / "check_trace.py"
+    src.write_text("print('{}')\n", encoding="utf-8")
+    assert eng.register_ruler(oid, "trace-ops", "trace-requirements", src, "Checks the trace.") is False
+    assert eng.register_ruler(oid, "freeze-spec", "trace-requirements", src, "Checks the trace.") is True
+    e = eng.store.latest(oid, "tools", "trace-requirements")
+    v = e.value
+    assert e.author == "checker"
+    assert v["status"] == "ready" and v["ruler"] is True and v["sha256"] and v["path"]
+    assert v["description"] == "Checks the trace." and v["written_for"] == "freeze-spec"
+    assert v["builders"] == bp.tool_builders("trace-requirements")
+    assert eng.register_ruler(oid, "freeze-spec", "trace-requirements", src, "Again.") is False
+    assert eng.store.latest(oid, "tools", "trace-requirements").value["description"] == "Checks the trace."
+    assert ("The checker of freeze-spec wrote the missing ruler trace-requirements. "
+            "It is locked from now on.") in messages(eng, oid)
+
+
+def test_council_changes_a_ready_ruler_and_reopens_its_users(eng, tmp_path):
+    oid = new_order(eng)
+    src = tmp_path / "check_trace.py"
+    src.write_text("print('{}')\n", encoding="utf-8")
+    assert eng.change_ruler(oid, "freeze-spec", "check-esd", src, "x", {"id": 1}) is False   # still missing
+    eng.register_ruler(oid, "freeze-spec", "trace-requirements", src, "Checks the trace.")
+    claim_post(eng, oid, "trace-ops")
+    assert eng.state(oid, "trace-ops").result_version == 1
+    src2 = tmp_path / "check_trace2.py"
+    src2.write_text("print('{\"ok\": 1}')\n", encoding="utf-8")
+    assert eng.change_ruler(oid, "trace-ops", "trace-requirements", src2, "Stricter.",
+                            {"id": 7, "reopen": ["trace-ops", "no-such-task"]}) is False  # not in its tools
+    assert eng.change_ruler(oid, "freeze-spec", "trace-requirements", src2, "Stricter.",
+                            {"id": 7, "reopen": ["trace-ops", "no-such-task"]}) is True
+    v = eng.store.latest(oid, "tools", "trace-requirements").value
+    assert v["description"] == "Stricter." and v["changed_by"] == "council" and v["council"] == 7
+    assert eng.store.latest(oid, "tools", "trace-requirements").author == "council"
+    assert eng.state(oid, "trace-ops").stale is True
+    assert "The council accepted freeze-spec's change to the ruler trace-requirements." in messages(eng, oid)
+    assert any("no-such-task" in e.value["text"] for e in eng.store.entries(oid, "journal"))
+
+
+def test_tool_builders_come_from_the_blueprint_key_and_default_to_empty(bp):
+    assert bp.tool_builders("read-pdk") == ["flow-check"]
+    assert bp.tool_builders("no-such-tool") == []
+    raw = dict(bp.raw)
+    raw.pop("toolBuilders")
+    assert Blueprint(raw).tool_builders("read-pdk") == []
+
+
+def test_decisions_store_journal_tripwire_and_reopen(eng):
+    oid = new_order(eng)
+    claim_post(eng, oid, "define-evals")
+    rec = {"question": "Which pass band?", "choice": "widen the band", "argument": "Noise is high.",
+           "tripwire": "If the noise is above 3 mV, stop.", "reopen": ["define-evals", "no-such-task"]}
+    eng.apply_decision(oid, "trace-ops", rec)
+    eng.apply_decision(oid, "trace-ops", dict(rec, choice="keep the band", tripwire="If the noise is above 3 mV, stop."))
+    decs = eng.decisions(oid, "trace-ops")
+    assert [d["choice"] for d in decs] == ["widen the band", "keep the band"]
+    assert eng.store.latest(oid, "tests", "trace-ops/decision/1").author == "council"
+    assert eng.state(oid, "define-evals").stale is True
+    assert eng.tripwires(oid, ["trace-ops", "define-evals"]) == {
+        "trace-ops": ["If the noise is above 3 mV, stop."], "define-evals": []}
+    assert "The council decided for trace-ops: widen the band." in messages(eng, oid)
+    kinds = [e.kind for e in eng.store.events(oid, limit=500)]
+    assert "council" in kinds
+
+
+def test_apply_council_journals_the_tripwire_and_stores_no_second_record_with_an_id(eng):
+    oid = new_order(eng)
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "argument": "x", "id": 5,
+                                         "tripwire": "Stop if the gain drops."})
+    assert eng.store.council(oid) == []
+    assert eng.tripwires(oid, ["trace-ops"]) == {"trace-ops": ["Stop if the gain drops."]}
+    eng.apply_council(oid, "trace-ops", {"choice": "more budget", "argument": "y"})
+    assert len(eng.store.council(oid)) == 1
+
+
+def test_summary_and_notes_never_move_a_task(eng):
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops", value=1)
+    d = eng.task_def(oid, "trace-ops")
+    ans = answer(eng, oid, "trace-ops", 1)
+    ans["summary"] = "A new summary in other words."
+    ans["numbers"][0]["note"] = "checked by hand"
+    changed = eng._write_answer(oid, d, ans, None, [], {})
+    assert changed is False
+    assert eng.store.latest(oid, "orders", "trace-ops/notes").value == {"x": "checked by hand"}
+    assert eng.store.latest(oid, "orders", "trace-ops/summary").value == "A new summary in other words."
+    assert eng.state(oid, "trace-ops").result_version == 1
+
+
+def test_rung_gaps_measure_an_estimate_and_ignore_ref_and_missing(eng):
+    oid = new_order(eng)
+    def body(numbers):
+        return {"summary": "s", "numbers": numbers, "artifacts": [], "library": [], "requests": [], "tools": [],
+                "journal": [], "decision_needed": None}
+
+    take(eng, oid, "trace-ops")          # the estimate is posted first; define-evals may stay on its lease
+    eng.post(oid, "trace-ops", "loop-01", None, body([{"name": "x", "value": 10, "rung": "guess"},
+                                                     {"name": "w", "value": 1, "rung": "ref"}]),
+             dict(eng.state(oid, "trace-ops").claim_inputs), None)
+    if eng.state(oid, "define-evals").lease != "loop-01":
+        take(eng, oid, "define-evals")
+    eng.post(oid, "define-evals", "loop-01", None, body([
+        {"name": "x", "value": 12, "rung": "spice", "checks": "trace-ops/x"},
+        {"name": "z", "value": 3, "rung": "spice", "checks": "trace-ops/w"},
+        {"name": "q", "value": 3, "rung": "spice", "checks": "define-evals/q"}]),
+        dict(eng.state(oid, "define-evals").claim_inputs), None)
+    gaps = eng.rung_gaps(oid)
+    assert [(g["from"], g["to"], g["count"]) for g in gaps] == [("guess", "spice", 1)]
+    assert gaps[0]["median"] == pytest.approx(2 / 12) and gaps[0]["worst"] == pytest.approx(2 / 12)
+    gap = eng.store.latest(oid, "tests", "rung-gap/define-evals.x").value
+    assert gap["estimate"] == {"key": "trace-ops/x", "value": 10, "unit": None}
+    assert eng.state(oid, "define-evals").result_version == 1
+    assert any(e.key == "rung-gap/define-evals.x" for e in eng.inputs_for(oid, "profile-ranges")["entries"])
+
+
+def _seal_post(eng, oid, approach, file="items.json", extra=None):
+    ans = {"summary": "sealed", "numbers": [], "artifacts": [], "library": [], "requests": [], "tools": [],
+           "journal": [], "decision_needed": None, "seal": [{"file": file, "hidden_share": 0.5}]}
+    ans.update(extra or {})
+    take(eng, oid, "seal-tests")
+    eng.post(oid, "seal-tests", "loop-01", None, ans, {}, approach)
+
+
+def test_sealing_splits_items_keeps_the_open_part_as_an_artifact_and_hides_the_rest(eng, tmp_path):
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "items.json").write_text(json_dumps(list(range(10))), encoding="utf-8")
+    _seal_post(eng, oid, app)
+    sealed = eng.sealed_items(oid)
+    assert [(s["task"], s["name"], len(s["items"])) for s in sealed] == [("seal-tests", "items", 5)]
+    open_names = [f["name"] for f in eng.store.latest(oid, "tests", "seal-tests/artifacts").value["files"]]
+    assert open_names == ["sealed-open-items.json"]
+    hidden = eng.store.latest(oid, "tests", "seal-tests/sealed/items", include_hidden=True)
+    assert hidden.hidden is True and hidden.value["count"] == 10
+    assert eng.store.latest(oid, "tests", "seal-tests/sealed/items") is None
+    assert eng.state(oid, "seal-tests").result_version == 1
+    # the open part is the items not hidden: 5 of them, all from the list
+    d = eng.task_def(oid, "seal-tests")
+    info = eng._seal_items(oid, d, "items.json", 0.5, app)
+    assert info["seed"] == hidden.value["seed"]          # the same split is reused, so nothing moves
+    assert len(info["items"]) == 5 and set(info["items"]) | set(range(10)) == set(range(10))
+    assert not set(info["items"]) & {x for x in range(10) if x not in info["items"]}
+
+
+def test_a_task_that_seals_items_cannot_post_without_sealing_any(eng, tmp_path):
+    """No list, or one that cannot be split, fails the try. Nothing is posted, and no copy of the list stays behind."""
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "items.json").write_text(json_dumps([1]), encoding="utf-8")
+    with pytest.raises(ValueError, match="could not be sealed: items.json must be a JSON list of at least 2 items"):
+        _seal_post(eng, oid, app, extra={"artifacts": ["items.json"]})
+    with pytest.raises(ValueError, match="seals no test items"):
+        eng.post(oid, "seal-tests", "loop-01", None, answer(eng, oid, "seal-tests"), {}, app)
+    assert eng.sealed_items(oid) == [] and eng.state(oid, "seal-tests").result_version == 0
+    assert not [p for p in (eng.runs_dir / oid).rglob("*") if p.is_file()]
+
+
+def test_sealing_refuses_the_whole_items_file_as_an_artifact(eng, tmp_path):
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "items.json").write_text(json_dumps(list(range(4))), encoding="utf-8")
+    _seal_post(eng, oid, app, extra={"artifacts": ["items.json"]})
+    assert ("seal-tests listed items.json, which holds sealed items. It was not kept."
+            in messages(eng, oid))
+    names = [f["name"] for f in eng.store.latest(oid, "tests", "seal-tests/artifacts").value["files"]]
+    assert names == ["sealed-open-items.json"]
+
+
+def json_dumps(obj) -> str:
+    import json
+    return json.dumps(obj)
+
+
+def test_rerun_context_lists_what_moved_under_a_dependency(eng):
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops", value=1)
+    claim_post(eng, oid, "profile-ranges", value=7)
+    assert eng.rerun_context(oid, "trace-ops") is not None      # posted, so there is a context
+    fresh = eng.rerun_context(oid, "seal-tests")
+    assert fresh is None                                        # never posted
+    eng.store.put_entry(oid, "orders", "trace-ops/x", 2, author="trace-ops", rung="model", unit="mV")
+    eng.store.put_entry(oid, "orders", "run-reference/y", 5, author="run-reference")
+    ctx = eng.rerun_context(oid, "profile-ranges")
+    moved = {(m["task"], m["key"]): m for m in ctx["moved"]}
+    assert moved[("trace-ops", "trace-ops/x")]["old"] == 1 and moved[("trace-ops", "trace-ops/x")]["new"] == 2
+    assert moved[("run-reference", "run-reference/y")]["old"] is None
+    assert moved[("run-reference", "run-reference/y")]["new"] == 5
+    assert [(n["name"], n["value"]) for n in ctx["previous"]["numbers"]] == [("x", 7)]
+    assert ctx["previous"]["summary"] == "profile-ranges made"
+
+
+def test_rerun_context_ignores_summaries_and_compares_artifact_files(eng):
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops", value=1)
+    eng.store.put_entry(oid, "orders", "trace-ops/summary", "a new summary", author="trace-ops")
+    claim_post(eng, oid, "profile-ranges", value=7)
+    eng.store.put_entry(oid, "orders", "trace-ops/summary", "another summary", author="trace-ops")
+    assert eng.rerun_context(oid, "profile-ranges")["moved"] == []
+    files = [{"name": "a.gds", "path": "p", "sha256": "1", "bytes": 1}]
+    assert eng._files_moved({"files": files}, {"files": files}) is None
+    moved = eng._files_moved({"files": files}, {"files": [{"name": "a.gds", "sha256": "2"}]})
+    assert moved == {"old": [{"name": "a.gds", "sha256": "1"}], "new": [{"name": "a.gds", "sha256": "2"}]}
+
+
+def test_hold_frees_the_lease_and_waits_then_doubles(eng):
+    oid = new_order(eng)
+    take(eng, oid, "trace-ops")
+    tid = "trace-ops"
+    reason = "The model service is out of quota."
+    eng.hold(oid, tid, "loop-01", reason, None)
+    st = eng.state(oid, tid)
+    assert st.lease is None and st.run_open is True and st.tries == 1 and st.status is Status.READY
+    assert eng.claim(oid, "loop-02") is None
+    h = eng.holding(oid)
+    assert h is not None and h["reason"] == reason and h["until"] - time.time() == pytest.approx(60, abs=5)
+    assert eng.snapshot(oid)["hold"] == h
+    eng.hold(oid, tid, "loop-01", reason, None)                 # same reason, same minute: no new event
+    holds = [e for e in eng.store.events(oid, limit=500) if e.kind == "hold"]
+    assert len(holds) == 1 and holds[0].message.endswith("and goes on by itself.")
+    assert "The factory waits until" in holds[0].message
+    eng.clear_hold(oid)
+    assert eng.holding(oid) is None
+    assert eng.claim(oid, "loop-02") is not None                # tries again now
+    eng.hold(oid, tid, "loop-02", reason, None)                 # a hold that follows another doubles
+    assert eng.holding(oid)["until"] - time.time() == pytest.approx(120, abs=5)
+    eng.hold(oid, tid, "loop-02", reason, time.time() + 300)    # a known retry is used, and the later end is kept
+    assert eng.holding(oid)["until"] - time.time() == pytest.approx(300, abs=5)
+    eng.hold(oid, tid, "loop-02", reason, time.time() + 30)     # an earlier end does not shorten the hold
+    assert eng.holding(oid)["until"] - time.time() == pytest.approx(300, abs=5)
+    eng.set_order_status(oid, "paused")
+    assert eng.holding(oid) is None
+
+
+def test_order_spend_limit_parks_the_order_and_resume_doubles_it(eng):
+    oid = new_order(eng)
+    cfg = eng.order_settings(oid).to_dict()
+    cfg["order_cap_usd"] = 1.0
+    eng.update_order_settings(oid, cfg)
+    eng.add_spend(oid, "trace-ops", 1.5)
+    assert eng.claim(oid, "loop-01") is None
+    order = eng.orders()[0]
+    assert order["status"] == "parked"
+    assert order["note"] == "This order has spent $1.50 on AI agents, its limit. Resume it to double the limit."
+    assert sum("on AI agents, its limit" in m for m in messages(eng, oid)) == 1
+    eng.set_order_status(oid, "running")
+    assert eng.order_settings(oid).order_cap_usd == 2.0
+    assert eng.claim(oid, "loop-01") is not None
+
+
+def test_update_order_settings_refuses_a_finished_order_and_logs_the_change(eng):
+    oid = new_order(eng)
+    eng.update_order_settings(oid, eng.order_settings(oid).to_dict())
+    assert "The order's settings were changed. New runs use them." in messages(eng, oid)
+    eng.store.update_order(oid, status="finished")
+    with pytest.raises(ValueError, match="finished"):
+        eng.update_order_settings(oid, eng.order_settings(oid).to_dict())
+
+
+def test_signing_needs_a_name_and_files_are_recorded(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=(), hold=())
+    with pytest.raises(ValueError, match="A signature needs a name."):
+        eng.sign(oid, "sign-access", "   ")
+    eng.sign(oid, "sign-access", "  Ada  ", "ok")
+    sig = eng.store.latest(oid, "orders", "sign-access/signature").value
+    assert sig["signer"] == "Ada" and sig["files"] == []
+    cov = eng.covers(oid, "sign-access")
+    assert [c["task"] for c in cov] == ["survey-prior"] and cov[0]["files"] == []
+
+
+def test_open_request_gives_needs_only_to_a_block(eng):
+    oid = new_order(eng)
+    eng.open_request(oid, "trace-ops", "answer", "Need a value", "What is the value?")
+    eng.open_request(oid, "trace-ops", "block", "Need a block", "A block is needed.")
+    labs = {t.name: t for t in eng.task_defs(oid).values() if t.dynamic}
+    assert labs["Lab: Need a value"].needs == () and labs["Lab: Need a value"].uses == ()
+    assert labs["Lab: Need a block"].needs == ("sign-access",) and labs["Lab: Need a block"].uses == ("pick-process",)
+
+
+def test_a_lab_task_reads_the_order_journal_and_others_read_only_their_deps(eng):
+    oid = new_order(eng)
+    eng.journal(oid, "trace-ops", "The gain drops above 40 C.", "finding")
+    eng.journal(oid, "trace-ops", "Tripwire text.", "tripwire")
+    eng.open_request(oid, "trace-ops", "answer", "Need a value", "What is the value?")
+    lab = next(t.id for t in eng.task_defs(oid).values() if t.dynamic)
+    texts = {e.value["text"] for e in eng.inputs_for(oid, lab)["entries"] if e.page == "journal"}
+    assert {"The gain drops above 40 C.", "Tripwire text."} <= texts
+    plain = {e.value["text"] for e in eng.inputs_for(oid, "profile-ranges")["entries"] if e.page == "journal"}
+    assert "The gain drops above 40 C." not in plain
+
+
+def test_no_other_file_of_the_post_may_carry_a_sealed_item_out(eng, tmp_path):
+    """A copy under another name, and a report that quotes a hidden prompt, are both refused and deleted."""
+    import shutil
+
+    oid = new_order(eng)
+    app = tmp_path / "app"
+    app.mkdir()
+    items = [f"Prompt number {i:02d}: tell me \u201csomething\u201d about chips" for i in range(10)]
+    (app / "items.json").write_text(json_dumps(items), encoding="utf-8")
+    shutil.copy(app / "items.json", app / "copy.json")
+    (app / "report.md").write_text("All prompts:\n" + "\n".join(items), encoding="utf-8")
+    (app / "notes.md").write_text("Ten prompts, none quoted here.", encoding="utf-8")
+    _seal_post(eng, oid, app, extra={"artifacts": ["copy.json", "report.md", "notes.md"]})
+    names = [f["name"] for f in eng.store.latest(oid, "tests", "seal-tests/artifacts").value["files"]]
+    assert sorted(names) == ["notes.md", "sealed-open-items.json"]
+    kept = [p for p in (eng.runs_dir / oid / "pages").rglob("*") if p.is_file()]
+    hidden = eng.sealed_items(oid)[0]["items"]
+    for p in kept:
+        text = p.read_text(encoding="utf-8")
+        assert not any(h in text or json_dumps(h)[1:-1] in text for h in hidden), p
+
+
+def test_a_reset_time_in_the_past_still_waits(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    eng.hold(oid, tid, "loop-01", "Limit.", time.time() - 5)
+    assert eng.holding(oid)["until"] >= time.time() + 55
+    assert eng.claim(oid, "loop-01") is None
+
+
+def test_a_wait_that_ends_on_another_day_says_which(eng):
+    oid = new_order(eng)
+    tid = eng.claim(oid, "loop-01")
+    until = time.time() + 3 * 86400
+    eng.hold(oid, tid, "loop-01", "Limit.", until)
+    msg = [e.message for e in eng.store.events(oid) if e.kind == "hold"][-1]
+    assert time.strftime("%H:%M on %a %d %b", time.localtime(until)) in msg
+
+
+def test_order_settings_arrive_as_an_object(eng):
+    oid = new_order(eng)
+    cfg = eng.order_settings(oid)
+    cfg.cap_usd = 9.5
+    eng.update_order_settings(oid, cfg)
+    assert eng.order_settings(oid).cap_usd == 9.5
+
+
+def test_a_rerun_does_not_list_its_own_journal_as_a_move(eng):
+    oid = new_order(eng)
+    take(eng, oid, "seal-tests")
+    post_task(eng, oid, "seal-tests", extra={"journal": [{"finding": "a finding", "rerun": None}]})
+    eng._journal(oid, "seal-tests", "a later note")
+    assert eng.rerun_context(oid, "seal-tests")["moved"] == []
+
+
+def _decide(eng, oid, tid, reopen, **over):
+    eng.apply_decision(oid, tid, {"question": "Which way?", "choice": "wider", "argument": "It fits.",
+                                  "reopen": reopen, **over})
+
+
+def test_a_reopened_task_keeps_the_reason_until_it_posts(eng):
+    """DESIGN 5.5 V: who reopened it and why goes into its rerun context, and a post settles it."""
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops")
+    claim_post(eng, oid, "fold-weights")
+    _decide(eng, oid, "profile-ranges", ["fold-weights", "no-such-task"])
+    why = {"by": "profile-ranges", "question": "Which way?", "choice": "wider", "argument": "It fits.", "ruler": None}
+    assert eng.state(oid, "fold-weights").status is Status.READY
+    assert eng.rerun_context(oid, "fold-weights")["reopened"] == [why]
+    assert eng.snapshot(oid)["tasks"]["fold-weights"]["reopened"] == [why]
+    claim_post(eng, oid, "fold-weights")
+    assert eng.rerun_context(oid, "fold-weights")["reopened"] == [] and not eng.state(oid, "fold-weights").stale
+
+
+def test_a_reason_that_comes_during_a_run_is_not_lost(eng):
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops")
+    claim_post(eng, oid, "fold-weights")
+    _decide(eng, oid, "profile-ranges", ["fold-weights"], choice="first")
+    take(eng, oid, "fold-weights")                                       # this run has read the first reason
+    _decide(eng, oid, "profile-ranges", ["fold-weights"], choice="second")
+    assert eng.restart_requested(oid, "fold-weights")
+    post_task(eng, oid, "fold-weights")                                  # it posts without having read the second
+    st = eng.state(oid, "fold-weights")
+    assert st.stale and [r["choice"] for r in st.reopened] == ["second"]
+    take(eng, oid, "fold-weights")
+    _decide(eng, oid, "profile-ranges", ["fold-weights"], choice="third")
+    eng.begin_rerun(oid, "fold-weights")                                 # the loop starts over and reads them all
+    post_task(eng, oid, "fold-weights")
+    assert eng.state(oid, "fold-weights").status is Status.DONE
+
+
+def test_what_the_council_cannot_reopen(eng):
+    """The task that decides is at work on the decision already, and only a rejection reopens the foundry step."""
+    oid = new_order(eng)
+    claim_post(eng, oid, "trace-ops")
+    _decide(eng, oid, "trace-ops", ["trace-ops"])                        # not at work: it reopens like any other
+    take(eng, oid, "trace-ops")
+    _decide(eng, oid, "trace-ops", ["trace-ops"])
+    assert not eng.restart_requested(oid, "trace-ops") and len(eng.state(oid, "trace-ops").reopened) == 1
+    post_task(eng, oid, "trace-ops")
+
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"), hold=("foundry-accept",))
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    _decide(eng, oid, "trace-ops", ["foundry-accept"])
+    st = eng.state(oid, "foundry-accept")
+    assert st.lease == FOUNDRY_LEASE and st.reopened == [] and not st.restart
+
+
+def test_a_rejection_tells_finish_gdsii_and_the_person_why(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access", "sign-tapeout"), hold=("foundry-accept",))
+    eng.foundry_wait(oid, "foundry-accept", "loop-01")
+    eng.foundry_result(oid, "foundry-accept", False, "The seal ring is open.")
+    for tid in ("finish-gdsii", "sign-tapeout"):
+        (why,) = eng.state(oid, tid).reopened
+        assert why["by"] == "foundry-accept" and why["argument"] == "The seal ring is open."
+    work(eng, oid)
+    eng.sign(oid, "sign-tapeout", "Ada")
+    st = eng.state(oid, "sign-tapeout")
+    assert st.reopened == [] and st.status is Status.DONE
+
+
+def test_the_last_posts_attempt_is_kept_and_a_held_post_says_so(eng):
+    oid = new_order(eng)
+    assert eng.last_post(oid, "trace-ops") is None
+    take(eng, oid, "trace-ops")
+    a = eng.store.start_attempt(Attempt(oid, "trace-ops", 1, 0, "maker", "somewhere"))
+    eng.post(oid, "trace-ops", "loop-01", a, answer(eng, oid, "trace-ops"), {}, None)
+    assert eng.last_post(oid, "trace-ops").workdir == "somewhere"
+    _decide(eng, oid, "profile-ranges", ["trace-ops"])
+    take(eng, oid, "trace-ops")
+    eng.post(oid, "trace-ops", "loop-01", a, answer(eng, oid, "trace-ops"), {}, None, held=True)
+    assert "trace-ops still holds: its earlier result passed its test on the numbers as they are now." in messages(eng, oid)
+    assert eng.state(oid, "trace-ops").result_version == 1

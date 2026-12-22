@@ -23,6 +23,29 @@ from factory.contracts import (
 
 _SLICES = 4
 _DEFAULT_OPTIONS = ["keep the leading option", "switch to the runner-up"]
+_LOWER_SHARE = 0.4          # a lower-rung estimate is drawn within this share of the earlier value
+_PROMPT_COUNT = 20          # the sealed prompts a dry-run maker writes
+_TOOL_TEMPLATE = '''"""Dry-run tool (written by the dry run): prints one JSON object."""
+import json
+import sys
+
+NAME = __NAME__
+
+
+def main():
+    if "--help" in sys.argv:
+        print(json.dumps({"tool": NAME, "usage": "python <file> [--help] [--selftest]"}))
+        return 0
+    if "--selftest" in sys.argv:
+        print(json.dumps({"tool": NAME, "selftest": "passed"}))
+        return 0
+    print(json.dumps({"ok": True, "dryrun": True}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
 
 
 @lru_cache(maxsize=1)
@@ -43,6 +66,7 @@ import sys
 
 TASK = __TASK__
 TRY = __TRY__
+RUN = __RUN__        # a result made before this run no longer holds (0: any result will do)
 
 
 def main():
@@ -54,8 +78,14 @@ def main():
         if isinstance(number, dict) and number.get("name") == "dryrun_ok":
             value = number.get("value")
             break
-    passed = value == 1
+    run = 0
+    if RUN:
+        with open(os.path.join(os.environ.get("FACTORY_OUTPUTS", "outputs"), "dryrun.json"), encoding="utf-8") as f:
+            run = json.load(f).get("run", 0)
+    passed = value == 1 and run >= RUN
     case = "" if passed else "dryrun_ok was " + str(value) + " on try " + str(TRY)
+    if value == 1 and not passed:
+        case = "The dry run says that the earlier result does not hold on the moved inputs."
     print(json.dumps({"pass": passed, "metrics": {"dryrun_ok": value}, "case": case}))
     return 0 if passed else 1
 
@@ -73,8 +103,18 @@ def _pause(call: AgentCall, seconds: float) -> bool:
     return False
 
 
-def _test_file(task_id: str, try_n, canary: str | None) -> str:
+def _tool_file(name: str) -> str:
+    """A tiny script that answers --help, --selftest and prints one JSON object."""
+    return _TOOL_TEMPLATE.replace("__NAME__", json.dumps(name))
+
+
+def _file_name(name: str) -> str:
+    return str(name).replace("-", "_") + ".py"
+
+
+def _test_file(task_id: str, try_n, canary: str | None, run: int = 0) -> str:
     text = _TEST_TEMPLATE.replace("__TASK__", json.dumps(task_id)).replace("__TRY__", json.dumps(try_n))
+    text = text.replace("__RUN__", str(int(run)))
     line = ""
     if canary is not None:
         line = "# canary: " + str(canary).replace("\n", " ")
@@ -155,8 +195,9 @@ class DryRunBackend:
                 m.get("seat", ""),
             )
         )
-        if m.get("round"):                 # each council round draws afresh (older keys stay as they were)
-            key += f"|round{m['round']}"
+        for part in ("round", "run"):      # each council round and each rerun draws afresh
+            if m.get(part):
+                key += f"|{part}{m[part]}"
         return random.Random(key)
 
     # ------------------------------------------------------------------ maker
@@ -187,13 +228,32 @@ class DryRunBackend:
         # outputs
         outputs = call.workdir / "outputs"
         outputs.mkdir(parents=True, exist_ok=True)
-        (outputs / "dryrun.json").write_text(
-            json.dumps({"ok": not fail, "task": call.task_id, "try": try_n, "approach": approach}, indent=2),
-            encoding="utf-8",
-        )
+        made = {"ok": not fail, "task": call.task_id, "try": try_n, "approach": approach}
+        if m.get("run"):                   # a rerun: which one
+            made["run"] = m["run"]
+        (outputs / "dryrun.json").write_text(json.dumps(made, indent=2), encoding="utf-8")
 
         estimate = round(rng.uniform(0.5, 2.0), 4)
         page = self._number_page(m.get("writes"))
+
+        # tools this task must build (a missing tool): one tiny script each, listed only on an ok answer
+        tools = []
+        for name in m.get("missing_tools") or []:
+            file = f"outputs/{_file_name(name)}"
+            (call.workdir / file).parent.mkdir(parents=True, exist_ok=True)
+            (call.workdir / file).write_text(_tool_file(name), encoding="utf-8")
+            if not fail:
+                tools.append({"name": name, "file": file, "description": f"Dry-run {name} tool."})
+
+        # sealed prompts: the same twenty on every try, so the split is the same too
+        seal = None
+        if m.get("seal"):
+            prompts = [
+                f"Dry-run item {i:02d} for {call.task_id}: the result must match the reference for this step."
+                for i in range(1, _PROMPT_COUNT + 1)
+            ]
+            (outputs / "prompts.json").write_text(json.dumps(prompts, indent=2) + "\n", encoding="utf-8")
+            seal = [{"file": "outputs/prompts.json", "hidden_share": 0.5}]
         numbers = [
             {"name": "dryrun_ok", "value": 0 if fail else 1},
             {"name": "estimate", "value": estimate, "unit": "a.u.", "rung": rung},
@@ -223,6 +283,16 @@ class DryRunBackend:
         ):
             decision_needed = {"question": council_rule, "options": list(_DEFAULT_OPTIONS)}
 
+        lower = m.get("lower") or []
+        if lower and numbers and isinstance(lower[0], dict) and isinstance(lower[0].get("value"), (int, float)):
+            # an estimate that measures an earlier one again: drawn near that value
+            first = lower[0]
+            drawn = round(float(first["value"]) * rng.uniform(1 - _LOWER_SHARE, 1 + _LOWER_SHARE), 4)
+            for number in numbers:
+                if number["name"] == "estimate":
+                    number["value"] = drawn
+                    number["checks"] = first.get("key")
+
         summary = (
             f"Dry run of {call.task_id} on try {try_n}: "
             + ("the made output failed its check on purpose." if fail else "made a placeholder output that passes.")
@@ -233,10 +303,12 @@ class DryRunBackend:
             "artifacts": ["outputs/dryrun.json"],
             "library": library,
             "requests": requests,
-            "tools": [],
+            "tools": tools,
             "journal": [],
             "decision_needed": decision_needed,
         }
+        if seal is not None:
+            data["seal"] = seal
         return AgentResult(ok=True, data=data, text=summary, cost_usd=0.0)
 
     # ------------------------------------------------------------------ checker
@@ -248,15 +320,27 @@ class DryRunBackend:
         open_dir.mkdir(parents=True, exist_ok=True)
         hidden_dir.mkdir(parents=True, exist_ok=True)
         try_n = m.get("try", 1)
-        (open_dir / "test_open.py").write_text(_test_file(call.task_id, try_n, None), encoding="utf-8")
+        # on a rerun the blueprint's sim keeps a share of the work: that often, the earlier result still holds
+        run = m.get("run", 0)
+        if run and self._rng(call).random() < self.sim.get("staleKeep", 0.5):
+            run = 0
+        (open_dir / "test_open.py").write_text(_test_file(call.task_id, try_n, None, run), encoding="utf-8")
         (hidden_dir / "test_hidden.py").write_text(
-            _test_file(call.task_id, try_n, m.get("canary") or ""), encoding="utf-8"
+            _test_file(call.task_id, try_n, m.get("canary") or "", run), encoding="utf-8"
         )
         data = {
             "open_description": "Checks that the dry-run number dryrun_ok is 1.",
             "hidden_description": "Checks the same number again, with a sealed part.",
             "requests": [],
         }
+        rulers = []
+        for name in m.get("missing_rulers") or []:
+            file = f"rulers/{_file_name(name)}"
+            (call.workdir / file).parent.mkdir(parents=True, exist_ok=True)
+            (call.workdir / file).write_text(_tool_file(name), encoding="utf-8")
+            rulers.append({"name": name, "file": file, "description": f"Dry-run {name} ruler."})
+        if rulers:
+            data["rulers"] = rulers
         return AgentResult(ok=True, data=data, text="dry run: tests written")
 
     # ------------------------------------------------------------------ council

@@ -3,7 +3,7 @@ import re
 
 import pytest
 
-from factory.contracts import AgentConfig, AgentResult, Settings
+from factory.contracts import AgentConfig, AgentResult, Settings, Unavailable
 from factory.council import NO_ANSWER, NO_QUORUM, Council, _pick_option
 
 OPTIONS = ["z-option", "y-option", "x-option"]  # deliberately not alphabetical, so option order is not the tie-break
@@ -22,7 +22,8 @@ class FakeBackend:
     """Behaves as set per seat family in `behaviour`. Records every call in `calls`.
 
     behaviour keys: answer (choice, argument), vote (choice), reopen, prio, fail (steps that return ok=False),
-    raise (steps that raise), cost (USD reported by every call of this seat, failed calls included).
+    raise (steps that raise), cost (USD reported by every call of this seat, failed calls included),
+    unavailable (steps where the service is out: result.unavailable, with reason and retry_at).
     """
 
     name = "fake"
@@ -41,6 +42,9 @@ class FakeBackend:
             raise RuntimeError("seat exploded")
         if step in self.b.get("fail", ()):
             return AgentResult(ok=False, error="seat failed", cost_usd=cost)
+        if step in self.b.get("unavailable", ()):
+            return AgentResult(ok=False, error=self.b.get("reason", "Usage limit reached."), cost_usd=cost,
+                               unavailable=True, retry_at=self.b.get("retry_at"))
         if step == "answer":
             choice, argument = self.b["answer"]
             return AgentResult(ok=True, data={"choice": choice, "argument": argument}, cost_usd=cost)
@@ -345,3 +349,73 @@ def test_pick_option_maps_choices_to_options():
     assert _pick_option("I would choose another approach, clearly", options) == "another approach"
     assert _pick_option("something else entirely", options) is None
     assert _pick_option("", options) is None
+
+
+def test_one_seat_out_of_service_is_excluded_and_the_others_decide(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "unavailable": ("answer",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    rec = _decide(council, _seats(3))
+    assert rec["choice"] == "x-option"
+    assert [a["seat"] for a in rec["answers"] if a["failed"]] == [2]
+    assert len(store.councils) == 1
+
+
+def test_seats_out_of_service_without_quorum_raise_unavailable_and_store_nothing(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "cost": 0.5,
+                  "unavailable": ("answer",), "reason": "Usage limit reached.", "retry_at": 1_900_000_000.0},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "cost": 0.25,
+                  "unavailable": ("answer",), "reason": "Not logged in.", "retry_at": 1_900_000_500.0},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option", "cost": 0.125},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    with pytest.raises(Unavailable) as info:
+        _decide(council, _seats(3))
+    assert info.value.reason == "Usage limit reached."
+    assert info.value.retry_at == 1_900_000_500.0
+    assert info.value.cost_usd == pytest.approx(0.875)
+    assert store.councils == []
+
+
+def test_vote_step_out_of_service_raises_unavailable(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "unavailable": ("vote",), "retry_at": None,
+                  "reason": "Outage."},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "unavailable": ("vote",), "retry_at": None,
+                  "reason": "Outage."},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    with pytest.raises(Unavailable) as info:
+        _decide(council, _seats(3))
+    assert info.value.reason == "Outage."
+    assert info.value.retry_at is None
+    assert store.councils == []
+
+
+def test_a_wrong_seat_next_to_an_unavailable_one_waits(runs_dir):
+    # Seat 1 is out of service and seat 2 answers wrongly, so seat 3 is alone. Seat 1 can still make the quorum later.
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option", "unavailable": ("answer",)},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option", "fail": ("answer",)},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, store, _ = _council(behaviour, runs_dir)
+    with pytest.raises(Unavailable):
+        _decide(council, _seats(3))
+    assert store.councils == []
+
+
+def test_web_is_off_for_every_seat_call(runs_dir):
+    behaviour = {
+        "fam-1": {"answer": ("x-option", "a"), "vote": "x-option"},
+        "fam-2": {"answer": ("x-option", "b"), "vote": "x-option"},
+        "fam-3": {"answer": ("x-option", "c"), "vote": "x-option"},
+    }
+    council, _, calls = _council(behaviour, runs_dir)
+    _decide(council, _seats(3))
+    assert calls and all(c.web is False for _, c in calls)

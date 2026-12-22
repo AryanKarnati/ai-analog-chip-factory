@@ -456,3 +456,22 @@ def test_state_saved_without_the_new_fields_loads_with_defaults(store):
                             ("o1", "a", json.dumps(old)))
     got = store.get_state("o1", "a")
     assert got.spent_total_usd == 0.0 and got.errors == 0
+
+
+def test_the_same_value_on_newer_inputs_keeps_its_version_and_moves_its_provenance(store):
+    one = [{"page": "orders", "key": "a/x", "version": 1}]
+    two = [{"page": "orders", "key": "a/x", "version": 2}]
+    store.put_entry("order-1", "orders", "b/y", 5, author="b", inputs=one)
+    entry, new = store.put_entry("order-1", "orders", "b/y", 5, author="b", inputs=two)
+    assert new is False and entry.version == 1 and entry.inputs == two
+    assert store.latest("order-1", "orders", "b/y").inputs == two
+    store.put_entry("order-1", "orders", "b/y", 5, author="b")          # a writer that names no inputs changes nothing
+    assert store.latest("order-1", "orders", "b/y").inputs == two
+
+
+def test_canaries_lists_every_hidden_tests_marker_once(store):
+    for value in ({"canary": "A", "files": {}}, {"canary": "B"}, {"canary": "A", "files": {"x": 1}}, {"items": [1]}):
+        store.put_entry("order-1", "tests", "t/hidden", value, author="t", hidden=True)
+    store.put_entry("order-1", "tests", "t/open", {"canary": "shown"}, author="t")
+    store.put_entry("order-2", "tests", "t/hidden", {"canary": "C"}, author="t", hidden=True)
+    assert sorted(store.canaries("order-1")) == ["A", "B"]

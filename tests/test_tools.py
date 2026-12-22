@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from factory.tools import ToolRegistry
+import factory
+from factory.tools import AGENT_TOOLS, ToolRegistry
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILTIN = ROOT / "factory" / "tools" / "builtin"
@@ -26,6 +28,30 @@ BUILTIN_TOOLS = {
     "run-corners", "check-settling", "check-rules", "xor-layout", "extract-wiring", "precheck-gds",
     "compare-checksum", "compare-to-reference", "seal-tests", "read-pdk", "score-hidden-set",
 }
+
+
+class _MachineStub:
+    """Stands in for factory/machine.py: the real PATH lookup, looked up at call time."""
+
+    def which(self, name):
+        return shutil.which(name)
+
+    def sandbox_available(self):
+        return bool(shutil.which("bwrap") and shutil.which("socat"))
+
+    def agent_env(self):
+        return dict(os.environ)
+
+    def secret_paths(self):
+        return []
+
+
+@pytest.fixture(autouse=True)
+def machine(monkeypatch):
+    stub = _MachineStub()
+    monkeypatch.setitem(sys.modules, "factory.machine", stub)
+    monkeypatch.setattr(factory, "machine", stub, raising=False)
+    return stub
 
 
 def load_blueprint():
@@ -89,24 +115,55 @@ def test_every_tool_has_a_description(registry):
         assert registry.description(name).strip(), name
 
 
-def test_builders(registry):
-    assert registry.builders("trace-model") == ["trace-ops", "profile-ranges"]
+def test_builders_come_from_tool_builders_only(registry):
+    # blueprint toolBuilders (DESIGN §5.5 A): only the rulers the flow-check kit and physics-budget build have builders
     assert registry.builders("physics-budget") == ["physics-budget"]
-    assert registry.builders("system-model") == []  # nobody writes tools for it
+    assert registry.builders("read-pdk") == ["flow-check"]
+    assert registry.builders("check-rules") == ["flow-check"]
+    assert registry.builders("trace-model") == []     # a maker tool: tasks write it, but nobody is a ruler builder
+    assert registry.builders("compare-to-reference") == []
+    assert registry.builders("system-model") == []
+
+
+def test_no_task_may_change_a_ruler_except_its_builder(registry):
+    """Only physics-budget (its own ruler) and flow-check (four kit rulers) may change a ruler (DESIGN §5.5 A)."""
+    allowed = {("physics-budget", "physics-budget"), ("flow-check", "read-pdk"), ("flow-check", "check-rules"),
+               ("flow-check", "extract-wiring"), ("flow-check", "precheck-gds")}
+    changers = set()
+    for task in load_blueprint().raw["tasks"]:
+        for tool in task.get("tools") or []:
+            if registry.is_ruler(tool) and registry.may_change(task, tool):
+                changers.add((task["id"], tool))
+    assert changers == allowed
 
 
 def test_seed_entries_statuses(registry):
     entries = {e["name"]: e for e in registry.seed_entries()}
     assert len(entries) == 40
     ready = {n for n, e in entries.items() if e["status"] == "ready"}
-    assert ready == BUILTIN_TOOLS
-    for name in ready:
+    assert ready == BUILTIN_TOOLS | set(AGENT_TOOLS)
+    for name in BUILTIN_TOOLS:
         assert entries[name]["path"] and entries[name]["sha256"]
     for name, e in entries.items():
         if name not in ready:
             assert e["status"] == "missing" and e["path"] is None and e["sha256"] is None
     assert entries["run-corners"]["ruler"] is True
     assert entries["trace-model"]["ruler"] is False
+    assert entries["run-corners"]["maker_tool"] is False
+    assert entries["trace-model"]["maker_tool"] is True
+    assert entries["search-papers"]["agent"] is True and entries["search-papers"]["path"] is None
+    assert entries["search-papers"]["description"] == "Agents search the web themselves (WebSearch, WebFetch)."
+
+
+def test_agent_tool_is_listed_ready_and_never_copied(registry, tmp_path):
+    dest = tmp_path / "tools"
+    out = registry.materialize("order-1", FakeStore(), dest, ["search-papers", "run-corners"])
+    rec = out["index"]["search-papers"]
+    assert rec["status"] == "ready" and rec["file"] is None and rec["agent"] is True
+    assert rec["maker_tool"] is False
+    assert not (dest / "search-papers").exists()
+    assert "search-papers" not in out["expected"]
+    assert registry.verify_rulers(dest, out["expected"]) == []
 
 
 def test_builtin_path_maps_dashes_to_underscores(registry):
@@ -240,13 +297,14 @@ def test_verify_rulers_detects_source_change(registry, tmp_path):
 def test_may_change_rules(registry):
     trace_ops = {"id": "trace-ops", "tools": ["trace-model", "compare-to-reference"], "writes": ["orders", "tools"]}
     assert registry.may_change(trace_ops, "trace-model") is True           # a maker tool it lists and may write
-    assert registry.may_change(trace_ops, "compare-to-reference") is True  # a ruler, but trace-ops is its builder
     fake_builder = {"id": "fake", "tools": ["check-rules"], "writes": ["tools"]}
     assert registry.may_change(fake_builder, "check-rules") is False       # ruler, not a builder
     no_tools_write = {"id": "pick-process", "tools": ["physics-budget"], "writes": ["orders"]}
     assert registry.may_change(no_tools_write, "physics-budget") is False  # does not write tools
     not_listed = {"id": "trace-ops", "tools": ["trace-model"], "writes": ["tools"]}
     assert registry.may_change(not_listed, "compare-to-reference") is False
+    # compare-to-reference is a ruler; trace-ops lists it and writes tools, but is not in its toolBuilders
+    assert registry.may_change(trace_ops, "compare-to-reference") is False
 
 
 def test_health_shape(registry):

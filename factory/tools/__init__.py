@@ -16,6 +16,11 @@ from factory import contracts
 
 BUILTIN_DIR = Path(__file__).resolve().parent / "builtin"
 
+# Tools the agents run themselves (their own web search). Never copied, never missing, never changed (DESIGN §5.5 A).
+AGENT_TOOLS: dict[str, str] = {
+    "search-papers": "Agents search the web themselves (WebSearch, WebFetch).",
+}
+
 TOOL_INFO: dict[str, str] = {
     "trace-model": "Traces a neural network into its list of operations, with tensor shapes.",
     "compare-to-reference": "Compares saved outputs with the reference's, exactly or within a tolerance.",
@@ -109,6 +114,7 @@ class ToolRegistry:
 
     def __init__(self, blueprint, builtin_dir: Path | None = None, runs_dir: Path | None = None):
         self._tasks = list(blueprint.raw.get("tasks", []))
+        self._tool_builders: dict = dict(blueprint.raw.get("toolBuilders") or {})
         self._makers = set(blueprint.maker_tools)
         self._builtin = Path(builtin_dir) if builtin_dir is not None else BUILTIN_DIR
         self._runs = Path(runs_dir) if runs_dir is not None else contracts.RUNS_DIR
@@ -126,12 +132,11 @@ class ToolRegistry:
         return name not in self._makers
 
     def builders(self, name: str) -> list[str]:
-        """Tasks that list the tool and write "tools" explicitly."""
-        return [t["id"] for t in self._tasks
-                if name in (t.get("tools") or []) and "tools" in (t.get("writes") or [])]
+        """The tasks that may build or change the tool: blueprint toolBuilders[name] (DESIGN §5.5 A)."""
+        return list((self._tool_builders or {}).get(name, []))
 
     def description(self, name: str) -> str:
-        return TOOL_INFO.get(name, "")
+        return AGENT_TOOLS.get(name) or TOOL_INFO.get(name, "")
 
     def builtin_path(self, name: str) -> Path | None:
         path = self._builtin / (name.replace("-", "_") + ".py")
@@ -141,12 +146,21 @@ class ToolRegistry:
         """The starting entries for the tools page, one per tool."""
         out = []
         for name in self._names:
+            if name in AGENT_TOOLS:
+                out.append({
+                    "name": name, "description": self.description(name), "ruler": self.is_ruler(name),
+                    "builders": self.builders(name), "maker_tool": not self.is_ruler(name), "agent": True,
+                    "status": "ready", "path": None, "sha256": None,
+                })
+                continue
             path = self.builtin_path(name)
             out.append({
                 "name": name,
                 "description": self.description(name),
                 "ruler": self.is_ruler(name),
                 "builders": self.builders(name),
+                "maker_tool": not self.is_ruler(name),
+                "agent": False,
                 "status": "ready" if path else "missing",
                 "path": str(path) if path else None,
                 "sha256": _sha256(path) if path else None,
@@ -167,6 +181,11 @@ class ToolRegistry:
         index: dict[str, dict] = {}
         expected: dict[str, str] = {}
         for name in names:
+            if name in AGENT_TOOLS:   # the agents' own search: nothing to copy, nothing to check
+                index[name] = {"description": self.description(name), "ruler": self.is_ruler(name),
+                               "builders": self.builders(name), "maker_tool": not self.is_ruler(name), "agent": True,
+                               "status": "ready", "path": None, "sha256": None, "file": None}
+                continue
             entry = store.latest(order_id, "tools", name)
             value = entry.value if entry is not None and isinstance(entry.value, dict) else {}
             page_path = value.get("path")
@@ -181,6 +200,7 @@ class ToolRegistry:
                 src = self.builtin_path(name)
             ruler = self.is_ruler(name)
             rec = {"description": value.get("description") or self.description(name), "ruler": ruler,
+                   "builders": self.builders(name), "maker_tool": not ruler, "agent": False,
                    "status": "missing", "path": None, "sha256": None, "file": None}
             if src is not None:
                 folder = dest / name
@@ -230,17 +250,19 @@ class ToolRegistry:
 
     def health(self) -> dict:
         """Which programs, process kits and sandbox tools this machine has. A missing one is None."""
+        from factory import machine
+
         def found(path) -> str | None:
             return str(path) if path else None
 
         claude = os.environ.get("CLAUDE_CODE_BIN") or "claude"
         programs = {
-            "ngspice": found(shutil.which("ngspice")),
-            "klayout": found(shutil.which("klayout")),
-            "magic": found(shutil.which("magic")),
-            "netgen": found(shutil.which("netgen")),
-            "claude": found(shutil.which(claude)),
-            "gemini": found(shutil.which("gemini")),
+            "ngspice": found(machine.which("ngspice")),
+            "klayout": found(machine.which("klayout")),
+            "magic": found(machine.which("magic")),
+            "netgen": found(machine.which("netgen")),
+            "claude": found(machine.which(claude)),
+            "gemini": found(machine.which("gemini")),
         }
         pdk_root = os.environ.get("PDK_ROOT") or None
         sky = None
@@ -254,6 +276,9 @@ class ToolRegistry:
             "ihp-sg13g2": found(ihp if ihp.is_dir() else None),
             "PDK_ROOT": pdk_root,
         }
-        bwrap, socat = shutil.which("bwrap"), shutil.which("socat")
-        sandbox = {"bwrap": found(bwrap), "socat": found(socat), "available": bool(bwrap and socat)}
+        sandbox = {
+            "bwrap": found(machine.which("bwrap")),
+            "socat": found(machine.which("socat")),
+            "available": bool(machine.sandbox_available()),
+        }
         return {"programs": programs, "pdks": pdks, "sandbox": sandbox}

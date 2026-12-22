@@ -9,6 +9,10 @@ Quorum (DESIGN.md §5.0): only seats whose call returned ok with a valid answer 
 names no option is recorded with "failed": true and takes no part in ranking, voting, Borda points or the tripwire.
 Quorum is more than half of the seats used; without it after the answer step or after the vote step, the record has
 choice None and the argument NO_QUORUM.
+
+Service out (DESIGN.md §5.5 E): a seat whose call came back with result.unavailable (usage limit, login, outage) is
+not a failed answer. When the good answers or votes make no quorum and such a seat is among the missing, decide raises
+contracts.Unavailable (the first such seat's reason, the latest retry_at, the spend so far) and stores nothing.
 """
 from __future__ import annotations
 
@@ -19,7 +23,7 @@ from typing import Callable
 
 from factory.contracts import (
     COUNCIL_ANSWER_SCHEMA, COUNCIL_RANK_SCHEMA, COUNCIL_VOTE_SCHEMA,
-    AgentCall, AgentConfig, Settings,
+    AgentCall, AgentConfig, Settings, Unavailable,
 )
 from factory.prompts import council_answer_prompt, council_rank_prompt, council_vote_prompt
 
@@ -62,6 +66,15 @@ def _cost(result) -> float:
         return 0.0
 
 
+def _usable(result) -> bool:
+    """True when the call returned ok with a dict answer."""
+    return result is not None and bool(getattr(result, "ok", False)) and isinstance(getattr(result, "data", None), dict)
+
+
+def _unavailable(result) -> bool:
+    return bool(getattr(result, "unavailable", False))
+
+
 class Council:
     def __init__(self, store, runs_dir: Path, backend_factory: Callable[[AgentConfig, Settings], object] | None = None):
         self.store = store
@@ -75,16 +88,13 @@ class Council:
         return make_backend(cfg, settings)
 
     def _call(self, cfg: AgentConfig, settings: Settings, call: AgentCall) -> tuple[object | None, float]:
-        """Run one seat's call. Returns (result, cost_usd). The result is None when the call failed, raised or gave
-        no dict answer; the cost is still returned when the seat reported one."""
+        """Run one seat's call. Returns (result, cost_usd): the result is the backend's own answer, or None when the
+        call raised. Callers check it with _usable and _unavailable."""
         try:
             result = self._backend(cfg, settings).run(call)
         except Exception:  # a failing seat is handled, never fatal
             return None, 0.0
-        cost = _cost(result)
-        if result is None or not getattr(result, "ok", False) or not isinstance(getattr(result, "data", None), dict):
-            return None, cost
-        return result, cost
+        return result, _cost(result)
 
     def _finish(self, order_id: str, task_id: str, record: dict) -> dict:
         record_id = self.store.add_council(order_id, task_id, record)
@@ -112,26 +122,40 @@ class Council:
         folder = base / f"{task_id}-{n}"
 
         # Step 1: each seat answers alone.
-        def answer_seat(i: int) -> tuple[dict, float]:
+        def answer_seat(i: int) -> tuple[dict, float, object | None]:
             workdir = folder / f"seat-{i + 1}" / "answer"
             workdir.mkdir(parents=True, exist_ok=True)
             call = AgentCall(
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_answer_prompt(question, options, context), workdir=workdir,
-                schema=COUNCIL_ANSWER_SCHEMA, timeout_s=settings.agent_timeout_s,
+                schema=COUNCIL_ANSWER_SCHEMA, timeout_s=settings.agent_timeout_s, web=False,
                 meta={"council_step": "answer", "options": options, "seat": i + 1, "round": n})
             res, cost = self._call(seats[i], settings, call)
             choice = None
-            if res is not None:
+            if _usable(res):
                 choice = _pick_option(str(res.data.get("choice") or ""), options)
-            if res is None or choice is None:
-                return {"choice": None, "argument": NO_ANSWER, "failed": True}, cost
-            return {"choice": choice, "argument": str(res.data.get("argument") or ""), "failed": False}, cost
+            if choice is None:
+                return {"choice": None, "argument": NO_ANSWER, "failed": True}, cost, res
+            return {"choice": choice, "argument": str(res.data.get("argument") or ""), "failed": False}, cost, res
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
             answered = list(pool.map(answer_seat, range(n_seats)))
-        answers_by_seat = [a for a, _ in answered]
-        cost_usd = sum(c for _, c in answered)
+        answers_by_seat = [a for a, _, _ in answered]
+        cost_usd = sum(c for _, c, _ in answered)
+        unavailable: dict[int, object] = {}  # seat index -> the result that said the service was out
+        for i, (_, _, res) in enumerate(answered):
+            if _unavailable(res):
+                unavailable[i] = res
+
+        def wait_if_out_of_service(count: int) -> None:
+            """Raise Unavailable when `count` good answers make no quorum and some seats could not work: asked again
+            later, those seats can still make one."""
+            if not unavailable or quorum(count):
+                return
+            first = unavailable[min(unavailable)]
+            reason = str(getattr(first, "error", None) or "The council's agent service is unavailable.")
+            times = [r.retry_at for r in unavailable.values() if getattr(r, "retry_at", None) is not None]
+            raise Unavailable(reason, max(times) if times else None, cost_usd)
 
         # Labels in a shuffled order that depends only on the order, task and question.
         order_of_seats = list(range(n_seats))
@@ -160,6 +184,7 @@ class Council:
             }
             return self._finish(order_id, task_id, record)
 
+        wait_if_out_of_service(len(valid))
         if not quorum(len(valid)):
             return no_quorum()
 
@@ -177,10 +202,10 @@ class Council:
             call = AgentCall(
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_rank_prompt(question, others), workdir=workdir,
-                schema=COUNCIL_RANK_SCHEMA, timeout_s=settings.agent_timeout_s,
+                schema=COUNCIL_RANK_SCHEMA, timeout_s=settings.agent_timeout_s, web=False,
                 meta={"council_step": "rank", "labels": other_labels, "seat": s + 1, "round": n})
             res, cost = self._call(seats[s], settings, call)
-            if res is None:
+            if not _usable(res):
                 return None, None, cost
             raw = res.data.get("ranking")
             given = [str(x).strip().upper() for x in (raw if isinstance(raw, list) else [])]
@@ -208,33 +233,36 @@ class Council:
                 points[lab] += k - 1 - pos
 
         # Step 3: every answering seat votes.
-        def vote_seat(s: int) -> tuple[dict | None, float]:
+        def vote_seat(s: int) -> tuple[dict | None, float, object | None]:
             if answers_by_seat[s]["failed"]:
-                return None, 0.0
+                return None, 0.0, None
             workdir = folder / f"seat-{s + 1}" / "vote"
             workdir.mkdir(parents=True, exist_ok=True)
             call = AgentCall(
                 role="council", order_id=order_id, task_id=task_id,
                 prompt=council_vote_prompt(question, options, shown, rankings), workdir=workdir,
-                schema=COUNCIL_VOTE_SCHEMA, timeout_s=settings.agent_timeout_s,
+                schema=COUNCIL_VOTE_SCHEMA, timeout_s=settings.agent_timeout_s, web=False,
                 meta={"council_step": "vote", "options": options, "seat": s + 1, "round": n})
             res, cost = self._call(seats[s], settings, call)
-            if res is None:
-                return None, cost
+            if not _usable(res):
+                return None, cost, res
             choice = _pick_option(str(res.data.get("choice") or ""), options)
             if choice is None:
-                return None, cost
+                return None, cost, res
             raw = res.data.get("reopen")
             reopen = raw if isinstance(raw, list) else []
             return {"seat": s + 1, "choice": choice,
-                    "reopen": [str(x) for x in reopen if isinstance(x, str)]}, cost
+                    "reopen": [str(x) for x in reopen if isinstance(x, str)]}, cost, res
 
         with ThreadPoolExecutor(max_workers=n_seats) as pool:
             voted = list(pool.map(vote_seat, range(n_seats)))
-        for vote, cost in voted:
+        for s, (vote, cost, res) in enumerate(voted):
             cost_usd += cost
+            if _unavailable(res):
+                unavailable[s] = res
             if vote is not None:
                 votes.append(vote)
+        wait_if_out_of_service(len(votes))
         if not quorum(len(votes)):
             return no_quorum()
 

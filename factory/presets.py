@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from pathlib import Path
 
 from factory.contracts import LIVE_PRESET, Settings
 
@@ -65,7 +66,8 @@ def _split_candidates(value) -> list[str]:
 
 def order_form(body: dict) -> dict:
     """Fill a posted order form from its preset. Missing (or null) top-level fields take the preset's value;
-    targets merge key by key; give_up_first may be a list or the dashboard's checkbox (True = the preset's list)."""
+    targets merge key by key; give_up_first may be a list, a comma-separated string or the dashboard's checkbox
+    (True = the preset's list). model_path is a folder with the model's files, or None."""
     body = dict(body or {})
     preset_name = body.get("preset") or "order1"
     if preset_name not in PRESETS:
@@ -87,8 +89,16 @@ def order_form(body: dict) -> dict:
         form["give_up_first"] = base["give_up_first"]
     elif isinstance(gu, bool):
         form["give_up_first"] = list(GIVE_UP_ORDER) if gu else []
+    elif isinstance(gu, str):
+        form["give_up_first"] = [p.strip() for p in gu.split(",") if p.strip()]
     else:
         form["give_up_first"] = [str(x) for x in gu]
+    path = body.get("model_path")
+    path = path.strip() if isinstance(path, str) else ""
+    folder = Path(path).expanduser().absolute() if path else None
+    if folder and not folder.is_dir():
+        raise ValueError(f"There is no folder at {path}.")
+    form["model_path"] = str(folder) if folder else None
     form["adapters_allowed"] = bool(form["adapters_allowed"])
     if not form["name"]:
         form["name"] = base["name"]

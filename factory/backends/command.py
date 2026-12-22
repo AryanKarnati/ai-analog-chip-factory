@@ -4,6 +4,7 @@ cfg.command is an argv list. Each item may contain {prompt_file}, {workdir}, {mo
 which are filled in. The command runs with cwd = workdir in its own process group. The answer is the LAST
 top-level JSON object found anywhere in stdout (multi-line and inside ```json fences too). The call is ok only when
 the exit code is 0 and such an object was found. When the schema is set it is appended to the prompt text.
+A non-zero exit whose output says the service is away (usage limit, login, outage) is unavailable, not failed.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from factory.backends._away import away_reason
 from factory.contracts import AgentCall, AgentConfig, AgentResult, Settings
 
 _WATCH_EVERY_S = 0.5
@@ -49,6 +51,8 @@ class CommandBackend:
         self.family = cfg.family
 
     def run(self, call: AgentCall, on_event: Callable[[str], None] | None = None) -> AgentResult:
+        from factory import machine
+
         started = time.monotonic()
         workdir = Path(call.workdir)
         workdir.mkdir(parents=True, exist_ok=True)
@@ -81,6 +85,7 @@ class CommandBackend:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(workdir),
+                env=machine.agent_env(),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -130,6 +135,13 @@ class CommandBackend:
 
         data = _last_json_object(stdout)
         if proc.returncode != 0:
+            program = Path(argv[0]).name
+            reason = away_reason(f"{stderr}\n{stdout}", who=program, program=program)
+            if reason:   # the service could not work: held, not a failed try
+                return AgentResult(
+                    ok=False, unavailable=True, error=reason, data=data, text=stdout.strip(),
+                    duration_s=duration, transcript_path=str(transcript),
+                )
             return AgentResult(
                 ok=False,
                 data=data,

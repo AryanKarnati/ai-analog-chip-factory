@@ -5,6 +5,12 @@ It mimics `claude -p --output-format stream-json`. Environment variables:
   FAKE_CLAUDE_MODE    ok (default) | error | noresult | sleep | grandchild
                       sleep: prints one assistant line, then sleeps 30 s without a result
                       grandchild: starts a `sleep 30` child that inherits stdout, then answers normally
+                      limit: a rate-limit event "rejected" (resetsAt 1900000000), then a failed result, api_error_status 429
+                      warning: a rate-limit event "allowed_warning", then a normal success
+                      overloaded: a failed result with api_error_status 529 and no rate-limit event
+                      apierr: a failed result with api_error_status 400 and text "bad request" (not away)
+                      budget: a failed result with subtype error_max_budget_usd whose text has "limit reached" (not away)
+                      login: no result; stderr says "Not logged in · Please run /login" and exit 1
   FAKE_CLAUDE_OUTPUT  JSON text used as structured_output in ok mode (default {"ok": true})
   FAKE_CLAUDE_LOG     if set, a JSON line {"argv", "cwd", "pid"} is appended to this file. When argv has
                       --settings <file>, the line also has "settings" (the file's JSON, read now, because the
@@ -36,6 +42,43 @@ def main():
 
     sys.stdin.read()  # the prompt arrives on stdin
     mode = os.environ.get("FAKE_CLAUDE_MODE", "ok")
+
+    if mode == "login":
+        sys.stderr.write("Not logged in \u00b7 Please run /login\n")
+        sys.stderr.flush()
+        return 1
+
+    if mode == "warning":
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "resetsAt": 1900000000}})
+
+    if mode == "limit":
+        emit({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1900000000}})
+        emit({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "result": "You've hit your limit.", "api_error_status": 429, "total_cost_usd": 0.002,
+        })
+        return 0
+
+    if mode == "overloaded":
+        emit({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "result": "API Error: overloaded", "api_error_status": 529, "total_cost_usd": 0.001,
+        })
+        return 0
+
+    if mode == "apierr":
+        emit({
+            "type": "result", "subtype": "error_during_execution", "is_error": True,
+            "result": "bad request", "api_error_status": 400, "total_cost_usd": 0.001,
+        })
+        return 0
+
+    if mode == "budget":
+        emit({
+            "type": "result", "subtype": "error_max_budget_usd", "is_error": True,
+            "result": "Stopped: limit reached for this call's budget", "total_cost_usd": 0.5,
+        })
+        return 0
 
     if mode == "noresult":
         sys.stderr.write("fake claude: something went wrong before any result\n")

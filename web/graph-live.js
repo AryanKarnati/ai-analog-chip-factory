@@ -35,15 +35,25 @@
   // Each action reports a failure as a calm line above the graph; success is seen on the next poll.
   function act(promise) { return promise.then(() => say('')).catch(e => say(e.message)); }
 
+  // Embedded: the dashboard opens its one sign dialog. Opened alone: a prompt asks for the name.
   function signTask(id) {
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'sign-task', id }, location.origin);
+      return Promise.resolve();
+    }
     const t = spec.tasks.find(x => x.id === id) || { id, name: id };
     const what = SIGN_WORDS[id] || t.name || id;
-    if (!window.confirm('Sign ' + id + '?\n\nThis signs ' + what + '. The dashboard user is recorded as the signer.')) return Promise.resolve();
-    return act(api('POST', base + '/sign/' + encodeURIComponent(id), { signer: 'dashboard user' }));
+    const name = window.prompt('Your name to sign ' + id + '. This signs ' + what + '.', '');
+    if (!name || !name.trim()) return Promise.resolve();
+    return act(api('POST', base + '/sign/' + encodeURIComponent(id), { signer: name.trim(), note: '' }));
   }
 
-  // Play resumes a paused order (the brief's "start"); a 409 from start means it is already past that, so resume.
+  // Play starts a paused order. Embedded, the dashboard asks first when the order is live.
   function play() {
+    if (window.parent !== window) {
+      window.parent.postMessage({ type: 'start-order' }, location.origin);
+      return Promise.resolve();
+    }
     return api('POST', base + '/start').catch(e => {
       if (e.status === 409) return api('POST', base + '/resume');
       throw e;
@@ -52,7 +62,7 @@
   function pause() { return act(api('POST', base + '/pause')); }
 
   function openTask(id) {
-    window.parent.postMessage({ type: 'open-task', id }, '*');
+    window.parent.postMessage({ type: 'open-task', id }, location.origin);
   }
 
   function showSpec() {

@@ -1,8 +1,12 @@
 """Tests for factory/testrun.py (DESIGN.md §5.2). Test files really run, in a subprocess."""
 import json
+import sys
 from pathlib import Path
 
-from factory.testrun import run_tests
+import pytest
+
+from factory import machine
+from factory.testrun import NOTHING_PASSES, check_tests, run_tests, selftest_ruler
 
 
 def _approach(tmp_path: Path, outputs: dict[str, str] | None = None) -> Path:
@@ -244,3 +248,287 @@ def test_copy_exception_returns_could_not_start(tmp_path, monkeypatch):
                     timeout_s=30)
     assert out.passed is False
     assert out.case == "The test could not start: disk full"
+
+
+def _sealed_check_script(expected_items: str) -> str:
+    return ("import json, os\n"
+            "p = os.environ.get('FACTORY_SEALED', '')\n"
+            "ok = bool(p) and open(os.path.join(p, 'items.json'), encoding='utf-8').read() == %r\n"
+            "print(json.dumps({'pass': ok, 'case': 'sealed items are wrong'}))\n" % expected_items)
+
+
+def test_sealed_items_reach_only_the_hidden_part(tmp_path):
+    open_script = ("import json, os\n"
+                   "print(json.dumps({'pass': 'FACTORY_SEALED' not in os.environ}))\n")
+    parts = [("open", {"test_open.py": open_script}),
+             ("hidden", {"test_hidden.py": _sealed_check_script("[1, 2]")})]
+    out = run_tests(parts, _approach(tmp_path), {}, timeout_s=30, hidden_root=tmp_path / "hidden",
+                    sealed={"items.json": "[1, 2]"})
+    assert out.passed is True
+    assert out.case is None
+
+
+def test_hidden_part_sees_an_empty_sealed_folder_when_none_are_given(tmp_path):
+    script = "import json, os\nprint(json.dumps({'pass': os.path.isdir(os.environ['FACTORY_SEALED'])}))\n"
+    out = run_tests([("hidden", {"test_hidden.py": script})], _approach(tmp_path), {}, timeout_s=30)
+    assert out.passed is True
+
+
+def test_hidden_folder_is_made_in_hidden_root_private_and_deleted(tmp_path):
+    seen = tmp_path / "seen.txt"
+    script = ("import json, os, stat\n"
+              f"open({str(seen)!r}, 'w').write(os.getcwd() + ' ' + oct(stat.S_IMODE(os.stat('.').st_mode)))\n"
+              "print(json.dumps({'pass': True}))\n")
+    hidden_root = tmp_path / "hidden-root"
+    out = run_tests([("hidden", {"test_hidden.py": script})], _approach(tmp_path), {}, timeout_s=30,
+                    hidden_root=hidden_root)
+    assert out.passed is True
+    folder, mode = seen.read_text().rsplit(" ", 1)
+    assert Path(folder).parent == hidden_root
+    assert mode == "0o700"
+    assert list(hidden_root.iterdir()) == []
+
+
+def test_hidden_folder_is_deleted_when_the_test_is_killed(tmp_path):
+    script = "import time\ntime.sleep(10)\n"
+    hidden_root = tmp_path / "hidden-root"
+    out = run_tests([("hidden", {"test_hidden.py": script})], _approach(tmp_path), {}, timeout_s=0.5,
+                    hidden_root=hidden_root)
+    assert out.passed is False
+    assert list(hidden_root.iterdir()) == []
+
+
+def test_python_argument_runs_the_tests(tmp_path):
+    shim = tmp_path / "shim-python"
+    log = tmp_path / "log.txt"
+    shim.write_text(f"#!/bin/sh\necho ran >> {log}\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
+    shim.chmod(0o755)
+    out = run_tests([("open", {"test_a.py": _pass_script()})], _approach(tmp_path), {}, timeout_s=30,
+                    python=str(shim))
+    assert out.passed is True
+    assert log.read_text() == "ran\n"
+
+
+# check_tests (DESIGN.md §5.5 I)
+
+def _base(tmp_path: Path) -> Path:
+    base = tmp_path / "base"
+    (base / "inputs").mkdir(parents=True)
+    (base / "tools").mkdir()
+    (base / "inputs" / "order.json").write_text("{}", encoding="utf-8")
+    return base
+
+
+def test_check_tests_passes_silently_for_a_test_that_fails_on_nothing(tmp_path):
+    script = "import json, sys\nprint(json.dumps({'pass': False, 'case': 'no numbers'}))\nsys.exit(1)\n"
+    assert check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30) == []
+
+
+def test_check_tests_reports_a_test_that_passes_on_nothing(tmp_path):
+    problems = check_tests([("open", {"test_a.py": _pass_script()})], _base(tmp_path), timeout_s=30)
+    assert problems == [NOTHING_PASSES]
+
+
+def test_check_tests_reports_a_syntax_error_with_file_and_line(tmp_path):
+    problems = check_tests([("open", {"test_a.py": "x = 1\ndef broken(:\n"})], _base(tmp_path), timeout_s=30)
+    assert len(problems) == 1
+    assert problems[0].startswith("test_a.py has a syntax error on line 2")
+
+
+def test_check_tests_reports_a_package_that_is_not_installed(tmp_path):
+    script = "import no_such_package_for_factory_tests\nprint('x')\n"
+    problems = check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30)
+    assert problems == ["test_a.py needs no_such_package_for_factory_tests, which is not installed for this Python."]
+
+
+def test_check_tests_does_not_blame_a_package_the_test_fetches_itself(tmp_path):
+    script = ("import sys\nsys.path.insert(0, '.')\n"
+              "import no_such_package_for_factory_tests\n")
+    assert check_tests([("open", {"test_a.py": script})], _base(tmp_path), timeout_s=30) == []
+
+
+def test_check_tests_reports_a_timeout(tmp_path):
+    problems = check_tests([("open", {"test_slow.py": "import time\ntime.sleep(10)\n"})], _base(tmp_path),
+                           timeout_s=0.5)
+    assert problems == ["test_slow.py did not finish in 0.5 s with nothing made."]
+
+
+def test_check_tests_hidden_problems_do_not_quote_the_hidden_text(tmp_path):
+    secret = "SECRET_HIDDEN_CASE_TEXT_123"
+    script = f"# {secret}\nimport no_such_package_for_factory_tests\n"
+    problems = check_tests([("hidden", {"test_hidden.py": script})], _base(tmp_path), timeout_s=30,
+                           hidden_root=tmp_path / "hidden")
+    assert problems == ["test_hidden.py needs no_such_package_for_factory_tests, which is not installed for this Python."]
+    assert secret not in " ".join(problems)
+
+
+def test_check_tests_without_any_test_file_says_so(tmp_path):
+    problems = check_tests([("open", {"helper.py": "x = 1\n"})], _base(tmp_path), timeout_s=30)
+    assert problems == ["No test_*.py file was written, so nothing is tested."]
+
+
+def test_check_tests_keeps_a_passing_part_with_other_problems(tmp_path):
+    parts = [("open", {"test_a.py": _pass_script()}), ("open", {"test_b.py": "def broken(:\n"})]
+    problems = check_tests(parts, _base(tmp_path), timeout_s=30)
+    assert any(p.startswith("test_b.py has a syntax error") for p in problems)
+    assert NOTHING_PASSES not in problems
+
+
+# selftest_ruler (DESIGN.md §5.5 A)
+
+_GOOD_RULER = (
+    "import argparse, json, sys\n"
+    "p = argparse.ArgumentParser(description='a ruler')\n"
+    "p.add_argument('--selftest', action='store_true')\n"
+    "a = p.parse_args()\n"
+    "if a.selftest:\n"
+    "    print('selftest ok')\n"
+    "else:\n"
+    "    print(json.dumps({'value': 1}))\n"
+)
+
+
+def test_selftest_ruler_is_none_when_help_and_selftest_pass(tmp_path):
+    ruler = tmp_path / "ruler.py"
+    ruler.write_text(_GOOD_RULER, encoding="utf-8")
+    assert selftest_ruler(ruler, timeout_s=30) is None
+
+
+def test_selftest_ruler_names_the_failing_flag_and_last_line(tmp_path):
+    ruler = tmp_path / "ruler.py"
+    ruler.write_text(_GOOD_RULER.replace("print('selftest ok')", "print('planted bad case accepted')\n    sys.exit(4)"),
+                     encoding="utf-8")
+    problem = selftest_ruler(ruler, timeout_s=30)
+    assert problem == "ruler.py --selftest failed with exit code 4: planted bad case accepted"
+
+
+def test_selftest_ruler_fails_without_help(tmp_path):
+    ruler = tmp_path / "ruler.py"
+    ruler.write_text("import sys\nsys.exit(0 if '--selftest' in sys.argv else 1)\n", encoding="utf-8")
+    problem = selftest_ruler(ruler, timeout_s=30)
+    assert problem is not None and problem.startswith("ruler.py --help failed with exit code 1")
+
+
+def test_selftest_ruler_times_out(tmp_path):
+    ruler = tmp_path / "ruler.py"
+    ruler.write_text("import sys, time\nif '--selftest' in sys.argv:\n    time.sleep(10)\n", encoding="utf-8")
+    assert selftest_ruler(ruler, timeout_s=0.5) == "ruler.py --selftest did not finish in 0.5 s."
+
+
+def test_check_tests_reports_a_missing_package_even_when_the_test_reads_outputs(tmp_path):
+    text = "import os, no_such_package\nprint(os.environ['FACTORY_OUTPUTS'])\n"
+    problems = check_tests([("open", {"test_a.py": text})], _base(tmp_path), timeout_s=30)
+    assert problems == ["test_a.py needs no_such_package, which is not installed for this Python."]
+
+
+def test_the_open_part_also_runs_under_the_given_root(tmp_path):
+    root = tmp_path / "run"
+    script = "import json, os\nprint(json.dumps({'pass': True, 'metrics': {'here': os.getcwd()}}))\n"
+    out = run_tests([("open", {"test_a.py": script})], _approach(tmp_path), {}, timeout_s=30, hidden_root=root)
+    assert out.passed and Path(out.metrics["here"]).parent == root
+    assert list(root.iterdir()) == []
+
+
+def test_tests_get_no_secrets_and_no_login(tmp_path, monkeypatch):
+    monkeypatch.setenv("MY_API_KEY", "x")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "y")
+    script = ("import json, os\nbad = [k for k in ('MY_API_KEY', 'ANTHROPIC_API_KEY') if k in os.environ]\n"
+              "print(json.dumps({'pass': not bad, 'case': str(bad)}))\n")
+    out = run_tests([("open", {"test_a.py": script})], _approach(tmp_path), {}, timeout_s=30)
+    assert out.passed, out.case
+
+
+# ───────────────────────── the sandbox (DESIGN.md §5.5 R) ─────────────────────────
+
+needs_sandbox = pytest.mark.skipif(not machine.sandbox_available(), reason="bubblewrap does not start here")
+
+JAIL_SCRIPT = """
+import json, os, socket
+def can(f):
+    try:
+        return bool(f()) or True
+    except OSError:
+        return False
+r = {
+    "own": can(lambda: open("mine.txt", "w").write("x")),
+    "outside": can(lambda: open(%(outside)r, "w").write("x")),
+    "hidden": can(lambda: open(%(hidden)r).read()),
+    "net": can(lambda: socket.create_connection(("127.0.0.1", %(port)d), 1)),
+}
+print(json.dumps({"pass": r == {"own": True, "outside": False, "hidden": False, "net": False}, "case": json.dumps(r)}))
+"""
+
+
+@needs_sandbox
+def test_a_test_in_the_jail_reaches_only_its_own_folder(tmp_path):
+    import socket
+
+    runs = tmp_path / "runs"
+    (runs / "order-1").mkdir(parents=True)
+    secret = runs / "factory.sqlite"
+    secret.write_text("hidden tests", encoding="utf-8")
+    server = socket.create_server(("127.0.0.1", 0))
+    script = JAIL_SCRIPT % {"outside": str(Path.home() / "factory-jail-probe"), "hidden": str(secret),
+                            "port": server.getsockname()[1]}
+    parts = [("open", {"test_a.py": script}), ("hidden", {"test_b.py": script})]
+    args = dict(timeout_s=30, hidden_root=runs / "order-1" / "run")
+    try:
+        free = run_tests(parts, _approach(tmp_path), {}, **args)
+        (Path.home() / "factory-jail-probe").unlink(missing_ok=True)
+        jailed = run_tests(parts, _approach(tmp_path / "b"), {}, **args,
+                           jail=lambda root, shown: machine.jail(root, [runs], shown))
+    finally:
+        server.close()
+    assert not free.passed                      # the same script does reach out without the jail
+    assert jailed.passed, jailed.case
+    assert not (Path.home() / "factory-jail-probe").exists()
+
+
+@needs_sandbox
+def test_a_ruler_selftest_runs_in_the_jail(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    ruler = runs / "my_ruler.py"
+    ruler.write_text(f"import os, sys\nsys.exit(1 if os.listdir({str(runs)!r}) else 0)\n", encoding="utf-8")
+    assert selftest_ruler(ruler, timeout_s=30) is not None
+    assert selftest_ruler(ruler, timeout_s=30, jail=lambda root, shown: machine.jail(root, [runs], shown)) is None
+
+
+INPUT_SCRIPT = """
+import json, os
+limit = json.load(open(os.path.join(os.environ["FACTORY_INPUTS"], "dep.json")))["limit"]
+tool = open(os.path.join(os.environ["FACTORY_TOOLS"], "r.py")).read()
+try:
+    open("inputs/dep.json", "w").write("{}")
+    wrote = True
+except OSError:
+    wrote = False
+print(json.dumps({"pass": limit == 1 and tool == "ruler", "metrics": {"wrote": wrote}, "case": f"{limit} {tool}"}))
+"""
+
+
+def _base_and_edited_approach(tmp_path):
+    """The factory's inputs say limit 1; the maker changed its own copies."""
+    base, approach = tmp_path / "try", _approach(tmp_path)
+    for folder, limit, tool in ((base, 1, "ruler"), (approach, 99, "my own ruler")):
+        for sub in ("inputs", "tools"):
+            (folder / sub).mkdir(parents=True, exist_ok=True)
+        (folder / "inputs" / "dep.json").write_text(json.dumps({"limit": limit}), encoding="utf-8")
+        (folder / "tools" / "r.py").write_text(tool, encoding="utf-8")
+    return base, approach
+
+
+def test_tests_read_the_factorys_inputs_and_tools_not_the_makers_copies(tmp_path):
+    base, approach = _base_and_edited_approach(tmp_path)
+    parts = [("open", {"test_a.py": INPUT_SCRIPT.replace('open("inputs/dep.json", "w").write("{}")', "raise OSError")})]
+    assert run_tests(parts, approach, {}, timeout_s=30, base_dir=base).passed
+    assert not run_tests(parts, approach, {}, timeout_s=30).passed
+
+
+@needs_sandbox
+def test_the_jail_shows_the_inputs_read_only(tmp_path):
+    base, approach = _base_and_edited_approach(tmp_path)
+    out = run_tests([("open", {"test_a.py": INPUT_SCRIPT})], approach, {}, timeout_s=30, base_dir=base,
+                    jail=lambda root, shown: machine.jail(root, [tmp_path / "try"], shown))
+    assert out.passed and out.metrics == {"wrote": False}, out.case
+    assert json.loads((base / "inputs" / "dep.json").read_text()) == {"limit": 1}
