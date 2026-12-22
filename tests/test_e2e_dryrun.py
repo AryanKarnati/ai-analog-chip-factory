@@ -35,7 +35,7 @@ def _loop(eng, loop: TaskLoop, oid: str, name: str, deadline: float) -> None:
             loop.run(oid, tid, name)
         else:
             _sign_waiting(eng, oid)
-            time.sleep(0.005)
+            time.sleep(0.05)
 
 
 def test_whole_order_finishes_with_dryrun_backends(tmp_path):

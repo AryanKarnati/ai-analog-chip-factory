@@ -81,11 +81,20 @@ def _write_part(root: Path, files: dict[str, str]) -> None:
         target.write_text(text, encoding="utf-8")
 
 
+def copy_folder(src: Path, dst: Path) -> None:
+    """Copy what is in src into dst (made if missing); links stay links. One cp process: Python's own copy takes the
+    interpreter's lock for every small file, which is many times slower when ten loops copy at once."""
+    dst.mkdir(parents=True, exist_ok=True)
+    done = subprocess.run(["cp", "-R", "--", f"{src}/.", str(dst)], capture_output=True, text=True)
+    if done.returncode:
+        raise OSError(f"{src.name}/ could not be copied: {done.stderr.strip()[:300]}")
+
+
 def _prepare(root: Path, outputs: Path | None, base_dir: Path, answer: dict, files: dict[str, str], *,
              hidden: bool = False, sealed: dict[str, str] | None = None, jailed: bool = False) -> None:
     """Fill a test's folder. outputs None: nothing was made. jailed: the sandbox shows inputs/ and tools/ itself."""
     if outputs is not None and outputs.is_dir():
-        shutil.copytree(outputs, root / "outputs", symlinks=True, ignore_dangling_symlinks=True)
+        copy_folder(outputs, root / "outputs")
     else:
         (root / "outputs").mkdir()
     for sub in SHOWN:

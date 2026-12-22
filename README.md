@@ -15,9 +15,11 @@ This repository turns that description into a working system:
 - **checkers** that write each task's test *before* the maker starts. A test has an open part and a sealed hidden
   part, and it runs with ruler tools the maker cannot change;
 - the **six shared pages** (Orders, Tests, Library, Requests, Journal, Tools), where every number records its rung
-  and the inputs it was built on, so that when an input moves, everything built on it reruns;
+  and the inputs it was built on, so that when an input moves, everything built on it reruns. A rerun first tests the
+  earlier result on the new inputs, and calls the maker only if it fails;
 - a **council** of model seats for decisions no number can settle, and for tasks that reach their spend cap;
-- the **two signatures** (process-kit access and tapeout) and the **foundry**;
+- the **two signatures** (process-kit access and tapeout) and the **foundry**. Nothing is signed or sent while
+  anything before it is still being redone;
 - a **dashboard** to place orders, watch the work graph move, sign, and read every page.
 
 The source of truth is `parallel/src/make_data.py`, which writes `parallel/src/data.json`. The factory reads that
@@ -80,6 +82,8 @@ What to know before you press Start:
   - With the sandbox (step 1), their commands can write only in their own folder. They have no network, and they
     can't see the factory's database, the checkers' folders or your private files, such as `~/.ssh`.
   - The agents' file tools may change only their own folder, with or without the sandbox.
+  - Tests run code that agents wrote, so with the sandbox they run in one too: no network, no private files, and only
+    the test's own temporary folder can be written.
   - Without the sandbox the dashboard shows **No sandbox**: a determined agent with a shell could still get around the
     rules, so use a machine you are comfortable giving that access to. Set **Sandbox** to `required` to refuse live
     agents without it.
@@ -118,11 +122,12 @@ What to know before you press Start:
 ## Tests
 
 ```sh
-./test.sh                    # every test, in parallel (about 80 seconds)
+./test.sh                    # every test, in parallel (about 2 minutes)
 ./test.sh engine taskloop    # only some files
 ```
 
-The suite makes no model calls and needs no network. It includes whole dry-run orders run to the finish.
+The suite makes no model calls and needs no network. It runs whole orders to the finish: in dry-run mode, and in live
+mode with a fake `claude` that answers the real prompts.
 
 ## Layout
 

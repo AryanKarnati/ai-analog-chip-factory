@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from factory import machine
+from factory import machine, testrun
 from factory.testrun import NOTHING_PASSES, check_tests, run_tests, selftest_ruler
 
 
@@ -238,12 +238,10 @@ def test_verify_exception_returns_could_not_start(tmp_path):
 
 
 def test_copy_exception_returns_could_not_start(tmp_path, monkeypatch):
-    import factory.testrun as testrun
-
     def fail_copy(*args, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(testrun.shutil, "copytree", fail_copy)
+    monkeypatch.setattr(testrun, "copy_folder", fail_copy)
     out = run_tests([("open", {"test_a.py": _pass_script()})], _approach(tmp_path, {"a.txt": "x"}), {},
                     timeout_s=30)
     assert out.passed is False
@@ -532,3 +530,19 @@ def test_the_jail_shows_the_inputs_read_only(tmp_path):
                     jail=lambda root, shown: machine.jail(root, [tmp_path / "try"], shown))
     assert out.passed and out.metrics == {"wrote": False}, out.case
     assert json.loads((base / "inputs" / "dep.json").read_text()) == {"limit": 1}
+
+
+def test_copy_folder_merges_keeps_links_and_says_what_failed(tmp_path):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "die 1").mkdir(parents=True)
+    (src / "die 1" / "-chip.gds").write_text("gds", encoding="utf-8")
+    (src / "run.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (src / "run.sh").chmod(0o755)
+    (src / "dangling").symlink_to("nowhere")
+    dst.mkdir()
+    (dst / "kept.txt").write_text("kept", encoding="utf-8")
+    testrun.copy_folder(src, dst)
+    assert (dst / "die 1" / "-chip.gds").read_text() == "gds" and (dst / "kept.txt").read_text() == "kept"
+    assert (dst / "dangling").is_symlink() and (dst / "run.sh").stat().st_mode & 0o100
+    with pytest.raises(OSError, match="gone/ could not be copied"):
+        testrun.copy_folder(tmp_path / "gone", tmp_path / "other")

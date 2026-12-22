@@ -707,8 +707,8 @@ class TaskLoop:
         The hidden and sealed folders are deleted here, whatever the outcome. only_landed is True when the only
         problem is a ruler that another checker registered first."""
         _reset(workdir)
-        shutil.copytree(inp.folder / "inputs", workdir / "inputs")
-        shutil.copytree(inp.folder / "tools", workdir / "tools")
+        for sub in ("inputs", "tools"):
+            testrun.copy_folder(inp.folder / sub, workdir / sub)
         if inp.sealed:
             _write_files(workdir / "sealed", inp.sealed)
         if earlier is not None:
@@ -886,8 +886,8 @@ class TaskLoop:
         """The approach folder: copies of inputs/ and tools/, the open tests (read-only), the cases, outputs/, and
         the previous run's files when this is a rerun (read-only, §5.5 D)."""
         _reset(ap.folder)
-        shutil.copytree(inp.folder / "inputs", ap.folder / "inputs")
-        shutil.copytree(inp.folder / "tools", ap.folder / "tools")
+        for sub in ("inputs", "tools"):
+            testrun.copy_folder(inp.folder / sub, ap.folder / sub)
         _write_files(ap.folder / "tests" / "open", tests.open_files, read_only=True)
         _dump(ap.folder / "cases" / "cases.json", inp.cases)
         (ap.folder / "outputs").mkdir(exist_ok=True)
@@ -1225,8 +1225,8 @@ class TaskLoop:
         workdir = self.runs_dir / job.oid / "checker" / job.tid / f"redteam-{inp.n}-{ap.index}"
         _reset(workdir)
         if (ap.folder / "outputs").is_dir():
-            shutil.copytree(ap.folder / "outputs", workdir / "outputs", dirs_exist_ok=True)
-        shutil.copytree(inp.folder / "inputs", workdir / "inputs", dirs_exist_ok=True)
+            testrun.copy_folder(ap.folder / "outputs", workdir / "outputs")
+        testrun.copy_folder(inp.folder / "inputs", workdir / "inputs")
         _dump(workdir / "result.json", ap.answer)
         call = AgentCall(
             role="redteam", order_id=job.oid, task_id=job.tid,

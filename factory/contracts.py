@@ -8,6 +8,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -57,6 +58,12 @@ class OrderStatus(str, Enum):
 
 # ───────────────────────── blueprint tasks ─────────────────────────
 
+@lru_cache(maxsize=None)
+def _names(cls) -> frozenset[str]:
+    """The field names of a dataclass. Kept, because the engine reads every task's state many times a second."""
+    return frozenset(f.name for f in fields(cls))
+
+
 @dataclass(frozen=True)
 class TaskDef:
     """One task exactly as the blueprint (parallel/src/data.json) defines it, or a dynamic lab task."""
@@ -86,7 +93,7 @@ class TaskDef:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskDef":
-        names = {f.name for f in fields(cls)}
+        names = _names(cls)
         kw = {k: v for k, v in d.items() if k in names}
         for k in ("flow", "needs", "uses", "oracle", "reads", "writes", "tools", "req"):
             if k in kw and kw[k] is not None:
@@ -143,7 +150,7 @@ class TaskState:
 
     @classmethod
     def from_dict(cls, d: dict) -> "TaskState":
-        names = {f.name for f in fields(cls)}
+        names = _names(cls)
         kw = {k: v for k, v in d.items() if k in names}
         kw["status"] = Status(kw.get("status", "blocked"))
         kw["step"] = Step(kw.get("step", "locked"))
@@ -366,7 +373,7 @@ class AgentConfig:
     @classmethod
     def from_dict(cls, d: dict | None) -> "AgentConfig":
         d = d or {}
-        names = {f.name for f in fields(cls)}
+        names = _names(cls)
         return cls(**{k: v for k, v in d.items() if k in names})
 
 
@@ -400,7 +407,7 @@ class Settings:
     @classmethod
     def from_dict(cls, d: dict | None) -> "Settings":
         d = dict(d or {})
-        names = {f.name for f in fields(cls)}
+        names = _names(cls)
         kw = {k: v for k, v in d.items() if k in names}
         if "maker" in kw:
             kw["maker"] = AgentConfig.from_dict(kw["maker"])

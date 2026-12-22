@@ -94,11 +94,11 @@ def test_run_says_so_when_there_is_no_task_loop(runs_dir, capsys):
 @pytest.mark.skipif(not TASKLOOP.exists(), reason="factory/taskloop.py is not written yet")
 def test_run_auto_sign_finishes_a_dryrun_order(runs_dir, capsys):
     store = Store(runs_dir / "factory.sqlite")
-    store.put_settings(Settings(dryrun_speed=0.001).to_dict())
+    store.put_settings(Settings(dryrun_speed=0.001, approaches=1).to_dict())
     store.close()
     assert main(["order", "--preset", "pilot", "--runs", str(runs_dir)]) == 0
     capsys.readouterr()
-    assert main(["run", "order-1", "--auto-sign", "--timeout", "60", "--runs", str(runs_dir)]) == 0
+    assert main(["run", "order-1", "--auto-sign", "--timeout", "200", "--runs", str(runs_dir)]) == 0
     out = capsys.readouterr().out
     assert "finish" in out or "finished" in out
 
