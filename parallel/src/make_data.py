@@ -571,6 +571,16 @@ tasks = [
 
 ]
 
+# Rulers and the tasks that build them: only a task that names the tools page itself. Every other task that uses a
+# ruler is judged by it and may not change it (rule P5). Worked out before the next step adds the tools page to tasks
+# that use maker tools.
+tool_builders = {}
+for _t in tasks:
+    if "tools" in _t["writes"]:
+        for _n in _t["tools"]:
+            if _n not in MAKER_TOOLS:
+                tool_builders.setdefault(_n, []).append(_t["id"])
+
 for _t in tasks:
     if _t["kind"] != "outside" and set(_t["tools"]) & MAKER_TOOLS and "tools" not in _t["writes"]:
         _t["writes"].append("tools")
@@ -588,7 +598,8 @@ sim = {
 spec = {"meta": meta, "phases": phases, "flow": flow, "stages": stages, "old": old + [old_lab], "pages": pages,
         "coordination": coordination, "rules": rules, "rungs": rungs, "oracles": oracles, "kinds": kinds,
         "statuses": statuses, "loop": loop, "pool": pool, "checkpoints": checkpoints, "outside": outside, "council": council,
-        "outsideNote": outside_note, "sim": sim, "makerTools": sorted(MAKER_TOOLS), "tasks": tasks}
+        "outsideNote": outside_note, "sim": sim, "makerTools": sorted(MAKER_TOOLS), "toolBuilders": tool_builders,
+        "tasks": tasks}
 
 
 # ───────── checks ─────────

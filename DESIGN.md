@@ -503,6 +503,129 @@ fallback". The task loop reads it from the state for the next try. It is cleared
 **Tools built by tasks.** The tools page stores a maker-built tool's path relative to `runs/<order>/`.
 `materialize` resolves it there (the registry gets `runs_dir`), not relative to the current directory.
 
+### 5.5 Round 4: making live mode real
+
+The dry run covered the blueprint's flow but hid what real agents need. These rules replace any older text that
+disagrees. They come from a second read of the blueprint against the code, and from live checks on 2026-12-21.
+
+**A. Rulers (P5, Tools page).** `data.json` now exports `toolBuilders` = `{ruler: [tasks that build it]}`.
+- `Blueprint.tool_builders(name)` and `ToolRegistry.builders(name)` return `raw["toolBuilders"].get(name, [])`.
+  Everything else that lists a ruler is judged by it and may not change it.
+- **A missing ruler is written by the checker**, never by the maker. The checker may write it while it writes the
+  test: `rulers: [{name, file, description}]` in TESTWRITER_SCHEMA. A ruler is one Python file. It prints one JSON
+  object on stdout, answers `--help`, and answers `--selftest` with exit 0 after it accepted a planted good case and
+  rejected a planted bad one. The task loop runs the self-test (lab Python, 120 s) before registering it.
+- `engine.register_ruler` accepts only a ruler of the task's own `tools` whose status is `missing`. If another
+  checker registered it first, it returns False; the task loop then refreshes the tools folder and asks the checker
+  again with the problem "The ruler <name> now exists. Use tools/<name>/<file>."
+- **A ruler that exists changes only by council vote** (or by its builder's post). When a maker's answer lists a
+  ruler it does not build under `tools`, the task loop puts it to the council before testing (question
+  "{task} wants to change the ruler {name}: {description}", options `RULER_OPTIONS`, context: old file, new file and
+  the posted tasks that use the ruler). "accept the change" → `engine.change_ruler`, and the try's own tools folder
+  and expected hash are refreshed. The council's `reopen` list names the tasks to test again.
+- A maker tool marked missing is built by the first maker that needs it: it writes `outputs/<tool>.py` and lists it
+  under `tools`.
+- `search-papers` is the agents' own web search: its tools entry is `ready` with path None and description "Agents
+  search the web themselves (WebSearch, WebFetch)." It is never materialized and never missing.
+
+**B. The council's other decisions (P7).** `engine.apply_decision(order_id, task_id, record)` handles a decision that
+is not the spend cap:
+- writes the tests entry `<task>/decision/<n>` = `{question, choice, argument, tripwire, council}` (author `council`);
+- journals the choice (kind `council`) and the tripwire (kind `tripwire`);
+- marks every known task in `record["reopen"]` stale, with the same event as apply_council, and journals unknown ids;
+- logs kind `council`: `"The council decided for {task}: {choice}."`
+
+`engine.decisions(order_id, task_id)` lists them in order. Makers and checkers of the task get every decision so far
+in their prompts, so nobody asks twice. After a new decision the checker writes the test again (the open entry records
+`"decisions_covered": n` and is reused only when it matches): **only the council changes a pass band**, so a checker
+may loosen one only when a decision says so. `apply_council` journals the tripwire too, and does not store a second
+council record when the decision already has an `"id"`.
+`engine.tripwires(order_id, task_ids) -> {task: [text]}`. A dependency's tripwires go into its `inputs/<dep>.json`
+("tripwires"), and the maker is told: if your result shows one has come true, say so in decision_needed.
+Council seats get real context, built by `prompts.council_context(...)`: the task card, the council rule, what the
+task has tried, its decisions, its spend, and what the maker reported.
+
+**C. What counts as a move (P6).** Only numbers, files, library blocks and signatures move. A changed `summary` or
+`notes` entry is stored but does not bump `result_version`. A number's `note` is kept in `<task>/notes` = `{name: note}`.
+
+**D. Reruns are cheap and calm.** `engine.rerun_context(order_id, task_id)` returns None if the task never posted, else
+`{"moved": [{"task", "key", "old", "new", "unit"}], "previous": {"numbers": [{name, value, unit, rung, page}],
+"summary": str, "artifacts": [{name, path}]}}`. `moved` compares the entries the last post stood on (the provenance of
+its latest entry) with the current ones. The task loop copies the previous files to `previous/` in the maker's folder,
+and the prompt lists what moved and says: check whether the earlier result still holds; if it does, post the same
+numbers and the same files unchanged; change only what the moved inputs change.
+
+**E. The service can be away.** A usage limit, a missing login or an outage is not a failed try. Backends set
+`AgentResult.unavailable` (and `retry_at` when known). The task loop raises `contracts.Unavailable`; `Council.decide`
+raises it when it lacks a quorum because seats were unavailable. Then `engine.hold(order_id, task_id, loop_id, reason,
+retry_at)`: frees the lease without counting a try or an error (`run_open` stays True), and holds the order: `claim`
+returns None until `retry_at`, or for 60 s, doubling to at most 900 s, when it is unknown. A successful post clears
+the doubling. One event per hold, kind `hold`: `"{reason} The factory waits until {HH:MM} and goes on by itself."`
+`engine.holding(order_id) -> {"until", "reason"} | None`; `clear_hold(order_id)` tries again now. A pause, a resume
+or a settings change clears it. The snapshot carries `"hold"`. The attempt that was cut short is closed as `expired`.
+A run that comes back with its tries or its cap already used up goes to the council first, not to another try.
+
+**F. The order's AI spend limit.** `settings.order_cap_usd` (0 = none, live preset 50). `claim` checks it: at the
+limit the order is parked with the note "This order has spent ${x} on AI agents, its limit. Resume it to double the
+limit." Resuming a parked order that is at its limit doubles `order_cap_usd` in the order's own settings.
+`engine.update_order_settings(order_id, settings)` replaces an open order's settings (new runs use the new caps).
+
+**G. How far each rung has been off (Tests page).** A number may name an earlier estimate it measures again:
+`checks: "<task>/<name>"`. On post, if both values are numbers and the earlier entry's rung is lower (ref never
+counts), the engine writes the tests entry `rung-gap/<task>.<name>` (author `factory`) =
+`{"from": rung, "to": rung, "estimate": {key, value, unit}, "measured": {key, value, unit}, "off": |new-old|/|new|}`
+(`off` is None when new is 0). The same happens when a key is posted again at a higher rung. These entries never count
+as a move. Tasks that read the tests page get them. `engine.rung_gaps(order_id) -> [{"from","to","count","median",
+"worst"}]`.
+
+**H. Sealed prompts (Tests page).** A maker whose task lists the tool `seal-tests` hands over a JSON list of items
+(`seal: [{file, hidden_share}]`). On post the engine draws a secret seed and splits it with the same algorithm as
+`tools/builtin/seal_tests.py`. The open part becomes an ordinary file `sealed-open-<name>` among the task's artifacts.
+The hidden part is stored as the hidden tests entry `<task>/sealed/<file stem>` = `{"items", "seed", "hidden_share",
+"count"}`. The whole items file is refused as an artifact (it would give the hidden part away), with an error event.
+A rerun that seals the same items keeps the same split. `engine.sealed_items(order_id) -> [{"task","name","items"}]`.
+Checkers of tasks that read the tests page get the hidden items under `sealed/<task>-<name>.json` in their folder, and
+hidden tests find them in `$FACTORY_SEALED` when they run. Makers never get them, and the API never shows them.
+
+**I. A test must be able to fail.** Before a test is stored, `testrun.check_tests(...)` runs it on an empty result
+(no numbers, no outputs) with the lab Python. Problems: a syntax error; a package that is not installed; every file
+passes with nothing made ("The test passes with nothing made, so it tests nothing."). The checker is asked again with
+the problems in its prompt. After CHECKER_TRIES the try fails as a finding, as before.
+
+**J. Agents know their machine.** `factory/machine.py` (see §7.4) gives the prompts a THIS MACHINE section: the Python
+and its packages, programs, process kits, cores, memory, network or not, and the model folder. Tests, rulers and
+self-tests run with `machine.lab_python()`. Hidden tests run in a temp folder under `runs/<order>/checker/run/`, which
+makers are denied, never in `/tmp`.
+
+**K. Least privilege.** Claude Code runs with `--permission-mode dontAsk` and allow rules: `Bash`, `Read`, `Glob`,
+`Grep`, `Edit(//<workdir>/**)`, plus `WebSearch` and `WebFetch` when `call.web`. A tool or a path that is not allowed
+is refused without asking. (`bypassPermissions` let the Write tool write anywhere: the sandbox covers Bash only.)
+Deny rules and the sandbox's denyRead also cover `machine.secret_paths()`. Checked live on 2026-12-21 with Haiku: a
+Write outside the task folder was refused; inside the sandbox a script could not read a denied file by any path, reach
+a local server, reach the network, or write outside its folder.
+
+**L. Unlike approaches.** Each approach of a try gets its own steer (`prompts.APPROACHES[a]`), so they differ by
+design: the most direct proven route; a different topology, algorithm or source; a search or optimizer; backwards from
+the test. The maker also gets the checker's `open_description`. The checker is told that every number name, file name,
+unit and format the hidden part reads must also appear in the open part.
+
+**M. Files keep their folders.** Input copies and foundry bundles keep each artifact's path under `outputs/`, so
+`outputs/die1/chip.gds` and `outputs/die2/chip.gds` never overwrite each other.
+
+**N. A task can read what it needs.** `inputs_for` gives a task every visible entry its dependencies authored, on
+whatever page it is (journal entries only when the task reads the journal). A lab task (reads `journal`) also gets every
+finding, council note and tripwire of the order, newest 200.
+
+**O. Requests.** Only a `block` request waits for `sign-access` (it needs a process kit) and uses `pick-process`. A
+tool, answer or test request has no needs, so its lab task is ready at once (P2: a lock means a real input).
+
+**P. Signatures cover files.** A signature also records `"files": [{"task", "name", "sha256"}]` for every need's
+artifacts. `engine.covers(order_id, task_id) -> [{"task", "name", "version", "summary", "numbers", "files"}]` is what
+the sign dialog shows. A signer's name is required. The bundle checks every file against the signed checksum; a
+mismatch is a rejection with that report.
+
+---------------------------------------------------------------------------------------------------
+
 ## 6. Agents (backends/, prompts.py, council.py)
 
 ### 6.1 Backends — `make_backend(cfg: AgentConfig, settings: Settings) -> AgentBackend`
@@ -520,8 +643,8 @@ fallback". The task loop reads it from the state for the next try. It is cleared
 - **claude-code** (`ClaudeCodeBackend`): runs the local Claude Code CLI under the user's Claude login (no API key),
   like `~/ai-circuit-harness/harness/llm.py`. Command (cwd = workdir, prompt on stdin):
   `claude -p --output-format stream-json --verbose --model <model> --json-schema <schema json>
-   --permission-mode bypassPermissions --tools Bash,Read,Write,Edit,Glob,Grep --safe-mode --no-session-persistence
-   [--max-budget-usd X] [--effort E]`. Executable from `$CLAUDE_CODE_BIN` or `claude`. Every stream line goes to
+   --permission-mode dontAsk --tools Bash,Read,Write,Edit,Glob,Grep[,WebSearch,WebFetch] --safe-mode
+   --no-session-persistence --settings <file> [--max-budget-usd X] [--effort E]` (rules: §5.5 K). Executable from `$CLAUDE_CODE_BIN` or `claude`. Every stream line goes to
   `<workdir>/transcript.jsonl`; short readable lines (tool names + first 120 chars) go to `on_event`. The final
   `{"type":"result"}` line gives `structured_output`, `total_cost_usd`, `is_error`, `subtype`. Timeout → kill the
   process group, `ok=False`. Council calls use `--tools ""` (answer only); red-team calls use `--tools Read,Glob,Grep` (read-only, to inspect the outputs).
@@ -558,8 +681,8 @@ stored with `store.add_council`, returned with `"choice"`, `"argument"` (the win
 ### 7.1 Registry — `ToolRegistry(blueprint, builtin_dir=factory/tools/builtin)`
 
 - `names()` = every tool named in any task's `tools` (40 in the blueprint).
-- `is_ruler(name)` = not in `blueprint.raw["makerTools"]`. `builders(name)` = tasks that list the tool **and** write
-  `tools` explicitly (e.g. `physics-budget`, `flow-check`).
+- `is_ruler(name)` = not in `blueprint.raw["makerTools"]`. `builders(name)` = `blueprint.raw["toolBuilders"]`
+  (`physics-budget` builds its own calculator; `flow-check` builds the kit's rulers).
 - `seed_entries() -> list[dict]`: per tool `{name, description, ruler, builders, status: "ready"|"missing", path, sha256}`.
   A tool is ready when `builtin/<name with - → _>.py` exists.
 - `materialize(order_id, store, dest: Path, names) -> dict`: copy each tool's current file (the tools page's latest
@@ -588,7 +711,29 @@ runner), `precheck_gds.py` (checksums + layer map sanity + DRC deck), `compare_c
 `compare_to_reference.py` (JSON/NPZ arrays: exact or within a tolerance), `seal_tests.py` (seeded open/hidden split),
 `read_pdk.py` (summarise a PDK folder: models, decks, layer map), `score_hidden_set.py` (scorecard harness: agreement,
 flips, divergence from two result files). Every other blueprint tool starts `missing`: a maker builds the maker
-tools during a run; a missing ruler is requested (→ lab task).
+tools during a run; a missing ruler is written by the first checker that needs it (§5.5 A).
+
+### 7.4 The machine (machine.py)
+
+What this computer gives the agents. Plain functions, no state except caches:
+```
+search_path() -> str                     PATH with .lab/bin and .tools/bin first (only folders that exist)
+which(name) -> str | None                shutil.which on search_path()
+lab_python() -> str                      $FACTORY_PYTHON, else .lab/bin/python, else sys.executable
+lab_packages() -> dict[str, str | None]  version of each LAB_PACKAGES in lab_python (None = not installed); cached
+agent_env() -> dict[str, str]            os.environ with search_path() as PATH, secret-looking variables dropped (but
+                                         ANTHROPIC_* and CLAUDE_* kept), model libraries set to offline
+secret_paths() -> list[str]              the person's private files and folders that exist (.ssh, .aws, browser data, ...)
+model_folder(model_id) -> Path           models/<id with / as __>
+find_model(form) -> str | None           form["model_path"] if it is a folder, else model_folder(form["model"]) if it exists
+sandbox_available() -> bool              bwrap and socat are found by which() and bwrap really starts
+facts() -> dict                          {"python","packages","programs","pdks","cpus","memory_gb","sandbox"} for the prompts
+preflight(settings, form=None) -> list   [{"id","ok","name","why","fix"}]: is this machine ready for this order?
+```
+`python -m factory setup [--sandbox] [--lab] [--model HF_ID]` (setup.py; no flag = sandbox and lab) prepares it, all
+inside the repo and without root: it unpacks bubblewrap and socat from the Ubuntu or Debian archive into `.tools/`,
+makes `.lab/` with numpy, scipy, torch (CPU), transformers, safetensors, gdstk, klayout and matplotlib, and fetches a
+model's files from Hugging Face into `models/`.
 
 ---------------------------------------------------------------------------------------------------
 

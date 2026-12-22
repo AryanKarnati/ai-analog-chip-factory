@@ -845,6 +845,23 @@
   "submit-tapeout",
   "trace-model"
  ],
+ "toolBuilders": {
+  "physics-budget": [
+   "physics-budget"
+  ],
+  "read-pdk": [
+   "flow-check"
+  ],
+  "check-rules": [
+   "flow-check"
+  ],
+  "extract-wiring": [
+   "flow-check"
+  ],
+  "precheck-gds": [
+   "flow-check"
+  ]
+ },
  "tasks": [
   {
    "id": "trace-ops",

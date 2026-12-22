@@ -192,8 +192,8 @@ class Attempt:
 class Event:
     """One line of the factory's running log (what the UI's journal feed shows)."""
     order_id: str
-    kind: str                     # 'order' | 'unlock' | 'claim' | 'pass' | 'fail' | 'stale' | 'lease' | 'sign'
-                                  # | 'council' | 'request' | 'foundry' | 'agent' | 'error' | 'finish' | 'person'
+    kind: str                     # 'order' | 'unlock' | 'claim' | 'pass' | 'fail' | 'stale' | 'lease' | 'sign' | 'hold'
+                                  # | 'council' | 'request' | 'foundry' | 'agent' | 'error' | 'finish' | 'person' | 'tool'
     message: str                  # one plain-language sentence
     task_id: str | None = None
     loop: str | None = None
@@ -220,6 +220,7 @@ class AgentCall:
     meta: dict = field(default_factory=dict)   # e.g. {"try": 2, "approach": 1, "kind": "make", "canary": "..."}
     cancel: Any = None            # a threading.Event; when set, the backend stops the agent at once (lease lost)
     deny_paths: list = field(default_factory=list)  # absolute paths the agent may not read or edit (DB, checker folders)
+    web: bool = False             # the agent may search and read the web (tasks that must cite sources, see WEB_TOOLS)
 
 
 @dataclass
@@ -232,6 +233,17 @@ class AgentResult:
     error: str | None = None
     transcript_path: str | None = None
     model: str | None = None
+    unavailable: bool = False     # the agent service could not work (usage limit, login, outage): never a failed try
+    retry_at: float | None = None # unix time when it should work again, when the service says so
+
+
+class Unavailable(Exception):
+    """An agent service could not work (usage limit, not logged in, outage). The task is held, not failed."""
+
+    def __init__(self, reason: str, retry_at: float | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.retry_at = retry_at
 
 
 @runtime_checkable
@@ -261,6 +273,7 @@ MAKER_SCHEMA: dict = {
                 "unit": {"type": "string"},
                 "rung": {"type": "string", "enum": list(RUNGS)},
                 "page": {"type": "string", "enum": list(PAGES), "description": "default 'orders'; must be one of the task's writes"},
+                "checks": {"type": "string", "description": "Key of an earlier estimate this number measures again at a higher rung, e.g. 'pick-plan/mvm_energy_pj'."},
                 "note": {"type": "string"}}}},
         "artifacts": {"type": "array", "items": _STR, "description": "Files under outputs/ to keep on the pages."},
         "library": {"type": "array", "description": "Blocks offered to the library.", "items": {
@@ -275,6 +288,10 @@ MAKER_SCHEMA: dict = {
         "journal": {"type": "array", "description": "Findings that can be rerun.", "items": {
             "type": "object", "additionalProperties": False, "required": ["finding"],
             "properties": {"finding": _STR, "rerun": _STR}}},
+        "seal": {"type": "array", "description": "Files of test items the factory splits by a secret draw into an open and a hidden part.",
+                 "items": {"type": "object", "additionalProperties": False, "required": ["file"],
+                           "properties": {"file": {"type": "string", "description": "a JSON list of items under outputs/"},
+                                          "hidden_share": {"type": "number", "description": "share kept hidden, 0.1 to 0.9 (default 0.5)"}}}},
         "decision_needed": {"description": "Set only when no number can decide between options; the council decides.",
                             "anyOf": [{"type": "null"}, {
                                 "type": "object", "additionalProperties": False, "required": ["question", "options"],
@@ -290,6 +307,10 @@ TESTWRITER_SCHEMA: dict = {
         "open_description": {"type": "string", "description": "What the open part checks, in plain words."},
         "hidden_description": {"type": "string", "description": "What the hidden part checks, without revealing its cases."},
         "requests": MAKER_SCHEMA["properties"]["requests"],
+        "rulers": {"type": "array", "description": "Rulers marked missing that this test needs and you wrote.", "items": {
+            "type": "object", "additionalProperties": False, "required": ["name", "file", "description"],
+            "properties": {"name": _STR, "file": {"type": "string", "description": "path under your folder, e.g. rulers/check_em.py"},
+                           "description": _STR}}},
     },
 }
 
@@ -366,6 +387,7 @@ class Settings:
     dryrun_cost_usd: float = 0.0           # simulated cost of each dry-run agent call (tests use it to reach the cap)
     sandbox: str = "auto"                  # 'auto' | 'required' | 'off': run live agents' Bash in Claude Code's sandbox
     sandbox_domains: list[str] = field(default_factory=list)  # extra network domains a sandboxed agent may reach
+    order_cap_usd: float = 0.0             # AI spend limit of one order; at the limit it parks for a person. 0 = no limit
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -383,6 +405,10 @@ class Settings:
             kw["council"] = [AgentConfig.from_dict(c) for c in kw["council"]]
         return cls(**kw)
 
+    def live(self) -> bool:
+        """True when a real agent (not the dry run) makes or checks: it costs money and runs commands."""
+        return any(a.type != "dryrun" for a in (self.maker, self.checker, *self.council))
+
     def p5_ok(self) -> bool:
         """P5: the checker comes from another model family than the maker."""
         return self.checker.family != self.maker.family
@@ -390,6 +416,7 @@ class Settings:
 
 LIVE_PRESET: dict = {
     "pool_size": 3, "approaches": 1, "cap_usd": 5.0, "foundry": "manual",
+    "autostart": False, "order_cap_usd": 50.0,      # live orders wait for a person to press Start
     "maker": {"type": "claude-code", "model": "opus", "family": "anthropic"},
     "checker": {"type": "claude-code", "model": "sonnet", "family": "anthropic"},
     "council": [{"type": "claude-code", "model": "opus", "family": "anthropic"},
@@ -399,10 +426,16 @@ LIVE_PRESET: dict = {
 
 # Names a maker may give its numbers: no slashes, so a number can never land on a key the engine or checker owns.
 NAME_RE = r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$"
-RESERVED_NAMES = frozenset({"summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools"})
+RESERVED_NAMES = frozenset({"summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools",
+                            "notes", "decision", "sealed"})
 SANDBOX_MODES = ("auto", "required", "off")
 MAX_COUNCILS_PER_RUN = 3   # a task sent to the council this often in one run parks the order for a person
+WEB_TOOLS = frozenset({"search-papers", "cost-model"})   # a task with one of these tools must cite sources: it gets the web
+RULER_OPTIONS = ("keep the ruler", "accept the change")  # the council's choices when a maker wants a ruler changed
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BLUEPRINT_JSON = REPO_ROOT / "parallel" / "src" / "data.json"
 RUNS_DIR = REPO_ROOT / "runs"
+TOOLS_DIR = REPO_ROOT / ".tools"     # programs unpacked without root (bubblewrap, socat); git-ignored
+LAB_DIR = REPO_ROOT / ".lab"         # the Python that agents and tests use (numpy, torch, ...); git-ignored
+MODELS_DIR = REPO_ROOT / "models"    # model weights, one folder per model; git-ignored
