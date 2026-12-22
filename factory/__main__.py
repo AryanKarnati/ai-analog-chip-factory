@@ -193,8 +193,7 @@ def cmd_status(args) -> int:
                 print(f"Waiting for a signature: {w['task']} ({w['label']})")
             else:
                 print(f"Waiting for the foundry: {w['task']}")
-        last_id = store.last_event_id(args.order)
-        events = store.events(args.order, after_id=max(0, last_id - 10), limit=10)
+        events = store.events(args.order, limit=10, newest=True)
         print("Last events:")
         for e in events:
             print("  " + _line({"ts": e.ts, "kind": e.kind, "task_id": e.task_id, "message": e.message}))

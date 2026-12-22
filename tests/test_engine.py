@@ -262,6 +262,41 @@ def test_library_offer_lands_with_the_task_rung(eng):
     assert lib.rung == "spice"
 
 
+def test_a_library_block_keeps_its_files_and_a_changed_file_is_a_move(eng, tmp_path):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    folder = tmp_path / "approach"
+    folder.mkdir()
+    offer = {"library": [{"name": "mvm-block", "description": "A block.", "files": ["cell.sp", "gone.sp", "../f.sqlite"]}]}
+
+    def offer_again(text):
+        (folder / "cell.sp").write_text(text, encoding="utf-8")
+        eng.apply_council(oid, "mvm-circuit", {"choice": "more budget", "reopen": ["mvm-circuit"]})
+        take(eng, oid, "mvm-circuit")
+        post_task(eng, oid, "mvm-circuit", extra=offer, approach_dir=folder)
+        return eng.store.latest(oid, "library", "mvm-block"), eng.state(oid, "mvm-circuit").result_version
+
+    first, v1 = offer_again("* one")
+    (kept,) = first.value["files"]
+    assert kept["name"] == "cell.sp" and (eng.runs_dir / oid / kept["path"]).read_text() == "* one"
+    assert "mvm-circuit listed gone.sp, which is missing or outside its folder. It was skipped." in messages(eng, oid)
+    same, v2 = offer_again("* one")
+    assert (same.version, v2) == (first.version, v1)
+    changed, v3 = offer_again("* two")
+    assert changed.version == first.version + 1 and v3 == v1 + 1
+
+
+def test_a_block_name_cannot_reach_another_tasks_entry(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",), hold=("kv-circuit",))
+    before = eng.store.latest(oid, "library", "lab-kv/x")
+    post_task(eng, oid, "kv-circuit", extra={"library": [
+        {"name": "lab-kv/x", "description": "not mine", "files": []}, {"name": "kv-cell", "description": "mine"}]})
+    assert eng.store.latest(oid, "library", "lab-kv/x").to_dict() == before.to_dict()
+    assert eng.store.latest(oid, "library", "kv-cell").value["files"] == []
+    assert "kv-circuit used a block name that is not allowed: lab-kv/x." in messages(eng, oid)
+
+
 def test_artifacts_are_content_addressed(eng, tmp_path, runs_dir):
     oid = new_order(eng)
     work(eng, oid)
@@ -614,10 +649,9 @@ def test_snapshot_and_order_spec_shapes(eng, bp):
     kinds = {(w["task"], w["kind"]) for w in snap["waiting"]}
     assert kinds == {("sign-tapeout", "sign")}
     assert snap["leases"] == []
-    evs = snap["events"]
-    assert evs and len(evs) <= 200
-    rest = eng.snapshot(oid, after_event=evs[-1]["id"])["events"]
-    assert rest and rest[-1]["id"] == snap["last_event"]
+    evs = snap["events"]                                     # a page that opens late gets the newest, not the first
+    assert len(evs) == 200 and evs[-1]["id"] == snap["last_event"]
+    assert [e["id"] for e in evs] == sorted(e["id"] for e in evs)
     assert eng.snapshot(oid, after_event=snap["last_event"])["events"] == []
 
     spec = eng.order_spec(oid)

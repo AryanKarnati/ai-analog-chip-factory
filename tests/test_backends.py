@@ -169,7 +169,8 @@ def test_dryrun_sleep_scales_with_speed(tmp_path):
 def test_dryrun_lab_adds_offer_and_no_requests(tmp_path):
     backend = DryRunBackend(AgentConfig("dryrun"), _settings(dryrun_request_rate=1.0))
     res = backend.run(_call(tmp_path / "lab", kind="lab"))
-    assert res.data["library"] == [{"name": "trace-ops-block", "description": "Dry-run block"}]
+    assert res.data["library"] == [{"name": "trace-ops-block", "description": "Dry-run block",
+                                    "files": ["outputs/dryrun.json"]}]
     assert res.data["requests"] == []
 
 

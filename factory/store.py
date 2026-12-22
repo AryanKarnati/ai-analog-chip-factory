@@ -450,12 +450,13 @@ class Store:
                  _dump(event.data)))
             return cur.lastrowid
 
-    def events(self, order_id: str, after_id: int = 0, limit: int = 200) -> list[Event]:
+    def events(self, order_id: str, after_id: int = 0, limit: int = 200, newest: bool = False) -> list[Event]:
+        """Events after after_id, oldest first. When there are more than limit: the first ones, or the newest ones."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM events WHERE order_id = ? AND id > ? ORDER BY id LIMIT ?",
+                f"SELECT * FROM events WHERE order_id = ? AND id > ? ORDER BY id {'DESC' if newest else 'ASC'} LIMIT ?",
                 (order_id, after_id, limit)).fetchall()
-            return [_event(r) for r in rows]
+            return [_event(r) for r in (reversed(rows) if newest else rows)]
 
     def last_event_id(self, order_id: str) -> int:
         with self._lock:

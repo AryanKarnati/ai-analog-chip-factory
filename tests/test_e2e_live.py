@@ -71,7 +71,7 @@ def test_a_live_order_runs_to_the_finish_with_a_fake_crew(tmp_path, monkeypatch)
         supervisor.stop()
         pool.stop(timeout=30)
     snap = engine.snapshot(oid, 2 ** 62)
-    trouble = [e.message for e in store.events(oid) if e.kind in ("error", "council", "order", "hold")][-25:]
+    trouble = [e.message for e in store.events(oid, limit=10 ** 6) if e.kind in ("error", "council", "order", "hold")][-25:]
     assert snap["order"]["status"] == "finished", (snap["counts"], snap["order"]["note"], trouble)
 
     calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
@@ -90,8 +90,11 @@ def test_a_live_order_runs_to_the_finish_with_a_fake_crew(tmp_path, monkeypatch)
         assert value["status"] == "ready", name
         if value.get("written_for"):
             assert name in engine.task_def(oid, value["written_for"]).tools
+    # a task that reads the library finds every block's files, also blocks from tasks it does not depend on
+    found = {c["task"]: c["blocks"] for c in calls if c["blocks"]}
+    assert all(all(b) for b in found.values()) and len(found) >= 5
     # the waits counted no try, and the order went on by itself
-    held = [e for e in store.events(oid) if e.kind == "hold"]
+    held = [e for e in store.events(oid, limit=10 ** 6) if e.kind == "hold"]
     assert held and not list(away.iterdir())
     limits = [a for a in store.attempts(oid) if a.outcome == "expired"]
     assert len(limits) >= 4

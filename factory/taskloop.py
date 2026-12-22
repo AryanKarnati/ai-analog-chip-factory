@@ -37,6 +37,7 @@ from factory.contracts import (
     Step,
     TaskDef,
     Unavailable,
+    schema_problem,
 )
 from factory.council import Council
 from factory.engine import LeaseLost, byte_forms, sealed_texts
@@ -170,27 +171,9 @@ def _head(path: Path | None) -> str:
 
 
 def _answer_problem(answer) -> str | None:
-    """Why a maker's answer cannot be tested or posted, in plain words. None when it is well formed (§5.4)."""
-    if not isinstance(answer, dict):
-        return "the answer is not an object"
-    numbers = answer.get("numbers") or []
-    if not isinstance(numbers, list):
-        return "numbers must be a list"
-    for i, number in enumerate(numbers, 1):
-        if not isinstance(number, dict):
-            return f"number {i} is not an object"
-        name = number.get("name")
-        if not isinstance(name, str):
-            return f"number {i} has no name"
-        if "value" not in number:
-            return f"number {name!r} has no value"
-        page = number.get("page")
-        if page is not None and not isinstance(page, str):
-            return f"number {name!r} has a page that is not text"
-    artifacts = answer.get("artifacts") or []
-    if not isinstance(artifacts, list) or not all(isinstance(a, str) for a in artifacts):
-        return "artifacts must be a list of file names"
-    return None
+    """Why a maker's answer cannot be tested or posted, in plain words. None when it is well formed (§5.4). A part
+    that is left out counts as empty."""
+    return schema_problem(answer, {**MAKER_SCHEMA, "required": []})
 
 
 def _tool_names(transcript: Path) -> list[str]:
@@ -1444,11 +1427,23 @@ def _write_inputs(inputs: Path, order: dict, info: dict, order_dir: Path, *, tri
     for dep, version in info["versions"].items():
         _dump(inputs / f"{dep}.json",
               _dep_doc(dep, version, entries, inputs, order_dir, (tripwires or {}).get(dep, [])))
-    _dump(inputs / "library.json", {e.key: e.value for e in entries if e.page == "library"})
+    _dump(inputs / "library.json", _library_doc(entries, inputs, order_dir))
     _dump(inputs / "requests.json", {e.key: e.value for e in entries if e.page == "requests"})
     _dump(inputs / "journal.json", {e.key: e.value for e in entries if e.page == "journal"})
     if gaps:
         _dump(inputs / "rung_gaps.json", gaps)
+
+
+def _library_doc(entries, inputs: Path, order_dir: Path) -> dict:
+    """The library page, with each block's files copied to inputs/library/<block>/ (§5.5 X)."""
+    doc = {}
+    for e in entries:
+        if e.page != "library" or e.key.endswith("/artifacts"):      # a task's own files go to its dependents
+            continue
+        doc[e.key] = e.value
+        if "/" not in e.key and isinstance(e.value, dict):
+            doc[e.key] = {**e.value, "files": _copy_artifacts(e.value, f"library/{e.key}", inputs, order_dir)}
+    return doc
 
 
 def _dep_doc(dep: str, version: int, entries, inputs: Path, order_dir: Path, tripwires: list) -> dict:
@@ -1475,8 +1470,8 @@ def _dep_doc(dep: str, version: int, entries, inputs: Path, order_dir: Path, tri
 
 
 def _copy_artifacts(value, dep: str, inputs: Path, order_dir: Path) -> list[str]:
-    """Copy a dependency's artifact files read-only into inputs/<dep>/, each under its listed path (§5.5 M).
-    Returns their paths under inputs/."""
+    """Copy the files of an entry read-only into inputs/<dep>/, each under its listed path (§5.5 M). Returns their
+    paths, which start with inputs/."""
     if not isinstance(value, dict):
         return []
     dest_dir = inputs / dep

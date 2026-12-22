@@ -7,7 +7,7 @@ the checker writes tests and missing rulers, the maker writes files, missing mak
 council what the task's council rule says, and gets some first tries wrong.
 
 Environment (all optional):
-  FAKE_CREW_LOG       a JSON line {"role", "task", "wrong"} per call
+  FAKE_CREW_LOG       a JSON line {"role", "task", "wrong", "rerun", "blocks": [is each library file there?]} per call
   FAKE_CREW_FORBIDDEN a file no test may be able to read (the factory's database)
   FAKE_CREW_AWAY      a folder: each call that finds a file in it deletes one and answers "usage limit reached"
 """
@@ -95,7 +95,10 @@ def answer(prompt, task, role):
         for snake in re.findall(r"build it as outputs/(\w+)\.py", prompt):
             write(f"outputs/{snake}.py", "print('{}')\n")
             tools.append({"name": snake.replace("_", "-"), "file": f"outputs/{snake}.py", "description": "A made-up tool."})
-        out = {"summary": f"{task} is made.", "numbers": numbers, "artifacts": ["outputs/work.txt"], "library": [],
+        may_write = re.search(r"PAGES YOU MAY WRITE: ([\w, ]+)\.", prompt).group(1).split(", ")
+        blocks = [{"name": f"{task}-block", "description": "A made-up block.", "files": ["outputs/work.txt"]}]
+        out = {"summary": f"{task} is made.", "numbers": numbers, "artifacts": ["outputs/work.txt"],
+               "library": blocks if "library" in may_write else [],
                "requests": [], "tools": tools, "journal": [], "decision_needed": None}
         if "This task seals test items." in prompt:
             write("outputs/items.json", json.dumps([f"A made-up test prompt, number {i:03d}." for i in range(30)]))
@@ -132,9 +135,13 @@ def main():
     found = re.search(r"^Task: ([\w.-]+)", prompt, re.M)
     task = found.group(1) if found else ""
     data, wrong = answer(prompt, task, role)
+    shelf = Path("inputs/library.json")
+    blocks = [Path(f).is_file() for b in json.loads(shelf.read_text()).values() if isinstance(b, dict)
+              for f in b.get("files", [])] if role == "maker" and shelf.exists() else []
     if os.environ.get("FAKE_CREW_LOG"):
         with open(os.environ["FAKE_CREW_LOG"], "a", encoding="utf-8") as f:
-            f.write(json.dumps({"role": role, "task": task, "wrong": bool(wrong), "rerun": "RERUN:" in prompt}) + "\n")
+            f.write(json.dumps({"role": role, "task": task, "wrong": bool(wrong), "rerun": "RERUN:" in prompt,
+                                "blocks": blocks}) + "\n")
     emit({"type": "result", "subtype": "success", "is_error": False, "result": "done", "total_cost_usd": 0.001,
           "structured_output": data, "modelUsage": {"fake": {}}})
     return 0

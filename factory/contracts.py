@@ -270,6 +270,40 @@ class AgentBackend(Protocol):
 
 _STR = {"type": "string"}
 _NUM_OR_ANY = {}  # a number's value may be a number, string, list or object
+_JSON_TYPES = {"object": (dict, "an object"), "array": (list, "a list"), "string": (str, "text"),
+               "number": ((int, float), "a number"), "boolean": (bool, "true or false"), "null": (type(None), "null")}
+
+
+def schema_problem(value: Any, schema: dict, where: str = "") -> str | None:
+    """Why value does not fit one of the schemas below, in plain words, or None. Claude Code enforces a schema, another
+    vendor's CLI may not. An extra key is ignored, and an optional key set to null counts as left out."""
+    name = where or "the answer"
+    if "anyOf" in schema:
+        problems = [schema_problem(value, option, where) for option in schema["anyOf"]]
+        return None if None in problems else problems[-1]
+    if "type" in schema:
+        types, word = _JSON_TYPES[schema["type"]]
+        if not isinstance(value, types) or (schema["type"] == "number" and isinstance(value, bool)):
+            return f"{name} must be {word}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"{name} must be one of: {', '.join(schema['enum'])}"
+    if isinstance(value, dict):
+        required = schema.get("required") or ()
+        for key in required:
+            if key not in value:
+                return f"{name} has no {key}"
+        for key, part in (schema.get("properties") or {}).items():
+            if value.get(key) is not None or key in required:
+                problem = schema_problem(value[key], part, f"{where}.{key}" if where else key)
+                if problem:
+                    return problem
+    if isinstance(value, list) and "items" in schema:
+        for i, item in enumerate(value, 1):
+            problem = schema_problem(item, schema["items"], f"{name}[{i}]")
+            if problem:
+                return problem
+    return None
+
 
 MAKER_SCHEMA: dict = {
     "type": "object",
@@ -290,7 +324,8 @@ MAKER_SCHEMA: dict = {
         "artifacts": {"type": "array", "items": _STR, "description": "Files under outputs/ to keep on the pages."},
         "library": {"type": "array", "description": "Blocks offered to the library.", "items": {
             "type": "object", "additionalProperties": False, "required": ["name", "description"],
-            "properties": {"name": _STR, "description": _STR, "files": {"type": "array", "items": _STR}}}},
+            "properties": {"name": {"type": "string", "description": "letters, digits, _ . - only"}, "description": _STR,
+                           "files": {"type": "array", "items": _STR, "description": "the block's files under outputs/"}}}},
         "requests": {"type": "array", "description": "What the factory is missing: each becomes a lab task.", "items": {
             "type": "object", "additionalProperties": False, "required": ["kind", "title", "detail"],
             "properties": {"kind": {"type": "string", "enum": ["block", "tool", "answer", "test"]}, "title": _STR, "detail": _STR}}},

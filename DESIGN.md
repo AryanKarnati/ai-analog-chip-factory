@@ -86,7 +86,7 @@ create a new version; the same number re-proven at a higher rung **does** (the r
 |---|---|---|---|
 | orders | `order/form` (the person's order form); `<task>/<number name>`; `<task>/artifacts`; `<task>/signature`; `<task>/summary` | that task only (or person/factory) | A task writes only keys under its own id, and only to pages in its `writes` list |
 | tests | `<task>/open`, `<task>/hidden` (hidden=True), `<task>/case/<n>`; plus numbers a task posts with `page:"tests"` | checker (open/hidden), engine (cases) | Makers never receive hidden entries; the API redacts them |
-| library | `<block name>` → `{description, files, task, rung}` | a task that passes its test and lists `library` offers | The rung is the posting task's rung, never higher |
+| library | `<block name>` → `{description, files: [{name, path, sha256, bytes}], task, rung}` | a task that passes its test and lists `library` offers | The rung is the posting task's rung, never higher |
 | requests | `Q-<nn>` → `{kind, title, detail, from_task, status, lab_task}` | engine (from a maker's `requests`) | Each becomes a lab task; none goes to a person |
 | journal | `<task>/<sha1(text)[:10]>` → `{text, kind, count, try}` | engine | Same text → same key: duplicates merge (count += 1) |
 | tools | `<tool name>` → `{description, ruler, builders, status, path, sha256}` | factory (seed), tasks allowed by §7.2 | A ruler changes only through its builders or a council vote |
@@ -366,7 +366,7 @@ approach-<a>/
   TASK.md            the prompt (also passed to the agent)
   inputs/            order.json, <dep>.json for every dep ({"task","result_version","numbers":{name:{value,unit,rung,note}},
                      "summary","artifacts":[paths under inputs/<dep>/]}), inputs/<dep>/<files> (read-only copies),
-                     library.json, requests.json, journal.json
+                     library.json, library/<block>/<files> (§5.5 X), requests.json, journal.json
   tools/             current tool scripts + tools.json ({name: {description, ruler, status, path}})
   tests/open/        the open part of the test (read-only)
   cases/             cases.json: every case that broke an earlier try (each is also an open test)
@@ -378,9 +378,9 @@ approach-<a>/
 `run_tests(parts: list[tuple[str, dict[str,str]]], approach_dir: Path, answer: dict, timeout_s: float) -> TestOutcome`
 where each part is `(part_name, {filename: text})`, part_name in `open`, `case`, `hidden`. For each part, copy
 `outputs/`, `inputs/` and `tools/` of the approach into a fresh temp folder, write `result.json` (= answer) and the
-part's files, run every `test_*.py` (sorted) with `sys.executable`, `cwd` = the temp folder, env
-`FACTORY_OUTPUTS`, `FACTORY_INPUTS`, `FACTORY_TOOLS`, `FACTORY_RESULT`, timeout. Pass = exit code 0 **and** (if the
-last stdout line is a JSON object with "pass") that value is true. Metrics = merged "metrics" objects. Case = the
+part's files, run every `test_*.py` (sorted) with `sys.executable` through `made.py` (§5.5 Y), `cwd` = the temp folder,
+env `FACTORY_OUTPUTS`, `FACTORY_INPUTS`, `FACTORY_TOOLS`, `FACTORY_RESULT`, timeout. Pass = exit code 0 **and** the last
+stdout line is a JSON object whose "pass" is true. Metrics = merged "metrics" objects. Case = the
 first failing file's "case", or its last 20 output lines. Before running, `ToolRegistry.verify_rulers(tools_dir)`
 must return [] (a ruler changed → the test fails with case "A ruler was changed: …").
 Hidden parts run in a temp folder that is deleted afterwards and are never copied into an approach folder.
@@ -585,7 +585,9 @@ The hidden part is stored as the hidden tests entry `<task>/sealed/<file stem>` 
 "count"}`. The whole items file is refused as an artifact (it would give the hidden part away), with an error event.
 A rerun that seals the same items keeps the same split. `engine.sealed_items(order_id) -> [{"task","name","items"}]`.
 Checkers of tasks that read the tests page get the hidden items under `sealed/<task>-<name>.json` in their folder, and
-hidden tests find them in `$FACTORY_SEALED` when they run. Makers never get them, and the API never shows them.
+hidden tests find them in `$FACTORY_SEALED` when they run. Makers never get them, and the API never shows them. The
+answer of the task that seals may not carry a hidden item either: when a number, a note, the summary or a journal finding
+holds one, the post is refused.
 
 **I. A test must be able to fail.** Before a test is stored, `testrun.check_tests(...)` runs it on an empty result
 (no numbers, no outputs) with the lab Python. Problems: a syntax error; a package that is not installed; every file
@@ -621,8 +623,9 @@ tool, answer or test request has no needs, so its lab task is ready at once (P2:
 
 **P. Signatures cover files.** A signature also records `"files": [{"task", "name", "sha256"}]` for every need's
 artifacts. `engine.covers(order_id, task_id) -> [{"task", "name", "version", "summary", "numbers", "files"}]` is what
-the sign dialog shows. A signer's name is required. The bundle checks every file against the signed checksum; a
-mismatch is a rejection with that report.
+the sign dialog shows. A signer's name is required. The dialog sends back the versions it showed (`covers: {task:
+version}`), and when a need was posted again in the meantime the signature is refused: nobody signs what they have not
+seen. The bundle checks every file against the signed checksum; a mismatch is a rejection with that report.
 
 **Q. Only this computer, only this page.** The server has no login. It answers only when the Host header names this
 computer (or a name given with `serve --host/--allow-host`), and it refuses a POST, PUT or DELETE that another web
@@ -630,11 +633,14 @@ site sends (Origin or Sec-Fetch-Site from elsewhere). Otherwise any page open in
 live order or sign one. No other site may show the dashboard in a frame.
 
 **R. Tests run in the sandbox too.** A test runs code that agents wrote: the maker's files and the checker's tests. In a
-live order with the sandbox, every test, check and ruler self-test starts under bubblewrap (`machine.jail`): the disk is
-read-only, the person's private files and the whole runs folder are hidden, `/tmp` is empty, there is no network, and
-only the test's own folder can be written. Its environment (`machine.test_env`) carries no secret-looking variable and
-no login of the agents. Every test, also outside the sandbox, reads the factory's own `inputs/` and `tools/`, never the
-maker's copies: a maker that edits a limit in its folder changes nothing. The sandbox shows them read-only. Checked on 2026-12-21: torch, ngspice and KLayout work inside it, and starting it takes 20 ms.
+live order with the sandbox, every test, check and ruler self-test starts under bubblewrap (`machine.jail`). What it sees
+is an allow-list. The home folders, other drives and `/run` are hidden: on WSL, `/mnt` and `/run` let a program start
+Windows programs, outside every limit. Then only what a test needs is shown again, read-only (`machine.test_needs`): the
+lab Python, the unpacked tools, the programs, the process kits and the order's model. The system's own folders are
+read-only, `/tmp` is empty, there is no network, and only the test's own folder can be written. Its environment
+(`machine.test_env`) is an allow-list of names too. Every test, also outside the sandbox, reads the factory's own
+`inputs/` and `tools/`, never the maker's copies: a maker that edits a limit in its folder changes nothing. Checked on
+2026-12-21: torch, ngspice and KLayout work inside it, and starting it takes 20 ms.
 
 **S. Agents know their limits.** The maker's and the checker's prompts say how many minutes and dollars the call has, and
 that an unfinished answer is lost when they run out.
@@ -669,7 +675,31 @@ is deciding, or the foundry step (only a rejection or a new signature does that)
 **W. The checker keeps its test.** When a test must change (a moved input, a new case, a decision, a problem), the checker
 starts with the earlier test in `tests/open/` and `tests/hidden/`, and with its canary. The prompt says to keep every part
 that is still right. So the work is always judged by the same ruler, and an update costs less than a new test. A checker
-that stopped before the end is a problem, even though its folder holds an earlier test.
+that stopped before the end is a problem, even though its folder holds an earlier test. So is one that got a new
+decision or a new reason to reopen and left every file as it was, unless it says in `unchanged_because` why its test
+already covers that. An open file that holds the canary or a sealed item is a problem too: makers read it.
+
+**X. A library block brings its files.** A block offered to the library lists its files (paths under `outputs/`). They are
+kept, hashed and compared like artifacts, so a changed file is a move (C) and a file with sealed items is refused (H).
+Every task that reads the library page finds them in `inputs/library/<block>/`, and their paths in `library.json`. A block
+name follows the rule for number names (§5.4): with a slash it could overwrite another task's entry.
+
+**Y. What a maker made never runs inside the test (P5).** A test that loads the maker's code into itself hands that code
+the hidden test and the verdict: it can print the test as its failing case, which the next maker then reads, or end the
+process with a false pass. So the factory puts `made.py` beside every test, and that is the only way a test runs what was
+made: `made.run(["python", "outputs/plan.py"])`, `made.call("outputs/plan.py", "settle", 3.0)`, or `made.calls(...)` for
+many calls in one process. The same goes for a program or a ruler that reads a maker's netlist or layout: a netlist can
+run commands. Each run is a process of its own. In the sandbox it gets a second, narrower one (`machine.inner_jail`)
+that shows `outputs/` (a copy), `inputs/`, `tools/` and `result.json`, but no test, no sealed item and no process of the
+test. It costs 10 ms.
+- `made.py` also starts the tests. It stops a test that loads code from `outputs/` or a maker's tool from `tools/` (a
+  Python audit hook), and `check_tests` reports such a test to its checker before any maker starts.
+- A pass needs the test's own last line with `"pass": true`. Exit code 0 alone is not a pass.
+- A hidden test's case reaches the makers, because a case that broke a try becomes a test. It is at most 300
+  characters. If it holds a line of a hidden file, the canary or a sealed item, the makers read only "Hidden test: <file>
+  failed."
+- `python tests/open/made.py` runs the open tests in a maker's own folder, on its `outputs/` and the draft of its answer
+  in `result.json`. So a maker can check itself before it answers.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -808,7 +838,7 @@ POST /api/orders                          order form → {"id"}
 GET  /api/orders/{oid}                    order + counts + spent + settings
 POST /api/orders/{oid}/{start|pause|resume}
 GET  /api/orders/{oid}/spec               engine.order_spec
-GET  /api/orders/{oid}/snapshot?after=N   engine.snapshot
+GET  /api/orders/{oid}/snapshot?after=N   engine.snapshot (events: the newest 200 after N)
 GET  /api/orders/{oid}/tasks              [{def, state}]
 GET  /api/orders/{oid}/tasks/{tid}        {def, state, attempts, entries (authored, latest), tests (hidden redacted),
                                            journal, council, inputs (provenance of the last post)}

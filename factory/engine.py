@@ -176,7 +176,7 @@ class Engine:
 
     @staticmethod
     def _name_error(name: str) -> str | None:
-        """Why a number name is refused, or None if it may be used (DESIGN §5.4)."""
+        """Why a number's or a library block's name is refused, or None if it may be used (DESIGN §5.4, §5.5 X)."""
         if name in RESERVED_NAMES:
             return "the factory keeps for itself"
         if not re.fullmatch(NAME_RE, name):
@@ -915,7 +915,10 @@ class Engine:
             seals = "seal-tests" in d.tools
             if seals:                        # first: a list that cannot be sealed stops the post before any copy
                 out = self._stash_seals(order_id, d, answer, approach_dir)
-            for name in answer.get("artifacts") or []:
+            names = list(answer.get("artifacts") or [])
+            if "library" in d.writes:
+                names += [f for block in answer.get("library") or [] for f in block.get("files") or []]
+            for name in names:
                 if ("artifact", name) not in out:
                     src = self._inside(approach_dir, name)
                     out[("artifact", name)] = self._stash(order_id, d.id, src) if src is not None else None
@@ -1096,13 +1099,25 @@ class Engine:
                 self.store.put_entry(order_id, home, f"{tid}/notes", notes, author=tid,
                                      attempt_id=attempt_id, inputs=prov)
         seal_answers = answer.get("seal") or []
-        arts = list(answer.get("artifacts") or [])
+        arts = list(dict.fromkeys(answer.get("artifacts") or []))
         sealed_files = {Path(str(s.get("file", ""))) for s in seal_answers}
-        for name in list(arts):
-            if Path(name) in sealed_files or stashed.get(("artifact", name)) == SEALED_COPY:
-                arts.remove(name)
-                self._log(order_id, "error",
-                          f"{tid} listed {name}, which holds sealed items. It was not kept.", task_id=tid)
+
+        def kept(names: list[str]) -> list[dict]:
+            """The copies of these files, as a page value lists them. A file that was not kept is left out and logged."""
+            files = []
+            for name in names:
+                info = stashed.get(("artifact", name))
+                if Path(name) in sealed_files or info == SEALED_COPY:
+                    self._log(order_id, "error",
+                              f"{tid} listed {name}, which holds sealed items. It was not kept.", task_id=tid)
+                elif info is None:
+                    self._log(order_id, "error",
+                              f"{tid} listed {name}, which is missing or outside its folder. It was skipped.",
+                              task_id=tid)
+                else:
+                    files.append({"name": name, "path": info[0], "sha256": info[1], "bytes": info[2]})
+            return files
+
         for seal in seal_answers:
             file = str(seal.get("file", ""))
             info = stashed.get(("seal", file))
@@ -1119,16 +1134,7 @@ class Engine:
         if arts and home is None:
             self._log(order_id, "error", f"{tid} writes no page, so its files were not kept.", task_id=tid)
         elif arts:
-            files = []
-            for name in arts:
-                info = stashed.get(("artifact", name))
-                if info is None:
-                    self._log(order_id, "error",
-                              f"{tid} listed {name}, which is missing or outside its folder. It was skipped.",
-                              task_id=tid)
-                    continue
-                rel, sha, size = info
-                files.append({"name": name, "path": rel, "sha256": sha, "bytes": size})
+            files = kept(arts)
             if files:
                 _, wrote = self.store.put_entry(order_id, home, f"{tid}/artifacts", {"files": files},
                                                 author=tid, attempt_id=attempt_id, inputs=prov)
@@ -1137,7 +1143,11 @@ class Engine:
             if "library" not in writes:
                 self._refuse_page(order_id, tid, "library")
                 continue
-            value = {"description": lib.get("description", ""), "files": lib.get("files") or [],
+            why = self._name_error(lib["name"])      # a name with a slash would be another task's entry
+            if why is not None:
+                self._log(order_id, "error", f"{tid} used a block name {why}: {lib['name']}.", task_id=tid)
+                continue
+            value = {"description": lib.get("description", ""), "files": kept(lib.get("files") or []),
                      "task": tid, "rung": d.rung}
             _, wrote = self.store.put_entry(order_id, "library", lib["name"], value, author=tid, rung=d.rung,
                                             attempt_id=attempt_id, inputs=prov)
@@ -1697,7 +1707,7 @@ class Engine:
             leases = [{"loop": st.lease, "task": tid, "step": st.step.value, "progress": st.progress,
                        "since": st.updated_at}
                       for tid, st in states.items() if st.status is Status.ACTIVE and st.lease]
-            events = [asdict(e) for e in self.store.events(order_id, after_id=after_event, limit=200)]
+            events = [asdict(e) for e in self.store.events(order_id, after_id=after_event, limit=200, newest=True)]
             return {
                 "order": {"id": order["id"], "name": order["name"], "status": order["status"],
                           "note": order["note"], "created_at": order["created_at"],

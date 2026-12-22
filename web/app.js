@@ -157,6 +157,23 @@
     const s = String(v);
     return s.length > 140 ? s.slice(0, 140) + '…' : s;
   }
+  // One entry of a page in plain words. Entries come in a few shapes (DESIGN 3.1); any other object reads as "key: value".
+  function plain(e) {
+    const v = e.value, cut = s => (s.length > 220 ? s.slice(0, 220) + '…' : s);
+    if (e.hidden || (v && v.sealed)) return 'sealed';
+    if (v == null || typeof v !== 'object' || Array.isArray(v)) return preview(v) + (e.unit ? ' ' + e.unit : '');
+    if (v.case) return cut(v.from ? `The foundry's report: ${v.case}` : `A case that broke try ${v.try || '?'}: ${v.case}`);
+    if (v.text) return cut(v.text + (v.count > 1 ? ` (seen ${v.count} times)` : ''));
+    if (v.question) return cut(`${v.question} The council chose: ${v.choice || 'nothing'}.`);
+    if (v.measured && v.estimate) {
+      const n = x => `${x.key} = ${preview(x.value)}${x.unit ? ' ' + x.unit : ''}`;
+      return `${n(v.estimate)} (${v.from}) was measured again as ${n(v.measured)} (${v.to}): off by ${pct(v.off)}`;
+    }
+    if (v.description) return cut(v.description);
+    return cut(Object.keys(v).filter(k => v[k] != null && v[k] !== '' && !(Array.isArray(v[k]) && !v[k].length))
+      .map(k => `${k.replace(/_/g, ' ')}: ${Array.isArray(v[k]) && v[k].every(x => typeof x !== 'object') ? v[k].join(', ') : preview(v[k])}`)
+      .join(' · '));
+  }
   function stageOf(id) { return (ST.spec.stages || []).find(s => s.id === id); }
   function snapTask(id) {
     if (ST.snap && ST.snap.tasks && ST.snap.tasks[id]) return ST.snap.tasks[id];
@@ -172,7 +189,12 @@
     return { name, arg: parts.slice(1).join('/') };
   }
   function highlightNav(name) {
-    $$('[data-nav]').forEach(a => { if (a.dataset.nav === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+    $$('[data-nav]').forEach(a => {
+      if (a.dataset.nav !== name) { a.removeAttribute('aria-current'); return; }
+      a.setAttribute('aria-current', 'page');
+      const nav = a.parentElement, left = a.offsetLeft - nav.offsetLeft;     // a narrow screen scrolls the tabs sideways
+      if (left < nav.scrollLeft || left + a.offsetWidth > nav.scrollLeft + nav.clientWidth) nav.scrollLeft = left - 12;
+    });
   }
 
   function onRoute() {
@@ -220,22 +242,18 @@
     sp.textContent = os === 'running' ? 'Pause' : (os === 'finished' ? 'Finished' : 'Start');
     sp.disabled = !ST.order || os === 'finished';
     sp.title = os === 'running' ? 'Pause: loops stop taking new tasks. Work in progress is kept.' : 'Start: loops take ready tasks from the top of the list.';
-    const s = ST.settings;   // the badges show the settings the factory will use next (Settings tab)
+    // The badges are about the order on screen: a live order must never read "Dry run". With no order, about the next one.
+    const s = (ST.order && ST.order.settings) || ST.settings;
     const mb = $('#mode-badge');
-    if (s) {
-      const t = s.maker ? s.maker.type : 'dryrun';
-      mb.hidden = false;
-      mb.textContent = t === 'dryrun' ? 'Dry run' : (t === 'claude-code' ? 'Live: Claude Code' : 'Live: ' + t);
-      mb.title = t === 'dryrun'
-        ? 'Dry run: the agents are simulated. No model is called.'
-        : 'Live: a model does the work through the local Claude Code CLI.';
-    }
+    mb.hidden = !s;
+    mb.textContent = modeText(s);
+    mb.title = liveAgents(s).length ? 'Live: real AI agents work on this order. They cost money and run commands on this computer.'
+      : 'Dry run: the agents are simulated. No model is called.';
     const sb = $('#sandbox-badge');
-    sb.hidden = !sandboxWarning();
+    sb.hidden = !sandboxWarning(s);
     sb.title = SANDBOX_TEXT;
     const p5 = $('#p5-badge');
-    const p5Bad = (!!s && s.p5_ok === false) || !!(ST.order && ST.order.settings && ST.order.settings.p5_ok === false);
-    p5.hidden = !p5Bad;
+    p5.hidden = !(s && s.p5_ok === false);
     const rule = (ST.bp.rules || []).find(r => r.id === 'P5');
     p5.title = rule ? rule.text : 'The checker must come from another model family than the maker.';
     const wait = snap && snap.waiting ? snap.waiting.length : 0;
@@ -243,12 +261,19 @@
     $('#needs-you').textContent = wait === 1 ? 'Needs you (1)' : 'Needs you (' + wait + ')';
     $('#needs-you').title = 'A person must sign or answer before the order can go on.';
   }
-  // True when a live maker runs without the sandbox: the setting is "off", or bubblewrap/socat are missing.
-  // If the server does not send the sandbox block yet, there is no warning.
-  function sandboxWarning() {
-    const s = ST.settings, sb = ST.health && ST.health.sandbox;
-    if (!s || !s.maker || s.maker.type === 'dryrun' || !sb) return false;
-    return s.sandbox === 'off' || !sb.available;
+  // The kinds of real agents these settings use. One is enough to make an order live.
+  function liveAgents(s) {
+    const all = s ? [s.maker, s.checker].concat(s.council || []) : [];
+    return Array.from(new Set(all.map(a => (a && a.type) || 'dryrun').filter(t => t !== 'dryrun')));
+  }
+  function modeText(s) {
+    const live = liveAgents(s).map(t => ({ 'claude-code': 'Claude Code', command: 'another CLI' }[t] || t));
+    return live.length ? 'Live: ' + live.join(' + ') : 'Dry run';
+  }
+  // True when live agents run without the sandbox: the setting is "off", or bubblewrap/socat are missing.
+  function sandboxWarning(s) {
+    const sb = ST.health && ST.health.sandbox;
+    return !!sb && liveAgents(s).length > 0 && (s.sandbox === 'off' || !sb.available);
   }
   const STATUS_ORDER_LIST = () => ['done', 'active', 'ready', 'blocked', 'person'];
 
@@ -413,7 +438,7 @@
             <section class="d-card" aria-labelledby="h-loops"><h2 class="d-label" id="h-loops">The loops</h2><div id="ov-loops"></div></section>
           </div>
           <div class="d-stack">
-            <section class="d-card" id="ov-people-card" aria-labelledby="h-people"><h2 class="d-label" id="h-people">Needs a person</h2><div id="ov-people"></div></section>
+            <section class="d-card" id="ov-people-card" aria-labelledby="h-people"><h2 class="d-label" id="h-people">Needs a person</h2><div class="d-people" id="ov-people"></div></section>
             <section class="d-card" aria-labelledby="h-events"><h2 class="d-label" id="h-events">Latest events</h2><div id="ov-events"></div></section>
           </div>
         </div>
@@ -527,7 +552,8 @@
   function reopenedHTML(list) {
     return (list || []).map(r => `<p class="d-notice-inline">${r.ruler
       ? `The council changed the ruler ${esc(r.ruler)}, so this result is tested again.`
-      : `Reopened while ${esc(r.by)} was decided: ${esc([r.question, r.choice, r.argument].filter(Boolean).join(' '))}`}</p>`).join('');
+      : `<b>Reopened by ${esc(r.by)}.</b> ${esc([r.question, r.choice ? `The council chose: ${r.choice}` : '', r.argument].filter(Boolean)
+          .map(x => /[.!?]$/.test(x) ? x : x + '.').join(' '))}`}</p>`).join('');
   }
 
   function peopleHTML() {
@@ -730,15 +756,27 @@
 
   function isArtifacts(e) { return e.key === 'artifacts' || /(^|\/)artifacts$/.test(e.key); }
 
-  // An artifact is a file under the order's pages folder; the files route takes the path without "pages/".
-  function artifactLinks(oid, value) {
-    const items = Array.isArray(value) ? value : [];
-    return items.map(x => {
-      const path = String(typeof x === 'string' ? x : (x && x.path) || '');
-      const name = typeof x === 'string' ? x : ((x && x.name) || path);
-      const rel = path.replace(/^pages\//, '').split('/').map(enc).join('/');
-      return path ? `<li><a href="/api/orders/${enc(oid)}/files/${rel}" download>${esc(name)}</a></li>` : '';
+  // The files of an entry: {files: [{name, path, bytes, sha256}]}. A file with a path is posted and can be opened.
+  function filesOf(value) {
+    const list = value && !value.sealed && Array.isArray(value.files) ? value.files : [];
+    return list.filter(f => f && typeof f === 'object' && f.path);
+  }
+  function sizeText(n) { return n < 1000 ? n + ' bytes' : n < 1e6 ? (n / 1000).toFixed(1) + ' kB' : (n / 1e6).toFixed(1) + ' MB'; }
+
+  // Posted files lie under the order's pages folder; the files route takes the path without "pages/".
+  function fileLinks(oid, value) {
+    return filesOf(value).map(f => {
+      const rel = String(f.path).replace(/^pages\//, '').split('/').map(enc).join('/');
+      return `<li><a href="/api/orders/${enc(oid)}/files/${rel}" download>${esc(f.name || f.path)}</a>${
+        f.bytes == null ? '' : ` <span class="d-muted">${esc(sizeText(f.bytes))}</span>`}</li>`;
     }).join('');
+  }
+
+  // What an agent did, line by line. A checker's log stays sealed: it holds the hidden test. A recheck and the foundry have no agent.
+  function attemptLog(a, id) {
+    if (a.role === 'checker') return '<span class="d-sealed" title="The checker\'s log holds the hidden test.">sealed</span>';
+    if (a.role === 'recheck' || a.role === 'foundry') return '';
+    return `<button class="btn" type="button" data-act="transcript" data-aid="${esc(a.id)}" data-tid="${esc(id)}" title="The last lines of what this agent did">Log</button>`;
   }
 
   function renderDrawer(id, d) {
@@ -760,15 +798,17 @@
     const attempts = (d.attempts || []).length
       ? `<table class="d-table d-att"><thead><tr><th scope="col">Try</th><th scope="col">Role</th><th scope="col">Result</th><th scope="col">Cost</th><th scope="col">What happened</th><th scope="col"><span class="sr-only">Transcript</span></th></tr></thead><tbody>${
         d.attempts.map(a => `<tr><td class="num d-nw">${esc(a.try_n)}</td><td>${esc(ROLE_NAME[a.role] || a.role)}</td><td class="d-nw">${esc(a.outcome)}</td><td class="num d-nw">${money(a.cost_usd)}</td><td class="d-sum">${esc(a.summary)}</td>
-          <td class="d-nw">${a.role === 'recheck' ? '' : `<button class="btn" type="button" data-act="transcript" data-aid="${esc(a.id)}" data-tid="${esc(id)}">Tail</button>`}</td></tr>`).join('')}</tbody></table>`
+          <td class="d-nw">${attemptLog(a, id)}</td></tr>`).join('')}</tbody></table>`
       : '<p class="d-muted">No tries yet.</p>';
 
-    // Notes per number live on the tests page as <task>/notes = {name: note}.
+    // Beside its numbers, a task's page holds <task>/summary, <task>/notes = {number name: note} and <task>/artifacts.
     const tests = d.tests || [];
-    const notes = {};
-    tests.forEach(x => { if (x.key === id + '/notes' && x.value && typeof x.value === 'object') Object.assign(notes, x.value); });
+    const own = name => (d.entries || []).find(e => e.key === id + '/' + name);
+    const notes = (own('notes') || {}).value || {};
+    const summary = (own('summary') || {}).value || '';
     const numName = key => (key.indexOf(id + '/') === 0 ? key.slice(id.length + 1) : key);
-    const numbers = (d.entries || []).filter(e => !isArtifacts(e));
+    const isTest = key => /\/(open|hidden|(case|decision)\/\d+)$/.test(key);
+    const numbers = (d.entries || []).filter(e => !isArtifacts(e) && !isTest(e.key) && ['summary', 'notes'].indexOf(numName(e.key)) < 0);
     const entries = numbers.length
       ? `<ul class="d-list">${numbers.map(e => {
           const note = notes[numName(e.key)] || '';
@@ -776,20 +816,18 @@
           const built = inputs.length
             ? `<details><summary>built on ${inputs.length} ${inputs.length === 1 ? 'entry' : 'entries'}</summary><ul class="d-list">${inputs.map(i => `<li><span class="mono">${esc(i.key)}</span> version ${esc(i.version)}</li>`).join('')}</ul></details>`
             : '';
-          return `<li><span class="mono">${esc(e.key)}</span> ${rungBadge(e.rung)} <span class="d-val">${esc(preview(e.value))}${e.unit ? ' ' + esc(e.unit) : ''}</span>${note ? `<br><span class="d-muted">${esc(note)}</span>` : ''}${built}</li>`;
+          return `<li><span class="mono">${esc(numName(e.key))}</span> ${e.rung ? rungBadge(e.rung) : ''} <span class="d-val">${esc(plain(e))}</span>${note ? `<br><span class="d-muted">${esc(note)}</span>` : ''}${built}</li>`;
         }).join('')}</ul>`
       : '<p class="d-muted">Nothing posted yet.</p>';
-    const artList = (d.entries || []).filter(isArtifacts).map(e => artifactLinks(ST.orderId, e.value)).join('');
+    const artList = (d.entries || []).filter(isArtifacts).map(e => fileLinks(ST.orderId, e.value)).join('');
     const files = artList ? `<ul class="d-list">${artList}</ul>` : '<p class="d-muted">No files yet.</p>';
-    const shownTests = tests.filter(x => !/\/notes$/.test(x.key) && x.key.indexOf('/decision/') < 0);
+    const shownTests = tests.filter(x => isTest(x.key) && x.key.indexOf('/decision/') < 0);
     const testsHTML = shownTests.map(x => {
       const hidden = x.hidden || (x.value && x.value.sealed);
-      const v = x.value || {};
-      const plain = v.description || (v.case ? `A case that broke try ${v.try || '?'}: ${v.case}` : preview(v));
-      const shown = hidden ? '<span class="d-sealed">sealed: the hidden part is never shown to the maker</span>' : esc(plain);
+      const shown = hidden ? '<span class="d-sealed">sealed: the hidden part is never shown to the maker</span>' : esc(plain(x));
       return `<li><span class="mono">${esc(x.key)}</span><br>${shown}</li>`;
     }).join('');
-    const journal = (d.journal || []).map(j => `<li>${esc((j.value && j.value.text) || preview(j.value))}</li>`).join('');
+    const journal = (d.journal || []).map(j => `<li>${esc(plain(j))}</li>`).join('');
     const decisions = tests.filter(x => x.key.indexOf(id + '/decision/') === 0).map(x => {
       const v = x.value || {};
       return `<li>${esc(v.question || 'A decision')} <b>${esc(v.choice || '')}</b>${v.argument ? '<br>' + esc(v.argument) : ''}${v.tripwire ? `<br><span class="d-muted">Tripwire, watch for this: ${esc(v.tripwire)}</span>` : ''}</li>`;
@@ -802,6 +840,7 @@
         <p class="d-muted">${esc(stg ? 'Stage ' + stg.n + ' ' + stg.name : '')} · ${esc(t.lane || '')}</p>
         <h3 class="v-h3">${esc(t.name)}</h3>
         ${lease}${reopenedHTML(s.reopened)}${sign}
+        ${summary ? `<section class="d-card"><h4 class="d-label">What it made</h4><p>${esc(summary)}</p></section>` : ''}
         <p>Spend this run ${esc(money(s.spent_usd))}, in total ${esc(money(s.spent_total_usd))}.</p>
         <section class="d-card"><h4 class="d-label">Loop steps</h4>${strip || '<p class="d-muted">no steps listed</p>'}</section>
         <section class="d-card"><h4 class="d-label">Makes</h4><p>${esc(t.makes || '—')}</p></section>
@@ -888,8 +927,10 @@
   // The tools page: each tool is a ruler (the fixed check, never built by a maker) or a maker tool, and is ready or missing.
   function valueCell(e) {
     if (e.hidden || (e.value && e.value.sealed)) return '<span class="d-sealed">sealed</span>';
+    const files = fileLinks(ST.orderId, e.value);
+    if (files) return `${e.value.description ? `<span class="d-val">${esc(e.value.description)}</span>` : ''}<ul class="d-files">${files}</ul>`;
     // Numbers and summaries also live on the tools page (their keys have a "/"): they are plain values.
-    if (ST.page !== 'tools' || !e.value || String(e.key).indexOf('/') >= 0) return `<span class="d-val">${esc(preview(e.value))}</span>`;
+    if (ST.page !== 'tools' || !e.value || String(e.key).indexOf('/') >= 0) return `<span class="d-val">${esc(plain(e))}</span>`;
     const v = e.value;
     const tag = v.ruler
       ? '<span class="chip" title="A ruler: a fixed check the factory trusts. No maker may change it.">ruler</span>'
@@ -904,7 +945,7 @@
   function renderPageRows() {
     if (!$('#pg-body')) return;
     const q = ST.pageSearch.toLowerCase();
-    const rows = ST.pageEntries.filter(e => !q || String(e.key).toLowerCase().indexOf(q) >= 0 || preview(e.value).toLowerCase().indexOf(q) >= 0);
+    const rows = ST.pageEntries.filter(e => !q || (e.key + ' ' + plain(e)).toLowerCase().indexOf(q) >= 0);
     put('#pg-count', `${rows.length} of ${ST.pageEntries.length} entries`);
     put('#pg-body', rows.map(e => `<tr>
       <td class="mono"><button class="btn" type="button" data-act="history" data-key="${esc(e.key)}" title="Show every version of this entry">${esc(e.key)}</button></td>
@@ -912,7 +953,7 @@
       <td>${valueCell(e)}</td>
       <td>${rungBadge(e.rung)}</td>
       <td class="mono">${esc(e.author)}</td>
-      <td class="num">${esc(clock(e.created_at))}</td></tr>`).join('') || '<tr><td colspan="6" class="d-empty">No entries match.</td></tr>');
+      <td class="num d-nw">${esc(clock(e.created_at))}</td></tr>`).join('') || '<tr><td colspan="6" class="d-empty">No entries match.</td></tr>');
   }
 
   async function showHistory(key) {
@@ -923,7 +964,7 @@
       const rows = await api('GET', base() + '/pages/' + enc(ST.page) + '/history?key=' + enc(key));
       put(hist, `<div class="d-head"><h3 class="v-h3">History of <span class="mono">${esc(key)}</span></h3>
         <div><button class="btn" type="button" data-act="close-history">Close history</button></div></div>
-        <ol class="d-list">${rows.map(r => `<li><b>Version ${esc(r.version)}</b> · by <span class="mono">${esc(r.author)}</span> · ${esc(clock(r.created_at))}<br><span class="d-val">${r.hidden ? 'sealed' : esc(preview(r.value))}</span></li>`).join('') || '<li>No history.</li>'}</ol>`);
+        <ol class="d-list">${rows.map(r => `<li><b>Version ${esc(r.version)}</b> · by <span class="mono">${esc(r.author)}</span> · ${esc(clock(r.created_at))}<br>${valueCell(r)}</li>`).join('') || '<li>No history.</li>'}</ol>`);
     } catch (e) { put(hist, `<p class="d-notice-inline">${esc(e.message)}</p>`); }
   }
 
@@ -977,6 +1018,7 @@
           <p class="lede">Dry run simulates every agent, so nothing is spent and no model is called. Live runs the agents through Claude Code. Changes apply to orders placed from now on.</p>
         </div>
         <section class="d-card" aria-labelledby="s-mode"><h2 class="d-label" id="s-mode">Mode</h2>
+          <p id="mode-now"></p>
           <div class="d-actions">
             <button class="btn" type="button" data-act="preset" data-mode="dryrun" title="Simulated agents. Nothing is spent.">Use dry run</button>
             <button class="btn" type="button" data-act="preset" data-mode="live" title="Claude Code does the work. Money is spent.">Use live (Claude Code)</button>
@@ -1026,6 +1068,7 @@
         ${seats}
         <div id="also-order" class="d-check" hidden><label class="d-check"><input type="checkbox" name="also_order"> <span id="also-order-name"></span></label></div>`);
       }
+      put('#mode-now', `New orders run as: <b>${esc(modeText(s))}</b>.`);
       put('#health', healthHTML(ST.health));
       updateAlsoOrder();
       loadReadyLive();
@@ -1115,10 +1158,9 @@
   // What happens after the order is placed, from the current settings (dry run with autostart starts by itself).
   function orderModeText() {
     const s = ST.settings || {};
-    const dry = !s.maker || s.maker.type === 'dryrun';
-    return dry && s.autostart
-      ? 'The simulated factory starts as soon as you place the order. Nothing is spent.'
-      : 'The order waits until you press Start.';
+    if (liveAgents(s).length) return 'This will be a live order: real AI agents that cost money. It waits until you press Start.';
+    return s.autostart ? 'The simulated factory starts as soon as you place the order. Nothing is spent.'
+      : 'This will be a dry run. Nothing is spent. It waits until you press Start.';
   }
 
   function openOrderDialog() {

@@ -475,3 +475,16 @@ def test_canaries_lists_every_hidden_tests_marker_once(store):
     store.put_entry("order-1", "tests", "t/open", {"canary": "shown"}, author="t")
     store.put_entry("order-2", "tests", "t/hidden", {"canary": "C"}, author="t", hidden=True)
     assert sorted(store.canaries("order-1")) == ["A", "B"]
+
+
+def test_events_can_give_the_newest_ones_oldest_first(store):
+    for oid in ("order-1", "order-2"):
+        store.create_order(oid, oid, {}, {}, [])
+    for i in range(12):
+        for oid, word in (("order-1", "one"), ("order-2", "two")):
+            store.add_event(Event(order_id=oid, ts=float(i), kind="log", message=f"{word} {i}"))
+    said = [e.message for e in store.events("order-1", limit=3, newest=True)]
+    assert said == ["one 9", "one 10", "one 11"]
+    assert [e.message for e in store.events("order-1", limit=2)] == ["one 0", "one 1"]
+    last = store.events("order-1", limit=1, newest=True)[0].id
+    assert store.events("order-1", after_id=last, newest=True) == []

@@ -17,7 +17,7 @@ from factory.store import Store
 from factory import testrun
 from factory.taskloop import (
     BREACH, CAP_CASE, CHECKER_CASE, P8_BREACH, SEALED_BREACH, TaskLoop, _Approach, _Inputs, _Job, _Tests, _bundle_rel,
-    _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch, _write_inputs,
+    _answer_problem, _copy_artifacts, _dep_doc, _rel_name, _sha256, _signed_mismatch, _write_inputs,
 )
 from factory.tools import ToolRegistry
 
@@ -436,10 +436,14 @@ def _bad_answer(**changes) -> dict:
 
 @pytest.mark.parametrize("bad, problem", [
     (_bad_answer(numbers="oops"), "numbers must be a list"),
-    (_bad_answer(numbers=[{"value": 1}]), "has no name"),
-    (_bad_answer(numbers=[{"name": "dryrun_ok"}]), "has no value"),
-    (_bad_answer(numbers=[{"name": "dryrun_ok", "value": 1, "page": 3}]), "page that is not text"),
+    (_bad_answer(numbers=[{"value": 1}]), "numbers[1] has no name"),
+    (_bad_answer(numbers=[{"name": "dryrun_ok"}]), "numbers[1] has no value"),
+    (_bad_answer(numbers=[{"name": "dryrun_ok", "value": 1, "page": 3}]), "numbers[1].page must be text"),
     (_bad_answer(artifacts="outputs/x.txt"), "artifacts must be a list"),
+    (_bad_answer(library=[{"description": "a block"}]), "library[1] has no name"),
+    (_bad_answer(library=[{"name": "b", "description": "a block", "files": [{"path": "x"}]}]), "library[1].files[1] must be text"),
+    (_bad_answer(requests=[{"kind": "money", "title": "t", "detail": "d"}]), "requests[1].kind must be one of: block, tool"),
+    (_bad_answer(decision_needed={"question": "Which?"}), "decision_needed has no options"),
 ])
 def test_invalid_maker_answer_fails_the_try_with_its_case(tmp_path, bad, problem):
     env = make_env(tmp_path)
@@ -923,6 +927,31 @@ def test_rung_gaps_are_written_to_the_inputs_only_when_there_are_some(tmp_path):
     assert (tmp_path / "with" / "rung_gaps.json").is_file()
     _write_inputs(tmp_path / "without", {"form": {}}, info, tmp_path, gaps=[])
     assert not (tmp_path / "without" / "rung_gaps.json").exists()
+
+
+def test_a_library_blocks_files_reach_every_reader(tmp_path):
+    def e(key, value):
+        return SimpleNamespace(author="lab-kv", key=key, value=value, page="library", unit=None, rung=None)
+
+    (tmp_path / "pages").mkdir()
+    (tmp_path / "pages" / "cell.sp").write_text("* cell", encoding="utf-8")
+    files = [{"name": "outputs/spice/cell.sp", "path": "pages/cell.sp"}, {"name": "outputs/gone.sp", "path": "pages/gone.sp"}]
+    info = {"versions": {}, "entries": [
+        e("kv-cell", {"description": "Holds a value.", "files": files, "task": "lab-kv", "rung": "spice"}),
+        e("lab-kv/droop", 0.2), e("lab-kv/artifacts", {"files": files})]}
+    _write_inputs(tmp_path / "inputs", {"form": {}}, info, tmp_path)
+    shelf = json.loads((tmp_path / "inputs" / "library.json").read_text(encoding="utf-8"))
+    assert shelf["kv-cell"] == {"description": "Holds a value.", "files": ["inputs/library/kv-cell/spice/cell.sp"],
+                                "task": "lab-kv", "rung": "spice"}
+    assert shelf["lab-kv/droop"] == 0.2 and "lab-kv/artifacts" not in shelf
+    copy = tmp_path / "inputs" / "library" / "kv-cell" / "spice" / "cell.sp"
+    assert copy.read_text(encoding="utf-8") == "* cell" and not copy.stat().st_mode & 0o222
+
+
+def test_an_answer_may_leave_parts_out_or_set_them_to_null():
+    assert _answer_problem({"summary": "s", "numbers": [{"name": "x", "value": None, "unit": None, "page": None}]}) is None
+    assert _answer_problem({"decision_needed": None, "library": None, "note": "an extra key"}) is None
+    assert _answer_problem([]) == "the answer must be an object"
 
 
 def test_a_rerun_copies_the_previous_artifacts_read_only(tmp_path):

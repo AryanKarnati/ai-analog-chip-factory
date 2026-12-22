@@ -177,6 +177,9 @@ def test_council_vote_prompt_has_options_answers_and_rankings():
 def test_maker_prompt_lists_writable_pages_and_the_number_rules():
     text = _maker(task=_task(writes=("library", "orders")))
     assert "PAGES YOU MAY WRITE: library, orders." in text
+    assert "LIBRARY: offer each block" in text and "inputs/library.json before" not in text
+    readers = _maker(task=_task(reads=("library",)))
+    assert "Look in inputs/library.json before you design a block" in readers and "LIBRARY: offer" not in readers
     assert "A number with no page goes to orders." in text
     assert "letters, digits, _ . - only (no slashes)" in text
     for reserved in ("summary", "artifacts", "signature", "accepted", "open", "hidden", "case", "form", "tools"):

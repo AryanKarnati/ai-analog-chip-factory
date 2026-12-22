@@ -11,16 +11,8 @@ from factory.server import create_app
 
 
 @pytest.fixture
-def app(runs_dir, monkeypatch):
-    app = create_app(runs_dir, start_loops=False)
-    # Engine methods another builder is adding. Until they land, the server tests stub them.
-    eng = app.state.engine
-    stubs = {"holding": lambda oid: None, "clear_hold": lambda oid: None, "covers": lambda oid, tid: [],
-             "rung_gaps": lambda oid: [], "update_order_settings": lambda oid, s: None}
-    for name, fn in stubs.items():
-        if not hasattr(eng, name):
-            monkeypatch.setattr(eng, name, fn, raising=False)
-    return app
+def app(runs_dir):
+    return create_app(runs_dir, start_loops=False)
 
 
 @pytest.fixture
@@ -405,9 +397,9 @@ def test_preflight_with_and_without_an_order(app, client, oid, monkeypatch):
         {"id": "klayout", "ok": False, "name": "KLayout", "why": "missing", "fix": "install it"}])
     body = client.get("/api/preflight").json()
     assert body["ready"] is False and len(body["items"]) == 2
-    assert calls[-1][1] is None
+    assert calls[-1][1] is None and calls[-1][0].live()          # in dry run it says what a live order would need
     client.get("/api/preflight", params={"order": oid})
-    assert calls[-1][1]["preset"] == "pilot"
+    assert calls[-1][1]["preset"] == "pilot" and not calls[-1][0].live()
     assert client.get("/api/preflight", params={"order": "order-99"}).status_code == 404
     monkeypatch.setattr(machine, "preflight", lambda settings, form: [])
     assert client.get("/api/preflight").json() == {"items": [], "ready": True}

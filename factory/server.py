@@ -394,6 +394,8 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
             form = store.get_order(order)["form"]
         else:
             settings, form = engine.settings, None
+            if not settings.live():      # the settings page asks what a live order would need
+                settings = Settings.from_dict(presets.SETTINGS_PRESETS["live"])
         items = machine.preflight(settings, form)
         return {"items": items, "ready": all(bool(i.get("ok")) for i in items)}
 

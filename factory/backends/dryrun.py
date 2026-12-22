@@ -262,7 +262,8 @@ class DryRunBackend:
             number["page"] = page
         library = []
         if kind == "lab":
-            library.append({"name": f"{call.task_id}-block", "description": "Dry-run block"})
+            library.append({"name": f"{call.task_id}-block", "description": "Dry-run block",
+                            "files": ["outputs/dryrun.json"]})
 
         requests = []
         if kind != "lab" and rng.random() < self.settings.dryrun_request_rate:

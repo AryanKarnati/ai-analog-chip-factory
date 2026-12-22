@@ -274,7 +274,8 @@ def _folder_lines() -> list[str]:
         "YOUR FOLDER (you work only here)",
         "TASK.md          this prompt",
         "inputs/          order.json; one <dep>.json per input (numbers, summary, artifacts, and tripwires when a "
-        "decision set some); each dep's files under inputs/<dep>/ (read-only); library.json, requests.json, journal.json",
+        "decision set some); each dep's files under inputs/<dep>/ (read-only); library.json, and each block's files "
+        "under inputs/library/<block>/; requests.json; journal.json",
         "tools/           the current tool scripts and tools.json; anything marked ruler is a ruler",
         "tests/open/      the open part of the test (read-only)",
         "cases/           cases.json: every case that broke an earlier try (each is also an open test)",
@@ -294,6 +295,10 @@ def _writes_lines(task: TaskDef) -> list[str]:
     reserved = ", ".join(sorted(RESERVED_NAMES))
     lines.append("NUMBER NAMES: letters, digits, _ . - only (no slashes), at most 64 characters. "
                  f"Not one of: {reserved}.")
+    if "library" in task.writes:
+        lines.append('LIBRARY: offer each block that passes and is worth using again, under "library": its name (same '
+                     "rule), what it does and where it stops working, and its files under outputs/. The factory keeps the "
+                     "files and marks the block with this task's rung.")
     return lines
 
 
@@ -355,6 +360,8 @@ def maker_prompt(task: TaskDef, order: dict, info: dict, tools_index: dict, case
         "- List every number you post with its rung. Report each number at the rung that was really reached, never "
         "higher.",
         "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\".",
+        *(["- Look in inputs/library.json before you design a block. A block there is proven at its own rung and "
+           "nothing higher."] if "library" in task.reads else []),
         "- Put what is missing into requests instead of guessing silently.",
         "- Use decision_needed only when no number can decide; the council decides. If your result shows that a "
         "tripwire in inputs/<dep>.json (\"tripwires\") has come true, say so in decision_needed.",
