@@ -462,6 +462,12 @@ class Engine:
                         st.councils = 0
                         st.errors = 0
                         self.store.save_state(st)
+                for stage, fig in self.stage_money(order_id).items():     # at its stage's limit: double that too
+                    if fig["cap"] is not None and fig["spent"] >= fig["cap"]:
+                        cap = fig["cap"]
+                        while cap <= fig["spent"]:
+                            cap *= 2
+                        self.store.put_entry(order_id, "orders", f"stage-cap/{stage}", cap, author="person")
                 cfg = dict(order["settings"])
                 spent = self.spent(order_id)
                 if float(cfg.get("order_cap_usd") or 0.0) > 0 and spent >= float(cfg["order_cap_usd"]):
@@ -483,6 +489,12 @@ class Engine:
             if order["status"] == OrderStatus.FINISHED.value:
                 raise ValueError("This order is finished. Its settings cannot change.")
             new = settings if isinstance(settings, Settings) else Settings.from_dict(settings)
+            was_live = self.order_settings(order_id).live()
+            if new.live() != was_live and (self.store.attempts(order_id) or any(
+                    st.result_version for st in self._states(order_id).values())):
+                # made-up results must never count as a chip, nor reach the library of live orders
+                raise ValueError(f"This order already holds the work of a {'live' if was_live else 'dry'} run. "
+                                 f"Place a new order for a {'live' if new.live() else 'dry'} run.")
             self.store.update_order(order_id, settings=new.to_dict())
             self._holds.pop(order_id, None)
             self.refresh(order_id, force=True)
@@ -670,6 +682,13 @@ class Engine:
                               task_id=tid, loop=loop)
             for tid in graph.tasks:
                 st = states[tid]
+                if st.sit_owed and _done(st) and not self._moving(graph, states, tid):
+                    st.sit_owed, st.stale = False, True
+                    self.store.save_state(st)
+                    self._log(order_id, "stale", f"What the council of {tid} named has been done again. {tid} is tested "
+                                                 "again, and its council sits again.", task_id=tid)
+            for tid in graph.tasks:
+                st = states[tid]
                 new = self._derive(tid, graph, states)
                 if new is st.status:
                     continue
@@ -779,6 +798,8 @@ class Engine:
                 st.restart = False
                 st.reopened_read = len(st.reopened)
                 st.claim_inputs = {dep: states[dep].result_version for dep in self._deps(graph, tid)}
+                if st.sit_owed and not self._moving(graph, states, tid):
+                    st.sit_owed = False         # this run is the sitting it was owed
                 self.store.save_state(st)
                 self._mark(order_id)
                 self._log(order_id, "claim", f"{loop_id} took {tid} on a lease.", task_id=tid, loop=loop_id)
@@ -1689,6 +1710,7 @@ class Engine:
         st.step = Step.READY
         st.run_open = False
         st.last_outcome = "pass"
+        late = st.restart          # the order, a tool or an input changed after the run's last look: it is tested again
         st.restart = False
         st.approach_hint = None    # the council's hint was for the try that is now posted
         st.errors = 0
@@ -1701,7 +1723,7 @@ class Engine:
         if order_id in self._holds:
             self._holds[order_id]["step"] = None    # a successful post clears the doubling of holds
         current = self._current_versions(order_id, task_id)
-        st.stale = bool(st.reopened) or any(st.inputs.get(dep, 0) != v for dep, v in current.items())
+        st.stale = late or bool(st.reopened) or any(st.inputs.get(dep, 0) != v for dep, v in current.items())
         self.store.save_state(st)
         self._finish_planned(order_id)
         self._mark(order_id)
@@ -1823,22 +1845,14 @@ class Engine:
         self.store.save_state(st)
         return True
 
-    def sit_again(self, order_id: str, task_id: str) -> bool:
-        """Something that this task's closing council reopened has posted again. When nothing before the task is changing
-        any more and its own result did not move, the task is tested again, so that its council sits again (DESIGN 5.6)."""
+    def sit_again(self, order_id: str, task_id: str) -> None:
+        """This task's closing council wants something changed first, so it is owed another sitting. refresh() calls it
+        as soon as nothing before the task is changing any more, also when no number moved (DESIGN 5.6)."""
         with self._lock, self.store.transaction():
-            self.refresh(order_id)
-            states = self._states(order_id)
-            st = states[task_id]
-            if not _done(st) or self._moving(self.graph(order_id), states, task_id):
-                return False
-            st.stale = True
+            st = self.store.get_state(order_id, task_id)
+            st.sit_owed = True
             self.store.save_state(st)
             self._mark(order_id)
-            self._log(order_id, "stale", f"What the council of {task_id} named has been done again. {task_id} is tested "
-                                         "again, and its council sits again.", task_id=task_id)
-            self.refresh(order_id)
-            return True
 
     def apply_council(self, order_id: str, task_id: str, decision: dict) -> None:
         """Apply the council's choice: more budget, another approach, the fallback, or park; reopen what it lists.
@@ -2206,7 +2220,7 @@ class Engine:
                 decided = self.decisions(order_id, need)
                 newest = decided[-1] if decided else None
                 out.append({"task": need, "name": graph.tasks[need].name,
-                            "version": states[need].result_version,
+                            "version": states[need].result_version, "decisions": len(decided),
                             "summary": summ.value if summ is not None else "",
                             "numbers": self._need_numbers(order_id, need),
                             "files": self._need_files(order_id, need),
@@ -2215,9 +2229,10 @@ class Engine:
             return out
 
     def sign(self, order_id: str, task_id: str, signer: str, note: str = "",
-             seen: dict[str, int] | None = None) -> None:
+             seen: dict[str, int] | None = None, seen_decisions: dict[str, int] | None = None) -> None:
         """A person signs a person task, once its inputs are done (DESIGN §4.9). The signer's name is required.
-        `seen` is {need: version} as the person read it; None skips the check (DESIGN 5.5 P)."""
+        `seen` is {need: version} and `seen_decisions` {need: number of council decisions} as the person read them;
+        None skips the check (DESIGN 5.5 P)."""
         signer = (signer or "").strip()
         if not signer:
             raise ValueError("A signature needs a name.")
@@ -2242,6 +2257,11 @@ class Engine:
                     if seen.get(n) != covers.get(n):
                         raise ValueError(f"{n} was posted again while you were reading. "
                                          "Look at what changed, then sign.")
+            if seen_decisions is not None:
+                for n in d.needs:
+                    if seen_decisions.get(n) != len(self.decisions(order_id, n)):
+                        raise ValueError(f"The council decided again about {n} while you were reading. "
+                                         "Read its decision, then sign.")
             files = [f for n in d.needs for f in self._need_files(order_id, n)]
             prev = self.store.latest(order_id, "orders", f"{task_id}/signature")
             prev_v = prev.value if prev is not None and isinstance(prev.value, dict) else {}

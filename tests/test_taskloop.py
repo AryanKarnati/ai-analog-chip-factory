@@ -1938,24 +1938,18 @@ def test_the_closing_council_sits_once_and_the_result_is_posted_either_way(tmp_p
     assert [d["choice"] for d in env.eng.decisions(oid, "predict-lock")] == ["change something first"]
 
 
-def test_a_task_the_closing_council_named_calls_it_back_when_it_posts(tmp_path, monkeypatch):
-    """What it named may come back the same, and then nothing else makes predict-lock stale. The signer must not read
-    "change something first" when that has been done."""
+def test_the_closing_council_is_owed_a_sitting_only_when_it_names_what_has_to_change(tmp_path):
+    """With nothing named, nothing is redone: the signer reads the decision. A whole order shows the second sitting."""
     env = make_env(tmp_path)
     oid = new_order(env)
-    loop = TaskLoop(env.eng, env.tools, env.runs)
-    called = []
-    monkeypatch.setattr(env.eng, "post", lambda *a, **k: None)
-    monkeypatch.setattr(env.eng, "sit_again", lambda order_id, task_id: called.append(task_id))
-    job = _closing_job(env, oid, tid="assemble-chip")
-    job.loop = LOOP
-    winner = SimpleNamespace(answer=answer(1), folder=tmp_path, attempt_id=None)
-    for by, choice in (("predict-lock", "recommend tapeout"), ("pick-plan", "change something first"),
-                       ("predict-lock", "change something first")):
-        rerun = {"reopened": [{"by": by, "question": "q", "choice": choice, "argument": "", "ruler": None}]}
-        inp = SimpleNamespace(n=1, info={"versions": {}}, rerun=rerun)
-        assert loop._post(job, inp, [], winner).kind == "post"
-    assert called == ["predict-lock"], "only what its own council wanted changed calls it back"
+    job = _closing_job(env, oid)
+    winner = SimpleNamespace(answer=answer(1), summary="s", folder=tmp_path, attempt_id=None)
+    for choice, named, owed in (("change something first", [], False), ("recommend tapeout", ["pad-ring"], False),
+                                ("change something first", ["pad-ring"], True)):
+        council = SimpleNamespace(decide=lambda **k: {"question": k["question"], "choice": choice, "argument": "a",
+                                                      "reopen": named, "cost_usd": 0.0})
+        assert loop_for(env, Scripted(env.settings), council)._closed_by_council(job, winner, held=False)
+        assert env.eng.state(oid, "predict-lock").sit_owed is owed, (choice, named)
 
 
 def test_an_earlier_result_that_still_holds_goes_past_the_closing_council_too(tmp_path, monkeypatch):
@@ -2216,3 +2210,20 @@ def test_a_makers_numbers_are_filled_in_with_the_tasks_own_rung_and_page(tmp_pat
     monkeypatch.setattr(taskloop, "_whole", lambda *a: seen.append(a[1:]) or real(*a))
     tid = claim_and_run(env, oid, loop_for(env, Scripted(env.settings)))
     assert (env.eng.task_def(oid, tid).rung, env.eng.home_page(oid, tid)) in seen
+
+
+def test_a_change_during_the_last_test_is_not_lost(tmp_path):
+    """The order changed while the result was being tested: it is posted, and then tested again on the new order."""
+    env = make_env(tmp_path)
+    oid = new_order(env)
+    loop = loop_for(env, Scripted(env.settings))
+    judge = loop._judge
+
+    def changed_meanwhile(job, *args):
+        env.eng.change_order(oid, {**env.store.get_order(oid)["form"], "model": "another model"})
+        return judge(job, *args)
+    loop._judge = changed_meanwhile
+    tid = env.eng.claim(oid, LOOP)
+    loop.run(oid, tid, LOOP)
+    st = env.eng.state(oid, tid)
+    assert st.result_version == 1 and st.stale is True and st.status is Status.READY

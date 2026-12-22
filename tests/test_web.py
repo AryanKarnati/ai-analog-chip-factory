@@ -299,3 +299,8 @@ def test_the_council_tab_shows_the_runner_up_only_when_there_is_one():
     assert page("runnerUpLine({runner_up: 'the <second> way'})") == \
         "<p><b>Runner-up, kept as the fallback:</b> the &lt;second&gt; way</p>"
     assert page("runnerUpLine({runner_up: ''})") == ""
+
+
+def test_the_sign_dialog_sends_back_how_many_decisions_it_showed():
+    assert page("coversDecisions([{task: 'predict-lock', version: 2, decisions: 3}, {task: 'x', version: 1}])") == \
+        {"predict-lock": 3, "x": 0}

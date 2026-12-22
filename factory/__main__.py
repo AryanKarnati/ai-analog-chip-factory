@@ -249,7 +249,8 @@ def cmd_sign(args) -> int:
             print(f"{c['name']}: version {c['version']}, {files} file{'' if files == 1 else 's'}")
         try:
             engine.sign(args.order, args.task, args.as_name, args.note or "",
-                        {c["task"]: c["version"] for c in covers})
+                        {c["task"]: c["version"] for c in covers},
+                        {c["task"]: c.get("decisions", 0) for c in covers})
         except ValueError as e:
             print(str(e), file=sys.stderr)
             return 1

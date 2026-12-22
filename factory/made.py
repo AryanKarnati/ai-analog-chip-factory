@@ -460,7 +460,8 @@ def _draft(path: Path) -> tuple[str, list[str]]:
     each word in its numbers that the factory does not take: no answer can hold it, whatever a test asks for."""
     text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else "{}"
     try:
-        draft = json.loads(text)
+        # an answer travels as JSON, where 1.0 may arrive as 1, so the draft is read that way too
+        draft = json.loads(text, parse_float=lambda s: int(float(s)) if float(s).is_integer() else float(s))
     except ValueError:                  # not JSON yet: the tests say so
         return text, []
     if not isinstance(draft, dict):

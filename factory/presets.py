@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from pathlib import Path
 
 from factory.contracts import LIVE_PRESET, Settings
@@ -70,6 +71,17 @@ def _split_candidates(value) -> list[str]:
     return [str(v).strip() for v in value if str(v).strip()]
 
 
+def _number(name: str, value, low: float = 0.0, high: float | None = None, whole: bool = False):
+    """A number of the form, or None when it is left empty. ValueError in plain words for anything else."""
+    if value is None or value == "":
+        return None
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > low
+    if not ok or (high is not None and value > high) or (whole and value != int(value)):
+        kind = "a whole number" if whole else "a number"
+        raise ValueError(f"{name} must be {kind} above {low:g}{f' and at most {high:g}' if high is not None else ''}.")
+    return int(value) if whole else value
+
+
 def order_form(body: dict) -> dict:
     """Fill a posted order form from its preset. Missing (or null) top-level fields take the preset's value;
     targets merge key by key; give_up_first may be a list, a comma-separated string or the dashboard's checkbox
@@ -87,7 +99,12 @@ def order_form(body: dict) -> dict:
     targets = dict(base["targets"])
     for k, v in (body.get("targets") or {}).items():
         targets[k] = v
+    for key, high, whole in (("tokens_per_s", None, False), ("context_len", None, True),
+                             ("users_per_chip", None, True), ("tokens_per_j", None, False), ("accuracy_floor", 1, False)):
+        if key in targets:
+            targets[key] = _number(f"targets.{key}", targets[key], high=high, whole=whole)
     form["targets"] = targets
+    form["budget_usd"] = _number("budget_usd", form["budget_usd"])
     form["process_candidates"] = _split_candidates(
         body["process_candidates"] if body.get("process_candidates") is not None else base["process_candidates"])
     gu = body.get("give_up_first")

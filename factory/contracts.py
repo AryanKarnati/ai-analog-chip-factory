@@ -124,6 +124,7 @@ class TaskState:
     result_version: int = 0             # bumps each time a post changes what is on the pages; 0 = never posted
     stale: bool = False                 # something it stands on moved since it posted
     restart: bool = False               # an input moved while it was active
+    sit_owed: bool = False              # its closing council sits again once nothing before it is changing
     run_open: bool = False              # a run (one or more tries) is in progress
     last_outcome: str | None = None     # 'pass' | 'fail' | 'error' | 'void' | 'expired' | None
     spent_usd: float = 0.0              # spend of the current run; reset when a new run opens (cap_usd is per run)

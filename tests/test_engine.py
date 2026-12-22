@@ -2219,20 +2219,28 @@ def test_a_new_maker_tool_version_reruns_a_posted_task_whose_redo_says_so(eng, t
 
 
 def test_a_closing_council_sits_again_once_all_before_it_stands_still(eng):
-    """Round 7. predict-lock is tested again only when nothing before it is changing and it is not waiting already."""
+    """Round 7. What the council named is redone, and so is what stands on it. When the last of them is done, also with
+    the same numbers as before, predict-lock is tested again. Nobody can sign in between."""
     oid = new_order(eng)
     drive_until(eng, oid, sign=("sign-access",))
-    assert eng.state(oid, "predict-lock").status is Status.DONE
-    st = eng.state(oid, "fault-sim")
-    st.stale = True
-    eng.store.save_state(st)
-    eng.refresh(oid, force=True)
-    assert eng.sit_again(oid, "predict-lock") is False and eng.state(oid, "predict-lock").stale is False
-    _lease(eng, oid, "fault-sim")
-    post_task(eng, oid, "fault-sim")                       # the same numbers as before: nothing moves
-    assert eng.state(oid, "predict-lock").stale is False
-    assert eng.sit_again(oid, "predict-lock") is True and eng.state(oid, "predict-lock").stale is True
-    assert eng.sit_again(oid, "predict-lock") is False, "it waits already"
+    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
+    for tid in ("fault-sim", "pad-ring"):
+        st = eng.state(oid, tid)
+        st.stale = True
+        eng.store.save_state(st)
+    eng.sit_again(oid, "predict-lock")
+    eng.refresh(oid)
+    for tid in ("pad-ring", "fault-sim"):
+        assert eng.state(oid, "predict-lock").stale is False and eng.state(oid, "sign-tapeout").status is Status.BLOCKED
+        _lease(eng, oid, tid)
+        post_task(eng, oid, tid)                           # the same numbers as before: nothing moves
+        eng.refresh(oid)
+    st = eng.state(oid, "predict-lock")
+    assert st.stale is True and st.sit_owed is False and eng.state(oid, "sign-tapeout").status is Status.BLOCKED
+    _lease(eng, oid, "predict-lock")
+    post_task(eng, oid, "predict-lock")
+    assert eng.state(oid, "predict-lock").status is Status.DONE, "it sits once, not for ever"
+    assert eng.state(oid, "sign-tapeout").status is Status.PERSON
 
 
 # ───────────────────────── round 8: what the second live trial showed (DESIGN §4.8) ─────────────────────────
@@ -2336,3 +2344,58 @@ def test_a_lab_tasks_own_numbers_stay_with_its_order_and_its_block_goes_along(en
     eng.store.put_entry(old, "library", "lab-kv/artifacts", {"files": []}, author="lab-kv")
     new = new_order(eng)
     assert [e.key for e in eng.store.entries(new, "library")] == ["lab-kv-block"]
+
+
+# ───────────────────────── round 9: the review of rounds 6 to 8 ─────────────────────────
+
+def test_an_order_with_work_in_it_never_turns_from_dry_to_live_or_back(eng):
+    """Else made-up results end as "a printable chip" and reach the library of live orders."""
+    oid = new_order(eng)
+    eng.update_order_settings(oid, Settings.from_dict(LIVE_MANUAL))       # nothing is made yet: any change is fine
+    eng.update_order_settings(oid, Settings())
+    take(eng, oid, "trace-ops")
+    post_task(eng, oid, "trace-ops")
+    with pytest.raises(ValueError, match="already holds the work of a dry run. Place a new order for a live run"):
+        eng.update_order_settings(oid, Settings.from_dict(LIVE_MANUAL))
+    eng.update_order_settings(oid, Settings.from_dict({"max_tries": 4}))
+    assert eng.order_settings(oid).max_tries == 4 and not eng.order_settings(oid).live()
+    live = new_order(eng)
+    eng.update_order_settings(live, Settings.from_dict(LIVE_MANUAL))
+    eng.store.start_attempt(Attempt(live, "trace-ops", 1, 0, "checker", ""))
+    with pytest.raises(ValueError, match="work of a live run"):
+        eng.update_order_settings(live, Settings())
+
+
+def test_a_newer_council_decision_than_the_one_shown_stops_the_signature(eng):
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    shown = eng.covers(oid, "sign-tapeout")
+    seen, decided = {c["task"]: c["version"] for c in shown}, {c["task"]: c["decisions"] for c in shown}
+    eng.apply_decision(oid, "predict-lock", {"question": "Q", "choice": "change something first", "argument": "a"})
+    with pytest.raises(ValueError, match="The council decided again about predict-lock"):
+        eng.sign(oid, "sign-tapeout", "Ada", seen=seen, seen_decisions=decided)
+    decided = {c["task"]: c["decisions"] for c in eng.covers(oid, "sign-tapeout")}
+    eng.sign(oid, "sign-tapeout", "Ada", seen=seen, seen_decisions=decided)
+
+
+def test_resuming_an_order_parked_at_a_stage_limit_doubles_that_limit(eng):
+    oid = new_order(eng)
+    stage = eng.task_def(oid, "trace-ops").stage
+    eng.store.put_entry(oid, "orders", f"stage-cap/{stage}", 2.0, author="factory")
+    eng.add_spend(oid, "trace-ops", 5.0)
+    eng.set_order_status(oid, "parked", "look")
+    eng.set_order_status(oid, "running")
+    assert eng.stage_money(oid)[stage]["cap"] == 8.0
+
+
+def test_a_run_that_starts_once_all_is_still_is_the_sitting_that_was_owed(eng):
+    """predict-lock was stale anyway, because a number moved. Its council then sits once, not twice."""
+    oid = new_order(eng)
+    drive_until(eng, oid, sign=("sign-access",))
+    st = eng.state(oid, "predict-lock")
+    st.stale = True
+    eng.store.save_state(st)
+    eng.sit_again(oid, "predict-lock")
+    take(eng, oid, "predict-lock")
+    post_task(eng, oid, "predict-lock")
+    assert eng.state(oid, "predict-lock").status is Status.DONE and not eng.state(oid, "predict-lock").sit_owed

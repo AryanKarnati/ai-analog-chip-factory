@@ -539,12 +539,13 @@ def create_app(runs_dir: Path | None = None, start_loops: bool = True, settings:
         signer = str(body.get("signer") or "").strip()
         if not signer:
             raise HTTPException(422, SIGN_NAME_NEEDED)
-        seen = body.get("covers")
-        if seen is not None and not (isinstance(seen, dict) and all(
-                isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in seen.values())):
-            raise HTTPException(422, "Covers must be an object that maps each task to a whole version number.")
+        seen, decided = body.get("covers"), body.get("decisions")
+        for name, value in (("Covers", seen), ("Decisions", decided)):
+            if value is not None and not (isinstance(value, dict) and all(
+                    isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in value.values())):
+                raise HTTPException(422, f"{name} must be an object that maps each task to a whole version number.")
         try:
-            engine.sign(oid, tid, signer, str(body.get("note") or ""), seen)
+            engine.sign(oid, tid, signer, str(body.get("note") or ""), seen, decided)
         except ValueError as e:
             raise HTTPException(409, str(e))
         return {"ok": True, "task": tid}

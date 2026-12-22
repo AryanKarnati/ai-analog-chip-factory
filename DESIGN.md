@@ -781,7 +781,9 @@ it. These rules close what was missing. The blueprint's words come first.
   tests again everything it judged (A).
 - **"The council recommends tapeout, or names what has to change first."** The only council line without an "if", so this
   council always sits: after predict-lock's test, before its post. The signer reads its decision. After "change something
-  first" it sits again: what it named calls it back when it posts (`engine.sit_again`), even if no number moved. From its fourth decision in an order
+  first" with tasks named, it is owed a second sitting (`sit_owed` in the task's state, set by `engine.sit_again`): once
+  nothing before it is changing any more, `refresh` has it tested again, even if no number moved, and nobody can sign in
+  between. When it names nothing, nothing is redone and the signer reads what it says. From its fourth decision in an order
   on it reopens nothing: the signer reads what it says and decides.
 - **"By the council's margin", "meets the council's bar".** Four tests (set-targets, pick-process, cost-schedule,
   allow-round) measure against a number that only the council can set. The council decides it before the first test of
@@ -820,6 +822,23 @@ it. These rules close what was missing. The blueprint's words come first.
   such as a sweep of layers that the model does not have, posts `nothing_to_do` = 1 with the reason, and the test checks
   the reason.
 - **What a request may ask for:** §4.8. An input that is not posted yet is shown as being made by its task.
+
+### 5.8 What the review of rounds 6 to 8 added (round 9)
+
+- **Dry stays dry.** An order that holds any work cannot turn from a dry run into a live one, or back. Else made-up
+  results would end as "a printable chip" and reach the library of live orders. Place a new order instead.
+- **No change is lost.** When the order, a tool or an input changes while a result is in its last test, the result is
+  posted and at once tested again on what changed.
+- **A signature covers the council's decision too.** The dialog sends back how many decisions of each task it showed; a
+  newer one stops the signature, as a newer version does.
+- **A stage at its limit.** Resuming a parked order doubles the limit of each stage that is used up, as it does for the
+  order's own limit.
+- **1.0 and 1 are one number.** (Third real trial.) An answer travels as JSON, where 1.0 may arrive as 1. A checker that
+  compared text refused an honest result that had passed on the draft. `made.py` now reads the draft as it will arrive,
+  and the checker is told to compare numbers as numbers.
+- **What the web gives a maker.** (Third real trial.) The fetch tool returns short quotes and a summary, never a whole
+  page. The checker of a web task is told so, and asks for the address, the short quote and the value.
+- **Numbers in an order are numbers.** The form refuses anything else, in plain words.
 
 ## 6. Agents (backends/, prompts.py, council.py)
 

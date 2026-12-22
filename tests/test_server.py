@@ -416,7 +416,7 @@ def test_sign_needs_a_name(client, oid):
 def test_sign_passes_covers_on_and_says_when_a_need_moved(app, client, oid, monkeypatch):
     seen = []
 
-    def fake_sign(order_id, task_id, signer, note="", covers=None):
+    def fake_sign(order_id, task_id, signer, note="", covers=None, decisions=None):
         seen.append(covers)
         if covers == {"survey-prior": 1}:
             raise ValueError("survey-prior was posted again while you were reading. Look at what changed, then sign.")
@@ -439,6 +439,8 @@ def test_sign_covers_must_be_whole_versions(client, oid, covers):
     r = client.post(f"/api/orders/{oid}/sign/sign-access", json={"signer": "Ana", "covers": covers})
     assert r.status_code == 422
     assert r.json()["detail"] == "Covers must be an object that maps each task to a whole version number."
+    r = client.post(f"/api/orders/{oid}/sign/sign-access", json={"signer": "Ana", "decisions": covers})
+    assert r.status_code == 422
 
 
 # ───────────────────────── same-origin guard ─────────────────────────

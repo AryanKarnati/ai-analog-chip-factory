@@ -464,3 +464,17 @@ r = made.run(["ngspice", "-b", "bench.cir"], files={"bench.cir": bench})
 verdict("v(out) = 1.000000e+00" in r.stdout, r.stdout[-300:] + r.stderr[-300:])
 ''', work, jailed=jailed)
     assert out.passed, out.case
+
+
+def test_a_draft_is_read_as_it_will_arrive_where_a_whole_float_is_an_integer(tmp_path):
+    """A live maker saved 1.0 and answered 1.0. It arrived as 1, and a test that compared text refused it, although
+    the same test had passed on the draft."""
+    folder = agent_folder(tmp_path, "open", """
+n = json.load(open(os.environ["FACTORY_RESULT"]))["numbers"]
+verdict([json.dumps(x["value"]) for x in n] == ["1", "0.5", "2000"], str(n))
+""")
+    (folder / "outputs").mkdir()
+    (folder / "result.json").write_text(
+        '{"numbers": [{"name": "a", "value": 1.0}, {"name": "b", "value": 0.5}, {"name": "c", "value": 2e3}]}',
+        encoding="utf-8")
+    assert "test_a.py: passed" in try_here(folder, "open").stdout

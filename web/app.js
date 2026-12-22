@@ -375,6 +375,7 @@
   }
 
   async function selectOrder(id) {
+    if (ST.orderId !== (id || null)) { ST.foundryDraft = null; ST.foundryErr = ''; }   // typed for the other order
     ST.orderId = id || null;
     try { if (id) localStorage.setItem('acf-order', id); } catch (e) { /* private mode: fine */ }
     ST.snap = null; ST.spec = null; ST.order = null; ST.events = []; ST.lastEvent = 0; ST.drawerSig = '';
@@ -660,14 +661,21 @@
     return out;
   }
 
-  let signSeen = {};
+  // How many council decisions each task had, so that a newer decision than the one shown stops the signature.
+  function coversDecisions(list) {
+    const out = {};
+    for (const c of list || []) out[c.task] = c.decisions || 0;
+    return out;
+  }
+
+  let signSeen = {}, signDecisions = {};
 
   // Show what a signature would cover now, and remember the versions shown (DESIGN 5.5 P).
   async function loadCovers(id) {
     const dlg = $('#sign-dialog');
     try {
       const covers = await api('GET', base() + '/covers/' + enc(id));
-      if (dlg.dataset.task === id) { signSeen = coversVersions(covers); put('#sign-what', coversHTML(covers)); }
+      if (dlg.dataset.task === id) { signSeen = coversVersions(covers); signDecisions = coversDecisions(covers); put('#sign-what', coversHTML(covers)); }
     } catch (e) {
       if (dlg.dataset.task !== id) return;
       signSeen = null;
@@ -701,7 +709,7 @@
       err.textContent = 'What is signed did not load. Wait for it to load, then sign.'; err.hidden = false; return;
     }
     try {
-      const body = { signer, note: f.elements.note.value.trim(), covers: signSeen };
+      const body = { signer, note: f.elements.note.value.trim(), covers: signSeen, decisions: signDecisions };
       await api('POST', base() + '/sign/' + enc(id), body);
       try { localStorage.setItem('acf-signer', signer); } catch (e) { /* private mode: fine */ }
       dlg.close();

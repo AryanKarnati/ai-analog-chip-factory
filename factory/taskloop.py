@@ -1347,6 +1347,8 @@ class TaskLoop:
                        if c.get("question") == question and c.get("choice") == change and c.get("reopen"))
         if reopened >= CLOSING_MAX_REOPENS:
             decision = {**decision, "reopen": []}
+        if decision.get("choice") == change and decision.get("reopen"):
+            self.engine.sit_again(job.oid, tid)
         self.engine.apply_decision(job.oid, tid, decision)
         return True
 
@@ -1541,9 +1543,6 @@ class TaskLoop:
             self._finish_attempts(job, approaches)
             return _Outcome("fail", inp.n, case=winner.case, attempt_id=attempt_id, fail_kind=_fail_kind(winner))
         self._finish_attempts(job, approaches)
-        for why in (inp.rerun or {}).get("reopened") or []:     # a closing council named this task: it sits again
-            if why.get("by") in CLOSING and why.get("choice") == CLOSING[why["by"]][1]:
-                self.engine.sit_again(job.oid, why["by"])
         return _Outcome("post", inp.n)
 
     def _finish_attempts(self, job: _Job, approaches: list[_Approach], expired: bool = False) -> None:

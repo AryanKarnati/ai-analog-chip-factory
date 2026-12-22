@@ -53,15 +53,15 @@ def test_sign_shows_each_covered_task_and_passes_those_versions(runs_dir, capsys
     from factory.engine import Engine
     main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
     capsys.readouterr()
-    shown = [{"task": "survey-prior", "name": "Survey prior", "version": 3, "summary": "", "numbers": [],
+    shown = [{"task": "survey-prior", "name": "Survey prior", "version": 3, "decisions": 2, "summary": "", "numbers": [],
               "files": [{"name": "a.csv", "sha256": "x"}, {"name": "b.csv", "sha256": "y"}]}]
     passed = []
     monkeypatch.setattr(Engine, "covers", lambda self, order, task: shown)
-    monkeypatch.setattr(Engine, "sign", lambda self, order, task, signer, note="", seen=None: passed.append(seen))
+    monkeypatch.setattr(Engine, "sign", lambda self, order, task, signer, note="", *seen: passed.append(seen))
     assert main(["sign", "order-1", "sign-access", "--as", "Ana", "--runs", str(runs_dir)]) == 0
     out = capsys.readouterr().out
     assert out.splitlines()[0] == "Survey prior: version 3, 2 files"
-    assert passed == [{"survey-prior": 3}]
+    assert passed == [({"survey-prior": 3}, {"survey-prior": 2})]
 
 
 def test_foundry_with_nothing_waiting(runs_dir, capsys):
@@ -515,3 +515,16 @@ def test_a_live_order_whose_checks_are_all_ready_still_waits_for_yes(runs_dir, c
     store = Store(runs_dir / "factory.sqlite")
     assert store.get_order("order-1")["status"] == before
     store.close()
+
+
+@pytest.mark.parametrize("field, value, said", [
+    ("budget_usd", "lots", "budget_usd must be a number above 0."),
+    ("targets.tokens_per_s", "0", "targets.tokens_per_s must be a number above 0."),
+    ("targets.context_len", "1.5", "targets.context_len must be a whole number above 0."),
+    ("targets.accuracy_floor", "2", "targets.accuracy_floor must be a number above 0 and at most 1."),
+    ("targets.users_per_chip", "true", "targets.users_per_chip must be a whole number above 0.")])
+def test_change_refuses_what_is_no_number(runs_dir, capsys, field, value, said):
+    main(["order", "--preset", "pilot", "--runs", str(runs_dir)])
+    capsys.readouterr()
+    assert main(["change", "order-1", "--set", f"{field}={value}", "--runs", str(runs_dir)]) == 1
+    assert capsys.readouterr().err.strip() == said

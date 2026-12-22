@@ -522,8 +522,8 @@ def test_checker_prompt_has_the_hidden_case_rule_and_the_three_new_lines():
     assert ("- Makers also read open_description and what you write about a ruler. Never say there what the hidden part "
             "checks.") in text
     assert "- Do not test the shape of the answer: the factory checks it against the schema before your test runs." in text
-    assert ("- Everything the maker must hand over goes in the open part, also what lets others check it, such as the text "
-            "of a cited source.") in text
+    assert ("- Everything the maker must hand over goes in the open part, also what lets others check it, such as the "
+            "address and the quote behind a cited value.") in text
 
 
 def test_checker_prompt_asks_for_no_requests():
@@ -644,6 +644,7 @@ def test_the_rung_is_written_as_answers_write_it():
     for text in (_maker(), _checker()):
         assert "Rung: guess — \"An estimate" in text and "guess (G)" not in text
     assert "lowest to highest: ref, guess, model, spice, layout. Test these numbers." in _checker()
+    assert "1.0 may become 1: compare numbers as numbers, never as text." in _checker()
 
 
 def test_another_order_than_the_blueprints_example_reads_its_numbers_as_its_own():
@@ -669,3 +670,8 @@ def test_the_council_reads_that_an_order_can_go_on_without_a_requested_lab_task(
     assert prompts.WITHOUT_IT in council_context(_task(), ORDER, choices=True, optional=True)
     plain = council_context(_task(), ORDER, choices=True)
     assert prompts.WITHOUT_IT not in plain and "- the fallback: two more tries" in plain
+
+
+def test_the_checker_of_a_web_task_knows_what_a_maker_can_get_from_a_page():
+    assert prompts.WEB_QUOTES in _checker(web=True)
+    assert prompts.WEB_QUOTES not in _checker() and prompts.WEB_QUOTES not in _maker(web=True)
