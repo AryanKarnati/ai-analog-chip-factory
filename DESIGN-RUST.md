@@ -207,3 +207,7 @@ Agents write circuits, models and tests in Python, because the tools of the trad
 `assets/made.py` runs inside their tests, `assets/check_text.py` reads the text of a test before it runs, and the built-in
 tools (`assets/tools/`) are small Python programs. The dry run's checker writes its tests in Python too. The factory itself
 needs no Python; a run does.
+
+## 6. The task loop: accepted differences
+
+When the agent service goes away while approaches are judged, only the approaches not yet tested are marked expired; a tested one keeps its own result.
