@@ -43,7 +43,16 @@ async fn health(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
 }
 
 async fn memory(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
-    answer(app, |app| Ok(app.factory.guard.status())).await
+    answer(app, |app| {
+        let mut status = app.factory.guard.status();
+        if let Some(map) = status.as_object_mut() {
+            let free = app.pool.disk.free().map(|bytes| (bytes as f64 / f64::from(1 << 30) * 10.0).round() / 10.0);
+            map.insert("disk_free_gb".into(), json!(free));
+            map.insert("disk_low".into(), json!(app.pool.disk.low()));
+        }
+        Ok(status)
+    })
+    .await
 }
 
 async fn blueprint(State(app): State<Arc<App>>) -> Reply<Json<Value>> {

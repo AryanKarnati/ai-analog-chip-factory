@@ -1,6 +1,7 @@
 //! The loop pool (DESIGN.md §8.1): maker loops that take ready tasks from running orders, and the supervisor that expires
 //! leases on open orders. Each loop is a thread; the work itself is `TaskLoop::run`.
 
+use crate::disk::{Disk, FLOOR};
 use crate::taskloop::TaskLoop;
 use factory_core::{Error, Result};
 use factory_core::store::Stamp;
@@ -50,6 +51,7 @@ pub struct LoopPool {
     work: Arc<dyn Work>,
     /// the one order to work on (`./run.sh run`); None: every running order
     only: Option<String>,
+    pub disk: Disk,
     state: Mutex<PoolState>,
 }
 
@@ -70,7 +72,7 @@ struct PoolState {
 /// How things stood when no running order had a task to take.
 struct Quiet {
     stamp: Stamp,
-    /// whether a job waited for memory: live orders were passed over then
+    /// whether a job waited for memory, or the disk was almost full: live orders were passed over then
     waiting: bool,
     at: Instant,
 }
@@ -127,7 +129,8 @@ impl LoopPool {
             quiet: None,
             reported: HashMap::new(),
         };
-        Arc::new(LoopPool { engine, guard, work, only, state: Mutex::new(state) })
+        let disk = Disk::of(&engine.runs_dir);
+        Arc::new(LoopPool { engine, guard, work, only, disk, state: Mutex::new(state) })
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -266,12 +269,12 @@ impl LoopPool {
         }
     }
 
-    /// The next ready task, from the running orders in turn. A live order waits while a job waits for memory, so the
-    /// other orders are tried instead. When there was nothing to do and nothing has been written since, nobody looks: an order
+    /// The next ready task, from the running orders in turn. A live order waits while a job waits for memory or the disk is
+    /// almost full, so the other orders are tried instead. When there was nothing to do and nothing has been written since, nobody looks: an order
     /// can wait for days, and a look reads all of its tasks.
     fn pick(&self, loop_id: &str) -> Result<Option<(String, String)>> {
         let stamp = self.engine.store.stamp()?;      // before the look, so that a change during it counts
-        let waiting = self.guard.waiting() > 0;
+        let waiting = self.guard.waiting() > 0 || self.disk.low();
         let quiet = |q: &Quiet| q.stamp == stamp && q.waiting == waiting && q.at.elapsed() < LOOK_ANYWAY;
         if self.state.lock().quiet.as_ref().is_some_and(quiet) {
             return Ok(None);
@@ -284,6 +287,10 @@ impl LoopPool {
         let start = self.next_cursor(orders.len());
         for order in orders.iter().cycle().skip(start).take(orders.len()) {
             if waiting && self.engine.order_settings(order)?.live() {
+                if self.disk.low() {
+                    self.report(&format!("Less than {} GB of disk space is left, so {order} starts no new task. Free some space, and \
+                                          it goes on by itself.", FLOOR >> 30));
+                }
                 continue;
             }
             if let Some(task) = self.engine.claim(order, loop_id)? {

@@ -6,7 +6,7 @@
 use super::files;
 use super::testkit::{
     self, Env, Hook, LOOP, Scripted, answer, answered, claim_and_run, council, drive, env_with, fast_forward, journal_of, job_for, loop_for,
-    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, sign_waiting, status, stream, tool_use, try_dir, verdict,
+    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, status, stream, tool_use, try_dir, verdict,
     wrong,
 };
 use super::judge::whole;
