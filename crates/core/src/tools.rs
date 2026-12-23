@@ -271,7 +271,8 @@ impl ToolRegistry {
     /// Where the file of a tool comes from: the page's path (relative to the order's folder), else the built-in one.
     fn source_for(&self, order_id: &str, value: &Value, name: &str) -> Option<PathBuf> {
         if let Some(page_path) = value.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
-            let mut candidate = PathBuf::from(page_path);
+            // Python's Path drops a trailing slash and repeated or "." parts; is_file needs the same path
+            let mut candidate: PathBuf = Path::new(page_path).components().collect();
             if !candidate.is_absolute() {
                 candidate = self.runs.join(order_id).join(candidate);
             }
@@ -290,12 +291,15 @@ fn index_problem(path: &Path) -> Option<String> {
     }
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(_) => return Some("tools.json is malformed (OSError)".into()),
+        Err(e) => {
+            let kind = if e.kind() == std::io::ErrorKind::PermissionDenied { "PermissionError" } else { "OSError" };
+            return Some(format!("tools.json is malformed ({kind})"));
+        }
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Some("tools.json is malformed (UnicodeDecodeError)".into());
     };
-    match serde_json::from_str::<Value>(text) {
+    match py::loads(text) {
         Err(_) => Some("tools.json is malformed (JSONDecodeError)".into()),
         Ok(Value::Object(_)) => None,
         Ok(_) => Some("tools.json is malformed (not an object)".into()),
