@@ -1,0 +1,710 @@
+{
+ "answers": {
+  "bulk-0": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-0 on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.0462, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": {\"question\": \"Which option?\", \"options\": [\"keep the leading option\", \"switch to the runner-up\"]}, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-0 on try 1: made a placeholder output that passes."
+  },
+  "bulk-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-1 on try 2: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 0.5267, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for bulk-task-1\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-1 on try 2: made a placeholder output that passes."
+  },
+  "bulk-10": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-10 on try 2: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.1785, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-10 on try 2: made a placeholder output that passes."
+  },
+  "bulk-11": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-11 on try 3: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.2529, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-11 on try 3: made a placeholder output that passes."
+  },
+  "bulk-2": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-2 on try 3: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.6888, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for bulk-task-2\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-2 on try 3: made a placeholder output that passes."
+  },
+  "bulk-3": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-3 on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.2012, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for bulk-task-3\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-3 on try 1: made a placeholder output that passes."
+  },
+  "bulk-4": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-4 on try 2: the made output failed its check on purpose.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 0, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.3052, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-4 on try 2: the made output failed its check on purpose."
+  },
+  "bulk-5": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-5 on try 3: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 0.8707, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-5 on try 3: made a placeholder output that passes."
+  },
+  "bulk-6": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-6 on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.0876, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-6 on try 1: made a placeholder output that passes."
+  },
+  "bulk-7": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-7 on try 2: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 0.7517, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-7 on try 2: made a placeholder output that passes."
+  },
+  "bulk-8": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-8 on try 3: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.1575, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for bulk-task-8\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-8 on try 3: made a placeholder output that passes."
+  },
+  "bulk-9": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of bulk-task-9 on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.0029, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of bulk-task-9 on try 1: made a placeholder output that passes."
+  },
+  "check-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"open_description\": \"Checks that the dry-run number dryrun_ok is 1.\", \"hidden_description\": \"Checks the same number again, with a sealed part.\"}",
+   "error": null,
+   "ok": true,
+   "text": "dry run: tests written"
+  },
+  "check-2": {
+   "cost_usd": 0.25,
+   "data_json": "{\"open_description\": \"Checks that the dry-run number dryrun_ok is 1.\", \"hidden_description\": \"Checks the same number again, with a sealed part.\", \"rulers\": [{\"name\": \"check-em\", \"file\": \"rulers/check_em.py\", \"description\": \"Dry-run check-em ruler.\"}, {\"name\": \"seal-tests\", \"file\": \"rulers/seal_tests.py\", \"description\": \"Dry-run seal-tests ruler.\"}]}",
+   "error": null,
+   "ok": true,
+   "text": "dry run: tests written"
+  },
+  "council-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"choice\": \"more budget\", \"argument\": \"Dry run: more budget is the sensible pick.\", \"second\": \"another approach\", \"against\": \"Dry run: the other options cost more.\"}",
+   "error": null,
+   "ok": true,
+   "text": "{\"choice\": \"more budget\", \"argument\": \"Dry run: more budget is the sensible pick.\", \"second\": \"another approach\", \"against\": \"Dry run: the other options cost more.\"}"
+  },
+  "council-2": {
+   "cost_usd": 0.25,
+   "data_json": "{\"choice\": \"keep the ruler\", \"argument\": \"Dry run: keep the ruler is the sensible pick.\", \"second\": \"accept the change\", \"against\": \"Dry run: the other options cost more.\"}",
+   "error": null,
+   "ok": true,
+   "text": "{\"choice\": \"keep the ruler\", \"argument\": \"Dry run: keep the ruler is the sensible pick.\", \"second\": \"accept the change\", \"against\": \"Dry run: the other options cost more.\"}"
+  },
+  "council-3": {
+   "cost_usd": 0.25,
+   "data_json": "{\"ranking\": [\"A\", \"B\", \"C\"]}",
+   "error": null,
+   "ok": true,
+   "text": "{\"ranking\": [\"A\", \"B\", \"C\"]}"
+  },
+  "council-4": {
+   "cost_usd": 0.25,
+   "data_json": "{\"choice\": \"the fallback\", \"reopen\": []}",
+   "error": null,
+   "ok": true,
+   "text": "{\"choice\": \"the fallback\", \"reopen\": []}"
+  },
+  "lab-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of lab-x on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"library\"}, {\"name\": \"estimate\", \"value\": 1.0268, \"unit\": \"a.u.\", \"rung\": \"spice\", \"page\": \"library\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [{\"name\": \"lab-x-block\", \"description\": \"Dry-run block\", \"files\": [\"outputs/dryrun.json\"]}], \"requests\": [], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of lab-x on try 1: made a placeholder output that passes."
+  },
+  "make-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of trace-ops on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.4658, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for trace-ops\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [{\"name\": \"trace-model\", \"file\": \"outputs/trace_model.py\", \"description\": \"Dry-run trace-model tool.\"}, {\"name\": \"compare-to-reference\", \"file\": \"outputs/compare_to_reference.py\", \"description\": \"Dry-run compare-to-reference tool.\"}], \"journal\": [], \"decision_needed\": null, \"seal\": [{\"file\": \"outputs/prompts.json\", \"hidden_share\": 0.5}]}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of trace-ops on try 1: made a placeholder output that passes."
+  },
+  "make-2": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of pick-plan on try 2: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"tests\"}, {\"name\": \"estimate\", \"value\": 60.5107, \"unit\": \"a.u.\", \"rung\": \"model\", \"page\": \"tests\", \"checks\": \"pick-plan/mvm_energy_pj\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for pick-plan\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of pick-plan on try 2: made a placeholder output that passes."
+  },
+  "make-3": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of no-page on try 1: the made output failed its check on purpose.\", \"numbers\": [], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for no-page\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of no-page on try 1: the made output failed its check on purpose."
+  },
+  "make-4": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of outside-1 on try 3: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"tests\"}, {\"name\": \"estimate\", \"value\": 1.6838, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"tests\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of outside-1 on try 3: made a placeholder output that passes."
+  },
+  "make-5": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of plain on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.3429, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of plain on try 1: made a placeholder output that passes."
+  },
+  "make-6": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of lower-int on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 7.6109, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\", \"checks\": null}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of lower-int on try 1: made a placeholder output that passes."
+  },
+  "make-7": {
+   "cost_usd": 0.25,
+   "data_json": "{\"summary\": \"Dry run of round on try 1: made a placeholder output that passes.\", \"numbers\": [{\"name\": \"dryrun_ok\", \"value\": 1, \"page\": \"orders\"}, {\"name\": \"estimate\", \"value\": 1.5545, \"unit\": \"a.u.\", \"rung\": \"guess\", \"page\": \"orders\"}], \"artifacts\": [\"outputs/dryrun.json\"], \"library\": [], \"requests\": [{\"kind\": \"block\", \"title\": \"Dry-run block for round\", \"detail\": \"A block the dry run pretends is missing.\"}], \"tools\": [], \"journal\": [], \"decision_needed\": null}",
+   "error": null,
+   "ok": true,
+   "text": "Dry run of round on try 1: made a placeholder output that passes."
+  },
+  "red-1": {
+   "cost_usd": 0.25,
+   "data_json": "{\"pass\": true, \"findings\": [], \"case\": \"\"}",
+   "error": null,
+   "ok": true,
+   "text": "dry run: passed"
+  }
+ },
+ "files": {
+  "bulk-0/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-0\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "bulk-0/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-0: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-0: the result must match the reference for this step.\"\n]\n",
+  "bulk-0/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-0/transcript.txt": "dry run: maker for bulk-task-0, try 1, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-1/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-1\",\n  \"try\": 2,\n  \"approach\": 1\n}",
+  "bulk-1/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-1/transcript.txt": "dry run: maker for bulk-task-1, try 2, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-10/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-10\",\n  \"try\": 2,\n  \"approach\": 0\n}",
+  "bulk-10/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-10: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-10: the result must match the reference for this step.\"\n]\n",
+  "bulk-10/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-10/transcript.txt": "dry run: maker for bulk-task-10, try 2, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-11/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-11\",\n  \"try\": 3,\n  \"approach\": 1\n}",
+  "bulk-11/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-11/transcript.txt": "dry run: maker for bulk-task-11, try 3, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-2/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-2\",\n  \"try\": 3,\n  \"approach\": 0\n}",
+  "bulk-2/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-2: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-2: the result must match the reference for this step.\"\n]\n",
+  "bulk-2/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-2/transcript.txt": "dry run: maker for bulk-task-2, try 3, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-3/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-3\",\n  \"try\": 1,\n  \"approach\": 1\n}",
+  "bulk-3/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-3/transcript.txt": "dry run: maker for bulk-task-3, try 1, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-4/outputs/dryrun.json": "{\n  \"ok\": false,\n  \"task\": \"bulk-task-4\",\n  \"try\": 2,\n  \"approach\": 0\n}",
+  "bulk-4/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-4: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-4: the result must match the reference for this step.\"\n]\n",
+  "bulk-4/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-4/transcript.txt": "dry run: maker for bulk-task-4, try 2, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-5/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-5\",\n  \"try\": 3,\n  \"approach\": 1\n}",
+  "bulk-5/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-5/transcript.txt": "dry run: maker for bulk-task-5, try 3, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-6/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-6\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "bulk-6/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-6: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-6: the result must match the reference for this step.\"\n]\n",
+  "bulk-6/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-6/transcript.txt": "dry run: maker for bulk-task-6, try 1, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-7/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-7\",\n  \"try\": 2,\n  \"approach\": 1\n}",
+  "bulk-7/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-7/transcript.txt": "dry run: maker for bulk-task-7, try 2, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-8/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-8\",\n  \"try\": 3,\n  \"approach\": 0\n}",
+  "bulk-8/outputs/prompts.json": "[\n  \"Dry-run item 01 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 02 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 03 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 04 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 05 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 06 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 07 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 08 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 09 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 10 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 11 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 12 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 13 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 14 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 15 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 16 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 17 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 18 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 19 for bulk-task-8: the result must match the reference for this step.\",\n  \"Dry-run item 20 for bulk-task-8: the result must match the reference for this step.\"\n]\n",
+  "bulk-8/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-8/transcript.txt": "dry run: maker for bulk-task-8, try 3, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "bulk-9/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"bulk-task-9\",\n  \"try\": 1,\n  \"approach\": 1\n}",
+  "bulk-9/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "bulk-9/transcript.txt": "dry run: maker for bulk-task-9, try 1, approach 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "check-1/tests/hidden/test_hidden.py": "\"\"\"Dry-run check (written by the dry-run checker): the number dryrun_ok must be 1.\"\"\"\n# canary: CANARY-123\nimport json\nimport os\nimport sys\n\nTASK = \"trace-ops\"\nTRY = 2\nRUN = 0        # a result made before this run no longer holds (0: any result will do)\n\n\ndef main():\n    path = os.environ.get(\"FACTORY_RESULT\", \"result.json\")\n    with open(path, encoding=\"utf-8\") as f:\n        result = json.load(f)\n    value = None\n    for number in result.get(\"numbers\", []) or []:\n        if isinstance(number, dict) and number.get(\"name\") == \"dryrun_ok\":\n            value = number.get(\"value\")\n            break\n    run = 0\n    if RUN:\n        with open(os.path.join(os.environ.get(\"FACTORY_OUTPUTS\", \"outputs\"), \"dryrun.json\"), encoding=\"utf-8\") as f:\n            run = json.load(f).get(\"run\", 0)\n    passed = value == 1 and run >= RUN\n    case = \"\" if passed else \"dryrun_ok was \" + str(value) + \" on try \" + str(TRY)\n    if value == 1 and not passed:\n        case = \"The dry run says that the earlier result does not hold on the moved inputs.\"\n    print(json.dumps({\"pass\": passed, \"metrics\": {\"dryrun_ok\": value}, \"case\": case}))\n    return 0 if passed else 1\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-1/tests/open/test_open.py": "\"\"\"Dry-run check (written by the dry-run checker): the number dryrun_ok must be 1.\"\"\"\n\nimport json\nimport os\nimport sys\n\nTASK = \"trace-ops\"\nTRY = 2\nRUN = 0        # a result made before this run no longer holds (0: any result will do)\n\n\ndef main():\n    path = os.environ.get(\"FACTORY_RESULT\", \"result.json\")\n    with open(path, encoding=\"utf-8\") as f:\n        result = json.load(f)\n    value = None\n    for number in result.get(\"numbers\", []) or []:\n        if isinstance(number, dict) and number.get(\"name\") == \"dryrun_ok\":\n            value = number.get(\"value\")\n            break\n    run = 0\n    if RUN:\n        with open(os.path.join(os.environ.get(\"FACTORY_OUTPUTS\", \"outputs\"), \"dryrun.json\"), encoding=\"utf-8\") as f:\n            run = json.load(f).get(\"run\", 0)\n    passed = value == 1 and run >= RUN\n    case = \"\" if passed else \"dryrun_ok was \" + str(value) + \" on try \" + str(TRY)\n    if value == 1 and not passed:\n        case = \"The dry run says that the earlier result does not hold on the moved inputs.\"\n    print(json.dumps({\"pass\": passed, \"metrics\": {\"dryrun_ok\": value}, \"case\": case}))\n    return 0 if passed else 1\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-1/transcript.txt": "dry run: checker for trace-ops, try 2\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "check-2/rulers/check_em.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"check-em\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-2/rulers/seal_tests.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"seal-tests\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-2/tests/hidden/test_hidden.py": "\"\"\"Dry-run check (written by the dry-run checker): the number dryrun_ok must be 1.\"\"\"\n# canary: \nimport json\nimport os\nimport sys\n\nTASK = \"pick-plan\"\nTRY = 1\nRUN = 0        # a result made before this run no longer holds (0: any result will do)\n\n\ndef main():\n    path = os.environ.get(\"FACTORY_RESULT\", \"result.json\")\n    with open(path, encoding=\"utf-8\") as f:\n        result = json.load(f)\n    value = None\n    for number in result.get(\"numbers\", []) or []:\n        if isinstance(number, dict) and number.get(\"name\") == \"dryrun_ok\":\n            value = number.get(\"value\")\n            break\n    run = 0\n    if RUN:\n        with open(os.path.join(os.environ.get(\"FACTORY_OUTPUTS\", \"outputs\"), \"dryrun.json\"), encoding=\"utf-8\") as f:\n            run = json.load(f).get(\"run\", 0)\n    passed = value == 1 and run >= RUN\n    case = \"\" if passed else \"dryrun_ok was \" + str(value) + \" on try \" + str(TRY)\n    if value == 1 and not passed:\n        case = \"The dry run says that the earlier result does not hold on the moved inputs.\"\n    print(json.dumps({\"pass\": passed, \"metrics\": {\"dryrun_ok\": value}, \"case\": case}))\n    return 0 if passed else 1\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-2/tests/open/test_open.py": "\"\"\"Dry-run check (written by the dry-run checker): the number dryrun_ok must be 1.\"\"\"\n\nimport json\nimport os\nimport sys\n\nTASK = \"pick-plan\"\nTRY = 1\nRUN = 0        # a result made before this run no longer holds (0: any result will do)\n\n\ndef main():\n    path = os.environ.get(\"FACTORY_RESULT\", \"result.json\")\n    with open(path, encoding=\"utf-8\") as f:\n        result = json.load(f)\n    value = None\n    for number in result.get(\"numbers\", []) or []:\n        if isinstance(number, dict) and number.get(\"name\") == \"dryrun_ok\":\n            value = number.get(\"value\")\n            break\n    run = 0\n    if RUN:\n        with open(os.path.join(os.environ.get(\"FACTORY_OUTPUTS\", \"outputs\"), \"dryrun.json\"), encoding=\"utf-8\") as f:\n            run = json.load(f).get(\"run\", 0)\n    passed = value == 1 and run >= RUN\n    case = \"\" if passed else \"dryrun_ok was \" + str(value) + \" on try \" + str(TRY)\n    if value == 1 and not passed:\n        case = \"The dry run says that the earlier result does not hold on the moved inputs.\"\n    print(json.dumps({\"pass\": passed, \"metrics\": {\"dryrun_ok\": value}, \"case\": case}))\n    return 0 if passed else 1\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "check-2/transcript.txt": "dry run: checker for pick-plan, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "council-1/transcript.txt": "dry run: council for trace-ops, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "council-2/transcript.txt": "dry run: council for trace-ops, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "council-3/transcript.txt": "dry run: council for trace-ops, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "council-4/transcript.txt": "dry run: council for trace-ops, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n",
+  "lab-1/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"lab-x\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "lab-1/transcript.txt": "dry run: maker for lab-x, try 1, approach 0\nresult: ok\nposted numbers to: library\ncost: 0.25 usd (simulated)\n",
+  "make-1/outputs/compare_to_reference.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"compare-to-reference\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "make-1/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"trace-ops\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "make-1/outputs/prompts.json": "[\n  \"Dry-run item 01 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 02 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 03 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 04 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 05 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 06 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 07 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 08 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 09 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 10 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 11 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 12 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 13 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 14 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 15 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 16 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 17 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 18 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 19 for trace-ops: the result must match the reference for this step.\",\n  \"Dry-run item 20 for trace-ops: the result must match the reference for this step.\"\n]\n",
+  "make-1/outputs/trace_model.py": "\"\"\"Dry-run tool (written by the dry run): prints one JSON object.\"\"\"\nimport json\nimport sys\n\nNAME = \"trace-model\"\n\n\ndef main():\n    if \"--help\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"usage\": \"python <file> [--help] [--selftest]\"}))\n        return 0\n    if \"--selftest\" in sys.argv:\n        print(json.dumps({\"tool\": NAME, \"selftest\": \"passed\"}))\n        return 0\n    print(json.dumps({\"ok\": True, \"dryrun\": True}))\n    return 0\n\n\nif __name__ == \"__main__\":\n    sys.exit(main())\n",
+  "make-1/transcript.txt": "dry run: maker for trace-ops, try 1, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "make-2/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"pick-plan\",\n  \"try\": 2,\n  \"approach\": 1,\n  \"run\": 3\n}",
+  "make-2/transcript.txt": "dry run: maker for pick-plan, try 2, approach 1\nresult: ok\nposted numbers to: tests\ncost: 0.25 usd (simulated)\n",
+  "make-3/outputs/dryrun.json": "{\n  \"ok\": false,\n  \"task\": \"no-page\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "make-3/transcript.txt": "dry run: maker for no-page, try 1, approach 0\nresult: ok\nposted numbers to: no page\ncost: 0.25 usd (simulated)\n",
+  "make-4/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"outside-1\",\n  \"try\": 3,\n  \"approach\": 0\n}",
+  "make-4/transcript.txt": "dry run: maker for outside-1, try 3, approach 0\nresult: ok\nposted numbers to: tests\ncost: 0.25 usd (simulated)\n",
+  "make-5/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"plain\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "make-5/transcript.txt": "dry run: maker for plain, try 1\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "make-6/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"lower-int\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "make-6/transcript.txt": "dry run: maker for lower-int, try 1, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "make-7/outputs/dryrun.json": "{\n  \"ok\": true,\n  \"task\": \"round\",\n  \"try\": 1,\n  \"approach\": 0\n}",
+  "make-7/transcript.txt": "dry run: maker for round, try 1, approach 0\nresult: ok\nposted numbers to: orders\ncost: 0.25 usd (simulated)\n",
+  "red-1/transcript.txt": "dry run: redteam for trace-ops, try 1\nresult: ok\ncost: 0.25 usd (simulated)\n"
+ },
+ "specs": [
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model",
+     "compare-to-reference"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 1,
+    "writes": [
+     "library",
+     "orders"
+    ]
+   },
+   "name": "make-1",
+   "role": "maker",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "kind": "make",
+    "lower": [
+     {
+      "key": "pick-plan/mvm_energy_pj",
+      "rung": "ref",
+      "value": 100.0
+     }
+    ],
+    "run": 3,
+    "rung": "model",
+    "try": 2,
+    "writes": [
+     "tests",
+     "library"
+    ]
+   },
+   "name": "make-2",
+   "role": "maker",
+   "task": "pick-plan"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "kind": "lab",
+    "rung": "spice",
+    "try": 1,
+    "writes": [
+     "library"
+    ]
+   },
+   "name": "lab-1",
+   "role": "maker",
+   "task": "lab-x"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "kind": "make",
+    "try": 1,
+    "writes": []
+   },
+   "name": "make-3",
+   "role": "maker",
+   "task": "no-page"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Q?",
+    "kind": "outside",
+    "try": 3,
+    "writes": [
+     "tests"
+    ]
+   },
+   "name": "make-4",
+   "role": "maker",
+   "task": "outside-1"
+  },
+  {
+   "meta": {},
+   "name": "make-5",
+   "role": "maker",
+   "task": "plain"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "kind": "make",
+    "lower": [
+     {
+      "rung": "ref",
+      "value": 7
+     }
+    ],
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "make-6",
+   "role": "maker",
+   "task": "lower-int"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which?",
+    "decision": null,
+    "round": 2,
+    "seal": false,
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "make-7",
+   "role": "maker",
+   "task": "round"
+  },
+  {
+   "meta": {
+    "canary": "CANARY-123",
+    "try": 2
+   },
+   "name": "check-1",
+   "role": "checker",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "canary": "",
+    "missing_rulers": [
+     "check-em",
+     "seal-tests"
+    ],
+    "run": 2,
+    "try": 1
+   },
+   "name": "check-2",
+   "role": "checker",
+   "task": "pick-plan"
+  },
+  {
+   "meta": {},
+   "name": "red-1",
+   "role": "redteam",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "council_step": "answer",
+    "options": [
+     "more budget",
+     "another approach",
+     "the fallback",
+     "park the order"
+    ],
+    "round": 2,
+    "seat": "dryrun-a"
+   },
+   "name": "council-1",
+   "role": "council",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "council_step": "answer",
+    "options": [
+     "keep the ruler",
+     "accept the change"
+    ],
+    "seat": "dryrun-b"
+   },
+   "name": "council-2",
+   "role": "council",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "council_step": "rank",
+    "labels": [
+     "A",
+     "B",
+     "C"
+    ],
+    "seat": "dryrun-c"
+   },
+   "name": "council-3",
+   "role": "council",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "council_step": "vote",
+    "options": [
+     "more budget",
+     "another approach",
+     "the fallback"
+    ],
+    "round": 1,
+    "seat": "dryrun-b"
+   },
+   "name": "council-4",
+   "role": "council",
+   "task": "trace-ops"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-0",
+   "role": "maker",
+   "task": "bulk-task-0"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 2,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-1",
+   "role": "maker",
+   "task": "bulk-task-1"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 3,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-2",
+   "role": "maker",
+   "task": "bulk-task-2"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-3",
+   "role": "maker",
+   "task": "bulk-task-3"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 2,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-4",
+   "role": "maker",
+   "task": "bulk-task-4"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 3,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-5",
+   "role": "maker",
+   "task": "bulk-task-5"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-6",
+   "role": "maker",
+   "task": "bulk-task-6"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 2,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-7",
+   "role": "maker",
+   "task": "bulk-task-7"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 3,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-8",
+   "role": "maker",
+   "task": "bulk-task-8"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 1,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-9",
+   "role": "maker",
+   "task": "bulk-task-9"
+  },
+  {
+   "meta": {
+    "approach": 0,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": true,
+    "try": 2,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-10",
+   "role": "maker",
+   "task": "bulk-task-10"
+  },
+  {
+   "meta": {
+    "approach": 1,
+    "council_rule": "Which option?",
+    "kind": "make",
+    "missing_tools": [
+     "trace-model"
+    ],
+    "rung": "guess",
+    "seal": false,
+    "try": 3,
+    "writes": [
+     "orders"
+    ]
+   },
+   "name": "bulk-11",
+   "role": "maker",
+   "task": "bulk-task-11"
+  }
+ ]
+}

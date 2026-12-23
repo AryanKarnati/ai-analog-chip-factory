@@ -1,0 +1,80 @@
+{
+ "signatures": {
+  "call": [
+   {
+    "default": false,
+    "kind": "POSITIONAL_ONLY",
+    "name": "path"
+   },
+   {
+    "default": false,
+    "kind": "POSITIONAL_ONLY",
+    "name": "function"
+   },
+   {
+    "default": false,
+    "kind": "VAR_POSITIONAL",
+    "name": "args"
+   },
+   {
+    "default": true,
+    "kind": "KEYWORD_ONLY",
+    "name": "timeout"
+   },
+   {
+    "default": false,
+    "kind": "VAR_KEYWORD",
+    "name": "kwargs"
+   }
+  ],
+  "calls": [
+   {
+    "default": false,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "path"
+   },
+   {
+    "default": false,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "function"
+   },
+   {
+    "default": false,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "many"
+   },
+   {
+    "default": true,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "timeout"
+   }
+  ],
+  "run": [
+   {
+    "default": false,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "argv"
+   },
+   {
+    "default": true,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "timeout"
+   },
+   {
+    "default": true,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "files"
+   },
+   {
+    "default": true,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "input"
+   },
+   {
+    "default": true,
+    "kind": "POSITIONAL_OR_KEYWORD",
+    "name": "check"
+   }
+  ]
+ }
+}
