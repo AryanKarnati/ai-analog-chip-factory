@@ -578,14 +578,15 @@ fn test_check_tests_keeps_a_passing_part_with_other_problems() {
 
 // selftest_ruler (DESIGN.md §5.5 A)
 
-const GOOD_RULER: &str = "import argparse, json, sys\n\
-p = argparse.ArgumentParser(description='a ruler')\n\
-p.add_argument('--selftest', action='store_true')\n\
-a = p.parse_args()\n\
-if a.selftest:\n\
-    print('selftest ok')\n\
-else:\n\
-    print(json.dumps({'value': 1}))\n";
+const GOOD_RULER: &str = r#"import argparse, json, sys
+p = argparse.ArgumentParser(description='a ruler')
+p.add_argument('--selftest', action='store_true')
+a = p.parse_args()
+if a.selftest:
+    print('selftest ok')
+else:
+    print(json.dumps({'value': 1}))
+"#;
 
 #[test]
 fn test_selftest_ruler_is_none_when_help_and_selftest_pass() {

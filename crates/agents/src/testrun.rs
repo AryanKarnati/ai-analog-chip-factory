@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -229,7 +229,7 @@ fn run_names(round: &Round, part_name: &str, files: &Files, names: &[String], ou
 fn make_folder(part_name: &str, hidden_root: Option<&Path>) -> Result<tempfile::TempDir, String> {
     let prefix = format!("factory-{part_name}-");
     let mut builder = tempfile::Builder::new();
-    builder.prefix(&prefix);
+    builder.prefix(&prefix).permissions(fs::Permissions::from_mode(0o700));
     let made = match hidden_root {
         Some(dir) => fs::create_dir_all(dir).and_then(|()| builder.tempdir_in(dir)),
         None => builder.tempdir(),
