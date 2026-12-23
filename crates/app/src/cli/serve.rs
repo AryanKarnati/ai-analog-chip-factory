@@ -4,6 +4,7 @@ use super::{Console, Serve, open_with_agents};
 use crate::server::{self, App};
 use factory_core::{Error, Result};
 use factory_guard::Place;
+use factory_guard::Limits;
 use factory_guard::crash::RunLock;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -38,10 +39,9 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     keep_beating(&lock);
     con.say(format!("The factory is on {address}"));
     con.say("Open this address in your browser. Ctrl+C here stops the factory.");
-    con.say(format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped \
-                     alone.", gb(limits.total), gb(limits.per_job)));
+    con.say(memory_line(limits));
     for id in paused {
-        con.say(format!("{id} waits for you: the factory was cut off while it ran. Press Start on its page to go on."));
+        con.say(waiting_line(&id));
     }
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");
@@ -60,7 +60,7 @@ fn allowed_hosts(args: &Serve) -> Result<Vec<String>> {
 }
 
 /// Tells the lock file once a minute that the factory still runs, for as long as the lock is held.
-fn keep_beating(lock: &Arc<RunLock>) {
+pub(super) fn keep_beating(lock: &Arc<RunLock>) {
     let lock = Arc::downgrade(lock);
     std::thread::spawn(move || {
         loop {
@@ -71,8 +71,19 @@ fn keep_beating(lock: &Arc<RunLock>) {
     });
 }
 
-fn gb(bytes: u64) -> f64 {
+pub(super) fn gb(bytes: u64) -> f64 {
     bytes as f64 / factory_guard::GB as f64
+}
+
+/// The memory line of a start: what all agents may use together, and what each may use.
+pub(super) fn memory_line(limits: Limits) -> String {
+    format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped alone.",
+            gb(limits.total), gb(limits.per_job))
+}
+
+/// What a person reads about an order that was paused by a crash.
+pub(super) fn waiting_line(id: &str) -> String {
+    format!("{id} waits for you: the factory was cut off while it ran. Press Start on its page to go on.")
 }
 
 #[cfg(test)]
