@@ -3,7 +3,7 @@
 use super::files;
 use super::judge::whole;
 use super::read::text;
-use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, P8_BREACH, REJECTED_AGAIN, TaskLoop, Tests, short};
+use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, REJECTED_AGAIN, TaskLoop, Tests, short};
 use factory_agents::prompts::{self, MakerPrompt};
 use factory_agents::testrun;
 use factory_core::contracts::{AgentCall, AgentResult, Attempt, MAKER_SCHEMA, Step, TaskDef, schema_problem};
