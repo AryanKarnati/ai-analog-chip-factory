@@ -301,7 +301,7 @@ impl TaskLoop {
 
     /// The case a failed test gives the next try. A hidden case that holds a sealed item becomes a fixed sentence, because cases
     /// are stored, journaled and read by makers (§5.5 H, Y).
-    fn case(&self, job: &Job, outcome: &TestOutcome) -> Flow<String> {
+    pub(crate) fn case(&self, job: &Job, outcome: &TestOutcome) -> Flow<String> {
         let case = outcome.case.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| "The test failed.".into());
         let Some(first) = outcome.details.iter().find(|d| !py::truthy(&d["passed"])) else {
             return Ok(case);
