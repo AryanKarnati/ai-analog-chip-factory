@@ -7,4 +7,6 @@ pub mod server;
 pub mod taskloop;
 
 #[cfg(test)]
+mod e2e_tests;
+#[cfg(test)]
 mod web_tests;
