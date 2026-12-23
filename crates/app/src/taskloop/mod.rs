@@ -23,6 +23,9 @@ mod tests_basics;
 #[cfg(test)]
 mod tests_rules;
 
+#[cfg(test)]
+mod tests_reruns;
+
 use factory_agents::council::{Council, Decide, Question};
 use factory_agents::foundry::{FoundryFactory, make_foundry};
 use factory_agents::machine::Machine;
