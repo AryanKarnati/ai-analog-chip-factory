@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
-const PREDICTIONS_CHANGED: &str = "The predictions changed after the signature.";
+pub(crate) const PREDICTIONS_CHANGED: &str = "The predictions changed after the signature.";
 /// Something before the signature is being redone: the files are not sent (§5.5 T).
 const NOT_SENT: &str = "Something before the signature is being redone, so the files were not sent to the foundry.";
 
@@ -64,7 +64,7 @@ impl TaskLoop {
     /// Copies the artifacts, adds signature.json, predictions.json and manifest.json (sha256 of every file). Returns the
     /// signatures. Each artifact keeps its path relative to its producing task: <task>/<file>, so two tasks' files with the
     /// same name never collide in the bundle.
-    fn build_bundle(&self, job: &Job, bundle: &Path) -> Flow<Map<String, Value>> {
+    pub(crate) fn build_bundle(&self, job: &Job, bundle: &Path) -> Flow<Map<String, Value>> {
         reset(bundle)?;
         let order_dir = self.runs_dir.join(job.oid());
         for (producer, f) in self.bundle_files(job)? {
@@ -96,7 +96,7 @@ impl TaskLoop {
 
     /// The numbers of the signed tasks that the bundle does not carry (predict-lock), as the signature covered them. Returns
     /// (predictions by task, whether one of them moved after the signature) (round 7).
-    fn predictions(&self, job: &Job, signatures: &Map<String, Value>, producers: &HashSet<String>)
+    pub(crate) fn predictions(&self, job: &Job, signatures: &Map<String, Value>, producers: &HashSet<String>)
                    -> Flow<(Map<String, Value>, bool)> {
         let mut found = Map::new();
         let mut moved = false;
