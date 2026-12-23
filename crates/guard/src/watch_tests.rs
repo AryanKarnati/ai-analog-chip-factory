@@ -62,7 +62,9 @@ fn test_low_memory_stops_largest_program_of_largest_job_after_two_looks() {
     job_b.enter(&mut b_only);
     let mut b_only = KillOnDrop(b_only.spawn().expect("spawns"));
     let mut outside = KillOnDrop(holding(80).spawn().expect("spawns"));
-    std::thread::sleep(Duration::from_millis(1500));
+    for (child, mb) in [(&a_large, 60), (&a_small, 20), (&b_only, 10), (&outside, 80)] {
+        until_it_holds(child, mb);
+    }
 
     let mut watcher = Watcher::default();
     low.store(true, Ordering::SeqCst);
@@ -93,9 +95,17 @@ fn test_memory_in_shared_mappings_is_counted_too() {
          m.write(b'x' * (60 << 20)); time.sleep(6)",
     );
     let child = KillOnDrop(shared.spawn().expect("spawns"));
-    std::thread::sleep(Duration::from_millis(1500));
+    until_it_holds(&child, 60);
     let mem = status_memory(child.0.id() as i32).expect("the process has a status");
     assert!(mem >= 50 * MB, "shared pages must count: {mem}");
+}
+
+/// Waits until the program has taken its memory, for at most 5 seconds: on a busy computer it takes a while.
+fn until_it_holds(child: &KillOnDrop, mb: u64) {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while status_memory(child.0.id() as i32).is_none_or(|mem| mem < mb * MB) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Looks at the jobs (as the watch does every half second) until `done` says so, for at most 10 seconds.
@@ -260,10 +270,12 @@ fn test_a_memfd_that_a_program_maps_is_counted_once() {
     program.arg("-c").arg(
         "import os, mmap, time\nfd = os.memfd_create('blob')\nos.ftruncate(fd, 100 << 20)\n\
          m = mmap.mmap(fd, 100 << 20)\nchunk = b'x' * (1 << 20)\nfor i in range(100): m[i << 20:(i + 1) << 20] = chunk\n\
-         time.sleep(6)",
+         print('full', flush=True)\ntime.sleep(6)",
     );
-    let mut child = KillOnDrop(program.spawn().expect("python starts"));
-    std::thread::sleep(Duration::from_millis(1500));
+    let mut child = KillOnDrop(program.stdout(std::process::Stdio::piped()).spawn().expect("python starts"));
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.0.stdout.as_mut().unwrap()), &mut line).unwrap();
+    assert_eq!(line, "full\n");
     let pid = child.0.id() as i32;
     let programs = watched_programs(vec![proc_now(pid).expect("alive")], 0, 0);
     let mem = programs[0].mem;
@@ -309,7 +321,9 @@ fn test_a_job_over_its_limit_loses_programs_until_it_is_under() {
         job.enter(&mut program);
         kids.push(KillOnDrop(program.spawn().expect("python starts")));
     }
-    std::thread::sleep(Duration::from_millis(1500));
+    for kid in &kids {
+        until_it_holds(kid, 40);
+    }
     Watcher::default().tick(&guard.shared);
     assert_eq!(killed_by_signal(&mut kids), 2, "160 MB over 100 MB: two programs stop, 80 MB is left");
     assert_eq!(job.memory_kills(), 2);
