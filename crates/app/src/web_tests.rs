@@ -622,9 +622,10 @@ fn test_the_start_box_says_one_after_another_only_for_several_approaches_in_turn
     if !node_ready() {
         return;
     }
+    let bp = site().get("/api/blueprint").json();
     let line = |approaches: u64, in_turn: bool| page(
         &format!("startLines({{pool_size: 10, approaches: {approaches}, cap_usd: 5, order_cap_usd: 0, \
-                  approaches_in_turn: {in_turn}}})[0]"), json!({}));
+                  approaches_in_turn: {in_turn}}})[0]"), json!({"bp": bp}));
     assert_eq!(line(3, true), json!("Loops working at once: 10. Approaches each try makes: 3, one after another."));
     assert_eq!(line(1, true), json!("Loops working at once: 10. Approaches each try makes: 1."));
     assert_eq!(line(3, false), json!("Loops working at once: 10. Approaches each try makes: 3."));
