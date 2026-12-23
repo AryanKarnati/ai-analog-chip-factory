@@ -55,6 +55,17 @@ fn test_away_ordinary_failure_is_not_away() {
     assert_eq!(away_reason("bad request", Some(&json!(400)), false, "Claude", "claude"), None);
 }
 
+/// An agent's own Python error must not hold the whole order as if there were no network.
+#[test]
+fn a_missing_file_is_not_a_missing_network() {
+    let own = "FileNotFoundError: [Errno 2] No such file or directory: 'outputs/a.json'";
+    assert_eq!(away_reason(own, None, false, "Claude", "claude"), None);
+    for text in ["getaddrinfo ENOTFOUND api.anthropic.com", "connect ECONNREFUSED 127.0.0.1:443", "read ECONNRESET", "Connection error."] {
+        let reason = away_reason(text, None, false, "Claude", "claude");
+        assert_eq!(reason.as_deref(), Some("Claude could not be reached."), "{text}");
+    }
+}
+
 #[test]
 fn test_first_sentence_joins_lines_and_cuts_at_n() {
     assert_eq!(first_sentence("a\n  b\tc", 160), "a b c");

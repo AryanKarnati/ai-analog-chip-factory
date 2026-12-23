@@ -80,7 +80,8 @@ def answer(prompt, task, role):
     wrong = False
     if role == "checker":
         kept = "YOUR EARLIER TEST is already in" in prompt
-        assert kept == Path("tests/hidden/test_hidden.py").exists(), "the earlier test and the prompt do not agree"
+        earlier = [p for p in Path("tests").glob("*/*.py") if p.name != "made.py"]
+        assert kept == any(p.parent.name == "hidden" for p in earlier), "the earlier test and the prompt do not agree"
         canary = re.search(r"Put this canary in a comment in every hidden file: (\S+)", prompt).group(1)
         sealed = re.search(r"SEALED ITEMS: (.*?)\. Hidden tests", prompt)
         names = [n.strip() for n in sealed.group(1).split(",")] if sealed else []
@@ -88,7 +89,10 @@ def answer(prompt, task, role):
         files = {"tests/open/test_open.py": OPEN_TEST % {"no_pages": "PAGES YOU MAY WRITE: none" in prompt or None},
                  "tests/hidden/test_hidden.py": HIDDEN_TEST % {
                      "canary": canary, "sealed": check, "forbidden": os.environ.get("FAKE_CREW_FORBIDDEN", "")}}
-        same = kept and all(Path(name).read_text(encoding="utf-8") == text for name, text in files.items())
+        same = kept and all(Path(name).exists() and Path(name).read_text(encoding="utf-8") == text for name, text in files.items())
+        for p in earlier:               # the test of a real checker, in an order that the crew takes over
+            if str(p) not in files:
+                p.unlink()
         for name, text in files.items():
             write(name, text)
         rulers = []

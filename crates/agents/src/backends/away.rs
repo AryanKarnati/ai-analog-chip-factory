@@ -20,7 +20,8 @@ static TEXT_RULES: LazyLock<[(&str, Regex); 4]> = LazyLock::new(|| {
         (LOGIN_MESSAGE, re(r"not logged in|please run /login|invalid api key|authentication")),
         (LIMIT_MESSAGE, re(r"usage limit|limit reached|hit your .{0,40}limit|rate limit|credit balance")),
         (BUSY_MESSAGE, re(r"overloaded")),
-        (NETWORK_MESSAGE, re(r"connection error|econnrefused|enotfound|network error")),
+        // whole words: Python's "FileNotFoundError" has the letters of ENOTFOUND in it
+        (NETWORK_MESSAGE, re(r"connection error|\becon(?:nrefused|nreset)\b|\benotfound\b|network error")),
     ]
 });
 
