@@ -3,7 +3,7 @@
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
@@ -12,6 +12,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The unix time in seconds, as Python's `time.time()`.
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// One line for the person at the terminal. When the terminal is closed nothing happens: `eprintln!` would panic then.
+pub fn note(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// True when whoever started the factory said that it goes on after its terminal is closed (`nohup`). Ask before anything
+/// catches the signal.
+pub fn outlives_terminal() -> bool {
+    // SAFETY: without a new action, sigaction only reads the present one into `now`, which is large enough for it.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// A flag that one thread sets and others see or wait for (Python's `threading.Event`). It is never cleared.

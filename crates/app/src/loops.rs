@@ -3,7 +3,7 @@
 
 use crate::taskloop::TaskLoop;
 use factory_core::Result;
-use factory_core::util::{Signal, now};
+use factory_core::util::{Signal, note, now};
 use factory_engine::Engine;
 use factory_guard::Guard;
 use parking_lot::Mutex;
@@ -114,7 +114,7 @@ impl LoopPool {
     /// Cancels the agents in flight, asks every loop to stop, then waits up to `timeout` in total.
     pub fn stop(&self, timeout: Duration) {
         if catch_unwind(AssertUnwindSafe(|| self.work.cancel_all())).is_err() {
-            eprintln!("could not cancel the agents in flight");
+            note("could not cancel the agents in flight");
         }
         let everyone: Vec<Rec> = {
             let mut st = self.state.lock();
@@ -197,7 +197,7 @@ impl LoopPool {
                 true
             }
             Err(e) => {
-                eprintln!("{id} could not start: {e}");
+                note(format!("{id} could not start: {e}"));
                 false
             }
         }
@@ -269,7 +269,7 @@ impl LoopPool {
             }
             st.reported.insert(text.to_string(), at);
         }
-        eprintln!("{text}");
+        note(text);
     }
 }
 
@@ -331,7 +331,7 @@ impl Supervisor {
         });
         match spawned {
             Ok(thread) => *running = Some(Running { stop, ended, thread }),
-            Err(e) => eprintln!("the supervisor could not start: {e}"),
+            Err(e) => note(format!("the supervisor could not start: {e}")),
         }
     }
 
@@ -357,11 +357,11 @@ impl Running {
 fn refresh_open(engine: &Engine) {
     let ids = match engine.open_orders() {
         Ok(ids) => ids,
-        Err(e) => return eprintln!("could not list the open orders: {e}"),
+        Err(e) => return note(format!("could not list the open orders: {e}")),
     };
     for oid in ids {
         if let Err(e) = engine.refresh(&oid) {
-            eprintln!("refresh failed for {oid}: {e}");
+            note(format!("refresh failed for {oid}: {e}"));
         }
     }
 }

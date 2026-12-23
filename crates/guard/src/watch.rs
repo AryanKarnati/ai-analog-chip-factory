@@ -2,6 +2,7 @@
 //! With or without control groups, it stops the largest program of the largest job when the computer runs short of memory.
 use crate::groups;
 use crate::queue::{self, JobRec, Shared};
+use factory_core::util::note;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -81,7 +82,7 @@ pub(crate) fn spawn(shared: &Arc<Shared>) {
         }
     });
     if started.is_err() {
-        eprintln!("The guard could not start its watch thread.");
+        note("The guard could not start its watch thread.");
     }
 }
 

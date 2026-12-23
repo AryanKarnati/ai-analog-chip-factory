@@ -22,8 +22,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, middleware};
 use factory_core::contracts::OrderRow;
+use factory_core::util::outlives_terminal;
 use factory_core::{Error, py};
 use serde_json::{Map, Value, json};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -99,6 +101,7 @@ impl App {
 /// Answers requests until the person stops the factory: Ctrl+C, a stop signal, or the terminal closes. The loops and the agents
 /// have stopped when it returns. A second Ctrl+C ends it at once.
 pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::Result<()> {
+    let stays = outlives_terminal();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?;
     let served: std::io::Result<()> = runtime.block_on(async {
         listener.set_nonblocking(true)?;
@@ -110,10 +113,11 @@ pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::R
         let answer = axum::serve(listener, app.router()).with_graceful_shutdown(asked(stopped.clone()));
         let guard = app.factory.guard.clone();
         tokio::spawn(async move {
-            stop_signal().await;
-            println!("Stopping: the agents at work are stopped, and everything that is finished is kept.");
+            stop_signal(stays).await;
+            // a closed terminal takes no text: `println!` would panic, and the factory would not stop
+            let _ = writeln!(std::io::stdout(), "Stopping: the agents at work are stopped, and everything that is finished is kept.");
             let _ = stop.send(true);
-            stop_signal().await;
+            stop_signal(stays).await;
             guard.stop_all();
             std::process::exit(130);
         });
@@ -127,9 +131,10 @@ pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::R
     Ok(served?)
 }
 
-/// Comes back when the factory is asked to stop.
-async fn stop_signal() {
-    let kinds = [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()];
+/// Comes back when the factory is asked to stop. A closed terminal asks for it too, unless the factory `stays`.
+async fn stop_signal(stays: bool) {
+    let closed = if stays { SignalKind::terminate() } else { SignalKind::hangup() };
+    let kinds = [SignalKind::interrupt(), SignalKind::terminate(), closed];
     let [Ok(mut a), Ok(mut b), Ok(mut c)] = kinds.map(signal) else {
         return std::future::pending().await;        // no signals here: the default ends the program
     };

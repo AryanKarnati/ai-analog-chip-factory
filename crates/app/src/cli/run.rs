@@ -11,6 +11,7 @@ use crate::factory::Factory;
 use crate::loops::{LoopPool, Supervisor, Work};
 use factory_core::contracts::{OrderRow, OrderStatus, Settings};
 use factory_core::py;
+use factory_core::util::outlives_terminal;
 use factory_core::{Error, Result, presets};
 use factory_guard::{Guard, Place};
 use factory_guard::crash::RunLock;
@@ -244,7 +245,8 @@ impl Stops {
         STOPS.store(0, Ordering::SeqCst);
         let handler = on_stop as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: `handler` only touches an atomic and calls _exit (see on_stop).
-        let before = STOP_SIGNALS.iter().map(|&signal| (signal, unsafe { libc::signal(signal, handler) })).collect();
+        let before = STOP_SIGNALS.iter().filter(|s| **s != libc::SIGHUP || !outlives_terminal())
+            .map(|&signal| (signal, unsafe { libc::signal(signal, handler) })).collect();
         let over = Arc::new(AtomicBool::new(false));
         let ended = over.clone();
         thread::spawn(move || {

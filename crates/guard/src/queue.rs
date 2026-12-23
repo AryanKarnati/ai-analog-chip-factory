@@ -1,6 +1,6 @@
 //! The queue (3.3): who may start, the books of the running jobs, and the computer's free memory.
 use crate::{groups, watch, Kind, Limits, MB};
-use factory_core::util::{now, token_hex, Signal};
+use factory_core::util::{note, now, token_hex, Signal};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::fs;
@@ -268,7 +268,7 @@ impl Shared {
             Some(jobs) => match groups::make_job(jobs, id, per_job) {
                 Ok(dir) => Some(dir),
                 Err(err) => {
-                    eprintln!("The guard could not make a group for {label} ({err}), so it watches this job itself.");
+                    note(format!("The guard could not make a group for {label} ({err}), so it watches this job itself."));
                     None
                 }
             },

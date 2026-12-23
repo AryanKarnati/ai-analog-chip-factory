@@ -18,7 +18,7 @@ pub mod place;
 pub mod queue;
 pub mod watch;
 
-use factory_core::util::Signal;
+use factory_core::util::{Signal, note};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io;
@@ -112,7 +112,7 @@ impl Guard {
             Place::Groups(jobs) => match groups::set_total(&jobs, limits.total) {
                 Ok(()) => Some(jobs),
                 Err(err) => {
-                    eprintln!("The guard could not limit the jobs ({err}), so it watches them itself.");
+                    note(format!("The guard could not limit the jobs ({err}), so it watches them itself."));
                     None
                 }
             },
