@@ -280,6 +280,7 @@ impl TaskLoop {
         let verify: Option<&dyn Fn(&Path) -> Vec<String>> = if ap.earlier { None } else { Some(&rules) };
         let bench = job.bench(&inp.sealed, job.settings.test_timeout_s);
         let outcome = self.tester.run(&bench, &tests.parts(), &ap.folder, &answer, &inp.folder, verify);
+        job.run.beat(None, None)?;        // a test that was cancelled while it waited for memory says nothing about the result
         if let Some(text) = self.breached(job, &ap.folder)? {
             return self.breach(job, ap, text);
         }

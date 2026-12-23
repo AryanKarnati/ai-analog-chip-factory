@@ -161,7 +161,7 @@ pub fn copy_folder(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stderr = String::from_utf8_lossy(&done.stderr);
-    Err(io::Error::other(format!("{name}/ could not be copied: {}", py::head(py_strip(&stderr), 300))))
+    Err(io::Error::other(format!("{name}/ could not be copied: {}", py::head(py::strip(&stderr), 300))))
 }
 
 /// Puts made.py beside the tests in this folder. The factory's own always replaces one that is there.
@@ -343,7 +343,7 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
     run.metrics = obj.get("metrics").and_then(Value::as_object).cloned().unwrap_or_default();
     let joined = if stderr.is_empty() { stdout.clone() } else { format!("{stdout}\n{stderr}") };
     run.tail = tail_of(&joined);
-    run.json_case = obj.get("case").and_then(Value::as_str).map(py_strip).filter(|c| !c.is_empty()).map(str::to_string);
+    run.json_case = obj.get("case").and_then(Value::as_str).map(py::strip).filter(|c| !c.is_empty()).map(str::to_string);
     run.passed = got.exit == Some(0) && obj.get("pass") == Some(&Value::Bool(true));
     run.fault = fault_text(got.exit, obj.get("pass"), &stderr);
     Ok(run)
@@ -548,7 +548,7 @@ fn strip_folder(text: &str, root: &Path) -> String {
 
 /// The last non-empty line of stdout, when it is a JSON object.
 fn last_json_object(stdout: &str) -> Option<Map<String, Value>> {
-    let line = split_lines(stdout).into_iter().rev().find(|line| !py_strip(line).is_empty())?;
+    let line = split_lines(stdout).into_iter().rev().find(|line| !py::strip(line).is_empty())?;
     match loads(line) {
         Ok(Value::Object(object)) => Some(object),
         _ => None,
@@ -559,7 +559,7 @@ fn last_json_object(stdout: &str) -> Option<Map<String, Value>> {
 fn tail_of(output: &str) -> String {
     let lines = split_lines(output);
     let start = lines.len().saturating_sub(TAIL_LINES);
-    py_rstrip(&lines[start..].join("\n")).to_string()
+    py::strip_end(&lines[start..].join("\n")).to_string()
 }
 
 /// Python's str.splitlines: the line breaks of Python (not only \n).
@@ -584,29 +584,6 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// Python's str.strip(): whitespace at both ends, the separators \x1c to \x1f included.
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(py_space)
-}
-
-fn py_rstrip(text: &str) -> &str {
-    text.trim_end_matches(py_space)
-}
-
-/// The characters that Python's str.split() and str.strip() take for whitespace.
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
-}
-
-fn one_line(text: &str) -> String {
-    text.split(py_space).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
-}
-
-/// The one-line form of a text, cut to n characters (as Python's " ".join(text.split())[:n]).
-fn short(text: &str, n: usize) -> String {
-    py::head(&one_line(text), n).to_string()
-}
-
 /// The outcome of a test whose wait for memory was cancelled: it did not run, so it is not a failure of the test.
 fn not_run() -> TestOutcome {
     TestOutcome { case: Some(NOT_RUN.into()), fault: Some(NOT_RUN.into()), ..TestOutcome::default() }
@@ -614,7 +591,7 @@ fn not_run() -> TestOutcome {
 
 /// The outcome for a test that did not start.
 fn could_not_start(reason: &str) -> TestOutcome {
-    TestOutcome { case: Some(format!("The test could not start: {}", short(reason, 200))), ..TestOutcome::default() }
+    TestOutcome { case: Some(format!("The test could not start: {}", py::one_line(reason, 200))), ..TestOutcome::default() }
 }
 
 /// The first link in outputs/ that leads out of it: it could show a sealed file, and nothing is posted by it. Returns
@@ -706,7 +683,7 @@ fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s:
             Ok(res) => res,
             Err(exc) => {
                 all_passed = false;
-                problems.push(format!("{name} could not start: {}.", short(exc, 200)));
+                problems.push(format!("{name} could not start: {}.", py::one_line(exc, 200)));
                 continue;
             }
         };
@@ -783,7 +760,7 @@ fn check_texts(job: &Job, bench: &Bench, python: &str, parts: &[Part], limit_s: 
         return Err(format!("it did not finish in {} s", py::fmt_g(limit_s)));
     }
     if got.exit != Some(0) {
-        let last = split_lines(&got.stderr).into_iter().map(py_strip).filter(|l| !l.is_empty()).last();
+        let last = split_lines(&got.stderr).into_iter().map(py::strip).filter(|l| !l.is_empty()).last();
         return Err(last.map_or_else(|| format!("it ended with exit code {}", exit_text(got.exit)), str::to_string));
     }
     serde_json::from_str(&got.stdout).map_err(|e| e.to_string())
@@ -794,10 +771,6 @@ fn py_names(files: &Files) -> Vec<String> {
     let mut names: Vec<String> = files.keys().filter(|name| name.ends_with(".py")).cloned().collect();
     names.sort();
     names
-}
-
-fn all_test_names(parts: &[Part]) -> Vec<String> {
-    parts.iter().flat_map(|(_, files)| test_names(files)).collect()
 }
 
 /// The module names of the "No module named" lines of a stderr.
@@ -851,7 +824,7 @@ fn selftest_within(bench: &Bench, path: &Path, timeout_s: f64) -> Option<String>
         }
         if got.exit != Some(0) {
             let text = format!("{}\n{}", got.stdout, got.stderr);
-            let last = split_lines(&text).into_iter().map(py_strip).filter(|l| !l.is_empty()).last()
+            let last = split_lines(&text).into_iter().map(py::strip).filter(|l| !l.is_empty()).last()
                 .map_or_else(|| "no output".to_string(), str::to_string);
             return Some(format!("{name} {flag} failed with exit code {}: {last}", exit_text(got.exit)));
         }

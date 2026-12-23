@@ -1072,7 +1072,6 @@ fn test_a_case_is_stripped_the_way_python_strips_it() {
     let script = r#"print('{"pass": false, "case": "\\u001cbad\\u001c"}')"#;
     let out = run(&bench(30.0), &[part!("open", [("test_a.py", script)])], &approach(tmp.path(), &[]), &json!({}));
     assert_eq!(out.case.as_deref(), Some("bad"));
-    assert_eq!(py_strip("\u{1c} a \u{1f}"), "a");
 }
 
 // the outcome's fault and the maker's programs in the second sandbox

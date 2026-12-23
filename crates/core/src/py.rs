@@ -329,6 +329,11 @@ pub fn strip(text: &str) -> &str {
     text.trim_matches(space)
 }
 
+/// `text.rstrip()`
+pub fn strip_end(text: &str) -> &str {
+    text.trim_end_matches(space)
+}
+
 /// `" ".join(text.split())[:limit]`: the text on one line, cut to `limit` characters.
 pub fn one_line(text: &str, limit: usize) -> String {
     let line = text.split(space).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
