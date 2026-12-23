@@ -18,10 +18,9 @@ mod testfirst;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
-mod tests_basics;
-
-#[cfg(test)]
 mod tests_councils;
+#[cfg(test)]
+mod tests_basics;
 
 #[cfg(test)]
 mod tests_reruns;
