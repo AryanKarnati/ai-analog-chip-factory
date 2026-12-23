@@ -233,7 +233,7 @@ impl Engine {
                 change.note = Some(note.into());
             }
             if order.status == OrderStatus::Parked && status == OrderStatus::Running {
-                self.lift_limits(order_id, &mut change)?;
+                self.lift_limits(order_id, &order.settings, &mut change)?;
             }
             self.kept.lock().holds.remove(order_id);
             self.store.update_order(order_id, change)?;
@@ -249,7 +249,7 @@ impl Engine {
     }
 
     /// Resumed after the council parked it: fresh error and council counts, and every limit that was reached is doubled.
-    fn lift_limits(&self, order_id: &str, change: &mut OrderUpdate) -> Result<()> {
+    fn lift_limits(&self, order_id: &str, stored: &Value, change: &mut OrderUpdate) -> Result<()> {
         for mut st in self.store.list_states(order_id)? {
             if st.councils != 0 || st.errors != 0 {
                 // a person looked at it: fresh error and council counts
@@ -266,14 +266,18 @@ impl Engine {
             }
             self.store.put_entry(order_id, "orders", &format!("stage-cap/{stage}"), &json!(cap), Put::by("person"))?;
         }
-        let mut cfg = self.order_settings(order_id)?;
+        let mut cap = Settings::from_value(stored).order_cap_usd;
         let spent = self.spent(order_id)?;
-        if cfg.order_cap_usd > 0.0 && spent >= cfg.order_cap_usd {
-            // resumed at its limit: double it past what is spent
-            while cfg.order_cap_usd <= spent {
-                cfg.order_cap_usd *= 2.0;
+        if cap > 0.0 && spent >= cap {
+            // resumed at its limit: double it past what is spent. Only that key of the stored record changes.
+            while cap <= spent {
+                cap *= 2.0;
             }
-            change.settings = Some(cfg.to_value());
+            let mut record = stored.clone();
+            if let Some(map) = record.as_object_mut() {
+                map.insert("order_cap_usd".into(), json!(cap));
+            }
+            change.settings = Some(record);
         }
         Ok(())
     }
@@ -395,7 +399,7 @@ impl Engine {
     /// What the order has spent over all its runs (the sum of every task's spent_total_usd).
     pub fn spent(&self, order_id: &str) -> Result<f64> {
         let _lock = self.store.lock();
-        Ok(self.states(order_id)?.values().map(|st| st.spent_total_usd).sum())
+        Ok(py::sum(self.states(order_id)?.values().map(|st| st.spent_total_usd)))
     }
 
     /// Per stage: spend over all runs of its tasks, and the cap (DESIGN 5.5 cost schedule).

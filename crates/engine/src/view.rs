@@ -86,7 +86,7 @@ impl Engine {
             .iter()
             .map(|e| serde_json::to_value(e).map_err(|err| Error::other(err.to_string())))
             .collect::<Result<Vec<Value>>>()?;
-        let spent: f64 = states.values().map(|st| st.spent_total_usd).sum();
+        let spent = factory_core::py::sum(states.values().map(|st| st.spent_total_usd));
         let settings = Settings::from_value(&order.settings);
         let stages: Map<String, Value> = self
             .stage_money(order_id)?
