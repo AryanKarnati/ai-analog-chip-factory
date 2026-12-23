@@ -3,7 +3,7 @@
 use super::files;
 use super::judge::whole;
 use super::read::text;
-use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, REJECTED_AGAIN, TaskLoop, Tests, short};
+use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, P8_BREACH, REJECTED_AGAIN, TaskLoop, Tests, short};
 use factory_agents::prompts::{self, MakerPrompt};
 use factory_agents::testrun;
 use factory_core::contracts::{AgentCall, AgentResult, Attempt, MAKER_SCHEMA, Step, TaskDef, schema_problem};
@@ -100,7 +100,7 @@ impl TaskLoop {
             approach: ap.index, approach_hint: inp.hint.as_deref(), decisions: &decisions, rerun: inp.rerun.as_ref(),
             in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
-            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget), in_turn: job.settings.approaches_in_turn,
+            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
         });
         files::write(&ap.folder.join("TASK.md"), &prompt)?;
@@ -193,6 +193,13 @@ impl TaskLoop {
             self.engine.store.finish_attempt(id, "expired", ap.cost, &reason)?;
         }
         Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }))
+    }
+
+    /// A breach of P8 (a maker reached the factory's controls): journaled, and the approach is void.
+    fn p8_breach(&self, job: &Job, ap: &mut Approach) -> Flow<()> {
+        self.engine.journal(job.oid(), job.tid(), P8_BREACH, "finding")?;
+        ap.fail(P8_BREACH, Mark::Void);
+        Ok(())
     }
 
     /// The previous run's files, read-only, in previous/ (§5.5 D): the rerun's artifacts, and the library blocks this
