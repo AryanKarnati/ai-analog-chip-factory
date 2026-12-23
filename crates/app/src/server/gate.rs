@@ -79,3 +79,7 @@ pub async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) ->
     }
     response
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;

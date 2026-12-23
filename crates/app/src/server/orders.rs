@@ -312,3 +312,7 @@ fn collect_files(root: &FsPath, dir: &FsPath, out: &mut Vec<(String, PathBuf)>) 
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "orders_tests.rs"]
+mod tests;

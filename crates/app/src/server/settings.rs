@@ -224,3 +224,7 @@ fn memory_field(doc: &Map<String, Value>, key: &str) -> Reply<f64> {
         .filter(|gb| gb.is_finite() && (*gb == 0.0 || *gb >= 0.5))
         .ok_or_else(|| Refusal::new(422, MEMORY_SAY))
 }
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod tests;
