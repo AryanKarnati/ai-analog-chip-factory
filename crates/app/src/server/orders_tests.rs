@@ -1,6 +1,6 @@
 //! Orders: placing, changing, starting and pausing them, their settings, their snapshot, the bundle and the preflight.
 
-use crate::server::testkit::{Site, site, site_with};
+use crate::server::testkit::{Site, quiet_site, site, site_with};
 use crate::factory::Factory;
 use factory_agents::machine::Machine;
 use factory_core::contracts::OrderStatus;
@@ -110,6 +110,23 @@ fn test_spec_and_task_list() {
     let spec = site.get(&format!("/api/orders/{oid}/spec")).json();
     assert_eq!(count_of(&spec["tasks"]), 65);
     assert!(spec["tasks"].as_array().is_some_and(|tasks| tasks.iter().all(|t| t.get("state").is_some())));
+    let rows = site.get(&format!("/api/orders/{oid}/tasks")).json();
+    assert_eq!(count_of(&rows), 65);
+    assert!(rows[0].get("def").is_some() && rows[0].get("state").is_some());
+}
+
+#[test]
+fn test_startup_recovers_leases_and_shutdown_stops_the_pool() {
+    let site = quiet_site(None, Machine::here(), &[]);
+    let oid = site.order();
+    // a loop took a task, and then the factory was cut off: the lease is still written down
+    let task = site.eng().claim(&oid, "loop-1").unwrap().unwrap_or_default();
+    assert!(site.eng().state(&oid, &task).unwrap().lease.is_some());
+    site.app.start(false).unwrap();
+    assert!(site.eng().state(&oid, &task).unwrap().lease.is_none());
+    site.app.start(true).unwrap();
+    site.app.stop();
+    assert!(site.app.pool.status().is_empty(), "the loops have stopped");
 }
 
 #[test]
