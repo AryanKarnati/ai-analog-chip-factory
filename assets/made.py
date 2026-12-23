@@ -104,7 +104,8 @@ def run(argv, timeout: float = TIMEOUT_S, files: dict | None = None, input: str 
             _fault(f"{a} is not in the folder the program runs in. Hand it over with files={{...}}.")
     code, out, err = _process([sys.executable, *argv[1:]] if python else argv, folder, input, timeout, name)
     if check and code != 0:
-        raise Failed(f"{name} ended with exit code {code}", f"{_last_lines(err or out)} (started as: {' '.join(argv)[:300]})")
+        raise Failed(f"{name} ended with exit code {code}",
+                     _with_stopped(f"{_last_lines(err or out)} (started as: {' '.join(argv)[:300]})", code))
     return Ran(code, out, err, folder)
 
 
@@ -136,7 +137,7 @@ def _calls(path: str, function: str, rows: list, timeout: float) -> list:
             return answer["values"]
         what, why = str(answer["what"]), str(answer["why"])
     except (ValueError, TypeError, KeyError):
-        what, why = f"ended with exit code {code} and no answer", _last_lines(err)
+        what, why = f"ended with exit code {code} and no answer", _with_stopped(_last_lines(err), code)
     raise Failed(f"{name} {what}", why)
 
 
@@ -279,6 +280,14 @@ def _leads_out(link: str, folder: Path) -> bool:
 
 def _lies_in(path: str, folder: str) -> bool:
     return f"{path}{os.sep}".startswith(f"{folder}{os.sep}")
+
+
+def _with_stopped(why: str, code: int) -> str:
+    """The why of a failure, with a note when the program was stopped for too much memory (SIGKILL, or exit code 137)."""
+    if code not in (-9, 137):
+        return why
+    note = "It was stopped, most likely because it used too much memory."
+    return f"{why} {note}" if why else note
 
 
 def _last_lines(text: str) -> str:
