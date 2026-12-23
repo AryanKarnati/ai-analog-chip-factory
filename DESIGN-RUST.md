@@ -196,6 +196,9 @@ stopped.
   for a signature: a fifth of a processor core.
 - **`run` works on its own order:** `./run.sh run order-1` leaves every other order alone, also one that is still marked as
   running. A live order costs money, so only the person who asked for it gets it.
+- **The clock does not tell the order:** the clock of a Linux inside Windows (WSL) steps back by a second every few minutes.
+  Python sorted attempts, councils and notes by their time, so the next maker could be told the wrong history. Here the
+  number of the record decides. Waits and time limits use the steady clock.
 - **The dry run is not limited:** its programs are the factory's own and tiny, so its guard is `Guard::off()`.
 
 ## 5. What stays Python

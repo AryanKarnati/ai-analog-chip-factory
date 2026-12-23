@@ -520,7 +520,7 @@ impl Store {
         let inner = self.inner.lock();
         self.transaction(|| -> Result<()> {
             let changed = inner.conn.prepare_cached(
-                "UPDATE attempts SET outcome = ?, cost_usd = ?, summary = ?, ended_at = ? WHERE id = ?",
+                "UPDATE attempts SET outcome = ?, cost_usd = ?, summary = ?, ended_at = MAX(?, started_at) WHERE id = ?",
             )?
             .execute(params![outcome, finite(cost_usd), summary, now(), attempt_id])?;
             if changed == 0 {
@@ -537,7 +537,7 @@ impl Store {
             sql.push_str(" AND task_id = ?");
             args.push(text(task_id));
         }
-        sql.push_str(" ORDER BY started_at, id");
+        sql.push_str(" ORDER BY id");
         let inner = self.inner.lock();
         query_rows(&inner.conn, &sql, params_from_iter(args.iter()), attempt_row)
     }
@@ -603,7 +603,7 @@ impl Store {
             sql.push_str(" AND task_id = ?");
             args.push(text(task_id));
         }
-        sql.push_str(" ORDER BY created_at, id");
+        sql.push_str(" ORDER BY id");
         let inner = self.inner.lock();
         query_rows(&inner.conn, &sql, params_from_iter(args.iter()), council_record)
     }

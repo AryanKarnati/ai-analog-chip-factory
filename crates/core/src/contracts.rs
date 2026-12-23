@@ -316,6 +316,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// True when this entry was written after the other one. Entries written together (at one time) are a tie. The number
+    /// tells the order, not the time: the clock of a virtual machine (WSL) steps back by a second now and then.
+    pub fn newer_than(&self, other: &Entry) -> bool {
+        self.created_at != other.created_at && self.id > other.id
+    }
+
     /// The entry as JSON. `redact_hidden`: a hidden value becomes {"sealed": true}.
     pub fn to_value(&self, redact_hidden: bool) -> Value {
         let mut v = serde_json::to_value(self).expect("an entry is plain JSON");

@@ -2,7 +2,7 @@
 
 use crate::core::{changed_fields, default_page, joined, order_number, show, task_of};
 use crate::{Engine, holds_sealed, sealed_texts};
-use factory_core::contracts::{FOUNDRY_LEASE, OrderRow, OrderStatus, Settings, Status, TaskDef, TaskState};
+use factory_core::contracts::{Entry, FOUNDRY_LEASE, OrderRow, OrderStatus, Settings, Status, TaskDef, TaskState};
 use factory_core::store::{Find, OrderUpdate, Put};
 use factory_core::util::sha256_hex;
 use factory_core::{Error, Result, py};
@@ -455,8 +455,8 @@ impl Engine {
 
     /// The newest spend cap each stage was given by a task's post, from numbers named spend_cap_<stage>_usd.
     fn stage_caps(&self, order_id: &str) -> Result<IndexMap<String, f64>> {
-        // stage -> (when it was posted, the cap)
-        let mut found: IndexMap<String, (f64, f64)> = IndexMap::new();
+        // stage -> (the entry, its cap)
+        let mut found: IndexMap<String, (Entry, f64)> = IndexMap::new();
         let graph = self.graph(order_id)?;
         for (tid, d) in &graph.tasks {
             let Some(home) = default_page(d) else { continue };
@@ -469,8 +469,8 @@ impl Engine {
                 }
                 let stage = name.get(10..name.len().saturating_sub(4)).unwrap_or("");
                 let Some(cap) = e.value.as_f64().filter(|v| *v > 0.0) else { continue };
-                if found.get(stage).is_none_or(|(at, _)| e.created_at > *at) {
-                    found.insert(stage.into(), (e.created_at, cap));
+                if found.get(stage).is_none_or(|(b, _)| e.newer_than(b)) {
+                    found.insert(stage.to_string(), (e, cap));
                 }
             }
         }
