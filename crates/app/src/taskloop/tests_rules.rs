@@ -2,7 +2,7 @@
 //! council, rulers, holds, seals, bundles and files. Each test drives the loop with dry-run agents (see testkit).
 
 use super::testkit::*;
-use super::{BREACH, P8_BREACH, RunTests, SEALED_BREACH};
+use super::{BREACH, Halt, Job, P8_BREACH, RunTests, SEALED_BREACH, TaskLoop};
 use factory_agents::council::{Decide, Question};
 use factory_agents::testrun::{Bench, Part};
 use factory_core::Result;
@@ -272,6 +272,9 @@ impl RunTests for LockedElsewhere {
     fn selftest(&self, _bench: &Bench, path: &Path) -> Option<String> {
         let _ = self.engine.register_ruler(&self.oid, &self.owner, &self.ruler, path, "locked by another checker");
         None
+    }
+    fn check(&self, _bench: &Bench, _parts: &[Part], _base_dir: &Path) -> Vec<String> {
+        Vec::new()
     }
 }
 
@@ -770,4 +773,212 @@ fn test_nothing_is_sent_when_a_task_before_the_signature_starts_to_change() {
     assert_eq!(attempts, vec!["expired".to_string()]);
     let st = env.eng.state(&oid, tid).unwrap();
     assert!(st.lease.is_none() && st.tries == 1 && st.errors == 0);
+}
+
+/// Sets the run's cancel signal in `check` (or in `selftest`), and reports the test as not run, as a lost lease does.
+struct CancelIn {
+    check: bool,
+}
+impl CancelIn {
+    fn cancel(bench: &Bench) {
+        if let Some(cancel) = &bench.cancel {
+            cancel.set();
+        }
+    }
+}
+impl RunTests for CancelIn {
+    fn check(&self, bench: &Bench, _parts: &[Part], _base_dir: &Path) -> Vec<String> {
+        if !self.check {
+            return Vec::new();
+        }
+        Self::cancel(bench);
+        vec!["The test did not run: the lease was lost.".into()]
+    }
+    fn selftest(&self, bench: &Bench, _path: &Path) -> Option<String> {
+        if self.check {
+            return None;
+        }
+        Self::cancel(bench);
+        Some("The test did not run: the lease was lost.".into())
+    }
+}
+
+/// Every check passes. A ruler that lands elsewhere first: `landed` names its owner and ruler, and the self-test locks it.
+struct Accept {
+    landed: Option<(Arc<Engine>, String, String, String)>,
+}
+impl RunTests for Accept {
+    fn check(&self, _bench: &Bench, _parts: &[Part], _base_dir: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn selftest(&self, _bench: &Bench, path: &Path) -> Option<String> {
+        if let Some((engine, oid, owner, ruler)) = &self.landed {
+            let _ = engine.register_ruler(oid, owner, ruler, path, "landed elsewhere");
+        }
+        None
+    }
+}
+
+/// The result a checker call gives when it wrote its test: both descriptions, and what else it reports.
+fn described(extra: Value) -> AgentResult {
+    let mut data = json!({"open_description": "checks the open part", "hidden_description": "checks the hidden part"});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        data[key.as_str()] = value.clone();
+    }
+    answered(data)
+}
+
+/// Writes one open and one hidden file into the checker's folder, as a checker does.
+fn write_parts(call: &AgentCall, open: &str, hidden: &str) {
+    fs::write(call.workdir.join("tests/open/test_open.py"), open).unwrap();
+    fs::write(call.workdir.join("tests/hidden/test_hidden.py"), hidden).unwrap();
+}
+
+/// The inputs of try 1 of the task, read as the loop reads them before its test.
+fn first_inputs(tl: &TaskLoop, job: &Job) -> Inputs {
+    ok(tl.read(job, 1, None))
+}
+
+#[test]
+fn test_a_stop_during_the_check_leaves_no_error_attempt() {
+    let env = env();
+    let oid = new_order(&env);
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env))).with_tester(Arc::new(CancelIn { check: true }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    let stopped = tl.testfirst(&job, &mut inp);
+    assert!(matches!(stopped, Err(Halt::Stop)), "{:?}", stopped.as_ref().err());
+    assert!(!outcomes(&env, &oid, "trace-ops").iter().any(|(role, outcome)| role == "checker" && outcome == "error"));
+    assert!(events_of(&env, &oid).iter().all(|e| e.kind != "fail"), "no failed try");
+}
+
+#[test]
+fn test_a_stop_during_the_self_test_leaves_no_error_attempt() {
+    let env = env();
+    let oid = new_order(&env);
+    let (task, ruler) = missing_ruler(&env, &oid);
+    let name = ruler.clone();
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        write_parts(call, "x = 1\n", "y = 2\n");
+        fs::write(call.workdir.join("ruler.py"), "z = 3\n").unwrap();
+        Some(described(json!({"rulers": [{"name": name, "file": "ruler.py", "description": "d"}]})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(CancelIn { check: false }));
+    let job = job_for(&tl, &oid, &task.id);
+    let mut inp = first_inputs(&tl, &job);
+    let stopped = tl.testfirst(&job, &mut inp);
+    assert!(matches!(stopped, Err(Halt::Stop)), "{:?}", stopped.as_ref().err());
+    assert!(!outcomes(&env, &oid, &task.id).iter().any(|(role, outcome)| role == "checker" && outcome == "error"));
+    assert!(events_of(&env, &oid).iter().all(|e| e.kind != "fail"), "no failed try");
+}
+
+#[test]
+fn test_a_ruler_that_landed_elsewhere_gets_one_more_checker_call() {
+    let env = env();
+    let oid = new_order(&env);
+    let (task, ruler) = missing_ruler(&env, &oid);
+    let name = ruler.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        match counted.fetch_add(1, Ordering::SeqCst) + 1 {
+            1 => {          // its ruler is refused: it landed elsewhere first
+                write_parts(call, "x = 1\n", "y = 2\n");
+                fs::write(call.workdir.join("ruler.py"), "z = 3\n").unwrap();
+                Some(described(json!({"rulers": [{"name": name, "file": "ruler.py", "description": "d"}]})))
+            }
+            2 => {          // then no open test: a problem that is not the ruler's
+                fs::remove_file(call.workdir.join("tests/open/test_open.py")).ok();
+                Some(described(json!({})))
+            }
+            _ => {
+                write_parts(call, "x = 1\n", "y = 2\n");
+                Some(described(json!({})))
+            }
+        }
+    }));
+    let owner = LockedElsewhere { engine: env.eng.clone(), oid: oid.clone(), owner: task.id.clone(), ruler: ruler.clone() };
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(owner));
+    let job = job_for(&tl, &oid, &task.id);
+    let mut inp = first_inputs(&tl, &job);
+    let tested = tl.testfirst(&job, &mut inp);
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "one more call after a ruler that landed elsewhere: {tested:?}");
+    assert!(tested.is_ok(), "the third call writes the test: {:?}", tested.as_ref().err());
+}
+
+#[test]
+fn test_the_next_checker_call_gets_the_test_it_left() {
+    let env = env();
+    let oid = new_order(&env);
+    let seen: Arc<Mutex<Option<String>>> = Arc::default();
+    let log = seen.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            write_parts(call, "first = 1\n", "hidden = 1\n");
+            return Some(answered(json!({})));       // no descriptions: a problem, and the test goes back
+        }
+        *log.lock() = fs::read_to_string(call.workdir.join("tests/open/test_open.py")).ok();
+        write_parts(call, "second = 2\n", "hidden = 2\n");
+        Some(described(json!({})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    ok(tl.testfirst(&job, &mut inp));
+    assert_eq!(seen.lock().as_deref(), Some("first = 1\n"), "the second call starts from the test the first left");
+}
+
+#[test]
+fn test_the_stored_cases_covered_counts_the_cases() {
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).checker(|call| {
+        write_parts(call, "x = 1\n", "y = 2\n");
+        Some(described(json!({})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    inp.cases = vec!["a case that broke an earlier try".into()];
+    ok(tl.testfirst(&job, &mut inp));
+    let open = env.store().latest(&oid, "tests", "trace-ops/open").unwrap().unwrap();
+    assert_eq!(open.value["cases_covered"], json!(1));
+    assert_eq!(open.value["decisions_covered"], json!(0));
+}
+
+#[test]
+fn test_an_unavailable_checker_closes_its_attempt_as_expired() {
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).checker(|_| {
+        Some(AgentResult { ok: false, error: Some("not logged in".into()), unavailable: true, ..AgentResult::default() })
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    let held = tl.testfirst(&job, &mut inp);
+    assert!(held.as_ref().err().is_some_and(Halt::is_unavailable), "{:?}", held.as_ref().err());
+    let checker: Vec<String> = outcomes(&env, &oid, "trace-ops").into_iter()
+        .filter(|(role, _)| role == "checker").map(|(_, outcome)| outcome).collect();
+    assert_eq!(checker, vec!["expired".to_string()]);
+}
+
+#[test]
+fn test_a_checker_test_with_crlf_is_stored_with_plain_newlines() {
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).checker(|call| {
+        write_parts(call, "a = 1\r\nb = 2\r\n", "c = 3\r");
+        Some(described(json!({})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    ok(tl.testfirst(&job, &mut inp));
+    let open = env.store().latest(&oid, "tests", "trace-ops/open").unwrap().unwrap();
+    assert_eq!(open.value["files"]["test_open.py"], json!("a = 1\nb = 2\n"), "as Python reads it in text mode");
+    let hidden = env.store().latest_with_hidden(&oid, "tests", "trace-ops/hidden").unwrap().unwrap();
+    assert_eq!(hidden.value["files"]["test_hidden.py"], json!("c = 3\n"));
 }

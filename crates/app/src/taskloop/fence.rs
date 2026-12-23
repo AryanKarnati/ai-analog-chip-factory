@@ -220,18 +220,20 @@ fn tool_names(transcript: &Path) -> io::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut names = Vec::new();
-    for line in BufReader::new(fs::File::open(transcript)?).split(b'\n') {
-        let line = String::from_utf8_lossy(&line?).into_owned();
-        let Ok(event @ Value::Object(_)) = py::loads(&line) else { continue };
-        if event["type"] != "assistant" {
-            continue;
-        }
-        for block in content_of(&event).iter().filter(|b| b["type"] == "tool_use") {
-            let name = match block.get("name") {
-                Some(n) if py::truthy(n) => py::str_of(n),
-                _ => "tool".to_string(),
-            };
-            names.push(short(&name, 80));
+    for piece in BufReader::new(fs::File::open(transcript)?).split(b'\n') {
+        let piece = piece?;
+        for line in py::line_pieces(&piece) {
+            let Ok(event @ Value::Object(_)) = py::loads(&String::from_utf8_lossy(line)) else { continue };
+            if event["type"] != "assistant" {
+                continue;
+            }
+            for block in content_of(&event).iter().filter(|b| b["type"] == "tool_use") {
+                let name = match block.get("name") {
+                    Some(n) if py::truthy(n) => py::str_of(n),
+                    _ => "tool".to_string(),
+                };
+                names.push(short(&name, 80));
+            }
         }
     }
     Ok(names)
@@ -242,8 +244,10 @@ fn tool_names(transcript: &Path) -> io::Result<Vec<String>> {
 /// is not an object) is given whole, so nothing unreadable is skipped. Read one line at a time.
 fn agent_inputs(transcript: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>> {
     let lines = BufReader::new(fs::File::open(transcript)?).split(b'\n');
-    Ok(lines.flat_map(|line| match line {
-        Ok(bytes) => inputs_of_line(&String::from_utf8_lossy(&bytes)).into_iter().map(Ok).collect::<Vec<_>>(),
+    Ok(lines.flat_map(|piece| match piece {
+        Ok(bytes) => py::line_pieces(&bytes)
+            .flat_map(|line| inputs_of_line(&String::from_utf8_lossy(line)).into_iter().map(Ok).collect::<Vec<_>>())
+            .collect::<Vec<_>>(),
         Err(e) => vec![Err(e)],
     }))
 }
