@@ -88,14 +88,26 @@ pub struct DryRunBackend {
 }
 
 impl DryRunBackend {
-    /// sim None: the blueprint's own `sim` part.
-    pub fn new(cfg: &AgentConfig, settings: &Settings, sim: Option<Value>) -> DryRunBackend {
-        let sim = sim.unwrap_or_else(|| blueprint_sim().unwrap_or(Value::Null));
-        DryRunBackend {
+    /// sim None: the blueprint's own `sim` part. An unreadable blueprint is an error here, when the backend is made.
+    pub fn try_new(cfg: &AgentConfig, settings: &Settings, sim: Option<Value>) -> Result<DryRunBackend> {
+        let sim = match sim {
+            Some(sim) => sim,
+            None => blueprint_sim()?,
+        };
+        Ok(DryRunBackend {
             cfg: cfg.clone(),
             settings: settings.clone(),
             sim,
-        }
+        })
+    }
+
+    /// `try_new`, for the callers that cannot fail: with an unreadable blueprint every maker and checker call says so.
+    pub fn new(cfg: &AgentConfig, settings: &Settings, sim: Option<Value>) -> DryRunBackend {
+        Self::try_new(cfg, settings, sim).unwrap_or_else(|_| DryRunBackend {
+            cfg: cfg.clone(),
+            settings: settings.clone(),
+            sim: Value::Null,
+        })
     }
 
     fn rng(&self, call: &AgentCall) -> Random {
@@ -122,6 +134,7 @@ impl DryRunBackend {
 
     fn dispatch(&self, call: &AgentCall, on_event: Option<&(dyn Fn(&str) + Sync)>) -> Result<AgentResult> {
         match call.role.as_str() {
+            "maker" | "checker" if self.sim.is_null() => Ok(failed("dryrun error: the blueprint's sim part could not be read")),
             "maker" => self.maker(call, on_event),
             "checker" => self.checker(call),
             "redteam" => Ok(AgentResult {
@@ -166,7 +179,7 @@ impl DryRunBackend {
             lines.push(format!("posted numbers to: {shown}"));
         }
         lines.push(format!("cost: {:.2} usd (simulated)", result.cost_usd));
-        fs::write(call.workdir.join("transcript.txt"), lines.join("\n") + "\n")?;
+        put(call.workdir.join("transcript.txt"), lines.join("\n") + "\n")?;
         Ok(())
     }
 
@@ -221,7 +234,7 @@ impl DryRunBackend {
 
         // outputs
         let outputs = call.workdir.join("outputs");
-        fs::create_dir_all(&outputs)?;
+        make_dir(&outputs)?;
         let mut made = Map::new();
         made.insert("ok".into(), json!(!fail));
         made.insert("task".into(), json!(call.task_id));
@@ -230,7 +243,7 @@ impl DryRunBackend {
         if let Some(run) = m.get("run").filter(|v| py::truthy(v)) {
             made.insert("run".into(), run.clone()); // a rerun: which one
         }
-        fs::write(
+        put(
             outputs.join("dryrun.json"),
             py::dumps_pretty(&Value::Object(made), false, true),
         )?;
@@ -260,7 +273,7 @@ impl DryRunBackend {
                     )
                 })
                 .collect();
-            fs::write(
+            put(
                 outputs.join("prompts.json"),
                 py::dumps_pretty(&json!(prompts), false, true) + "\n",
             )?;
@@ -356,8 +369,8 @@ impl DryRunBackend {
         let m = &call.meta;
         let open_dir = call.workdir.join("tests").join("open");
         let hidden_dir = call.workdir.join("tests").join("hidden");
-        fs::create_dir_all(&open_dir)?;
-        fs::create_dir_all(&hidden_dir)?;
+        make_dir(&open_dir)?;
+        make_dir(&hidden_dir)?;
         let try_n = get_or(m, "try", json!(1));
         // on a rerun the blueprint's sim keeps a share of the work: that often, the earlier result still holds
         let mut run = get_or(m, "run", json!(0));
@@ -376,8 +389,8 @@ impl DryRunBackend {
         let open_path = open_dir.join("test_open.py");
         let hidden_path = hidden_dir.join("test_hidden.py");
         let same = is_same_text(&open_path, &open_text) && is_same_text(&hidden_path, &hidden_text);
-        fs::write(&open_path, open_text)?;
-        fs::write(&hidden_path, hidden_text)?;
+        put(&open_path, open_text)?;
+        put(&hidden_path, hidden_text)?;
 
         let mut data = Map::new();
         data.insert(
@@ -464,7 +477,7 @@ impl AgentBackend for DryRunBackend {
     }
     fn run(&self, call: &AgentCall, on_event: Option<&(dyn Fn(&str) + Sync)>) -> AgentResult {
         let started = Instant::now();
-        if let Err(e) = fs::create_dir_all(&call.workdir) {
+        if let Err(e) = make_dir(&call.workdir) {
             return failed(format!("dryrun error: {e}"));
         }
         // a dry run should never take the loop down silently
@@ -483,6 +496,23 @@ impl AgentBackend for DryRunBackend {
 
 // ───────────────────────── helpers ─────────────────────────
 
+/// Writes a file; an error names the file.
+fn put(path: impl AsRef<Path>, text: impl AsRef<[u8]>) -> Result<()> {
+    let path = path.as_ref();
+    fs::write(path, text).map_err(|e| Error::other(format!("could not write {}: {e}", path.display())))
+}
+
+/// Makes a folder (and the ones above it); an error names the folder.
+fn make_dir(path: impl AsRef<Path>) -> Result<()> {
+    let path = path.as_ref();
+    fs::create_dir_all(path).map_err(|e| Error::other(format!("could not make the folder {}: {e}", path.display())))
+}
+
+/// Reads a file; an error names the file.
+fn read_text(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| Error::other(format!("could not read {}: {e}", path.display())))
+}
+
 fn failed(error: impl Into<String>) -> AgentResult {
     AgentResult {
         ok: false,
@@ -493,7 +523,7 @@ fn failed(error: impl Into<String>) -> AgentResult {
 
 /// The blueprint's `sim` part, read fresh (the caller keeps its own copy).
 fn blueprint_sim() -> Result<Value> {
-    let text = fs::read_to_string(blueprint_json())?;
+    let text = read_text(&blueprint_json())?;
     let blueprint: Value = serde_json::from_str(&text)?;
     blueprint
         .get("sim")
@@ -600,9 +630,9 @@ fn tool_file(name: &Value) -> String {
 fn write_tool(call: &AgentCall, file: &str, name: &Value) -> Result<()> {
     let path = call.workdir.join(file);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        make_dir(parent)?;
     }
-    fs::write(path, tool_file(name))?;
+    put(path, tool_file(name))?;
     Ok(())
 }
 
