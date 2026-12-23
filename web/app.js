@@ -498,11 +498,13 @@
     put('#ov-banner', overBanner(snap, o));
     const statusWord = { running: 'running', paused: 'paused', parked: 'parked', finished: 'finished' }[o.status] || o.status;
     const limit = snap.order_cap_usd > 0 ? ' of ' + money(snap.order_cap_usd) : '';
+    const agents = o.settings ? [o.settings.maker, o.settings.checker] : [];
+    const onClaude = !!o.live && agents.some(a => a && a.type === 'claude-code');
     put('#ov-order', `<dl class="d-kv">
       <dt title="Running: loops take tasks. Paused: nothing moves until you press Start. Parked: the council stopped it, a person may resume.">Status</dt><dd>${esc(statusWord)}</dd>
       <dt>Model</dt><dd>${esc(form.model || '—')}</dd>
       <dt>Targets</dt><dd>${esc(targets.tokens_per_s ? Number(targets.tokens_per_s).toLocaleString() + ' tokens/s' : 'no speed target')}${targets.context_len ? ', ' + esc(Number(targets.context_len).toLocaleString()) + ' tokens of context' : ''}${targets.users_per_chip ? ', ' + esc(targets.users_per_chip) + ' user(s) per chip' : ''}</dd>
-      <dt title="Money the AI agents have spent on this order so far, out of its limit, if it has one.">AI agents have spent</dt><dd class="num">${esc(money(snap.spent_usd))}${esc(limit)}</dd>
+      <dt title="Money the AI agents have spent on this order so far, out of its limit, if it has one.">AI agents have spent</dt><dd class="num">${esc(money(snap.spent_usd))}${esc(limit)}${onClaude ? '<br><span class="d-muted">An estimate. With a Claude plan you get no bill: it counts towards your plan\'s usage limits.</span>' : ''}</dd>
       ${form.budget_usd ? `<dt title="What making this chip may cost: masks or a shuttle seat, wafers, packaging, test and licences.">Chip budget</dt><dd class="num">${esc(money(form.budget_usd))}</dd>` : ''}
       <dt title="Tasks posted and not stale, out of all tasks in this order.">Tasks done</dt><dd class="num">${done} of ${total}</dd>
     </dl>
@@ -522,6 +524,7 @@
     const ids = (ST.loops || []).map(l => l.loop);
     (snap.leases || []).forEach(x => { if (x.loop && ids.indexOf(x.loop) < 0) ids.push(x.loop); });
     ids.sort();
+    const idleWord = o.status === 'running' ? 'idle, waiting for a ready task' : `idle: this order is ${o.status}`;
     // Idle loops in a row are identical, so they collapse into one line: "loop-01 … loop-10: idle, waiting for a ready task".
     const rowsL = [];
     let idleRun = null;
@@ -538,8 +541,8 @@
     const rows = rowsL.map(r => {
       if (r.idle) {
         const a = r.idle[0], b = r.idle[r.idle.length - 1];
-        if (a === b) return `<li><span class="d-loop-id">${esc(a)}</span><span class="d-muted">idle, waiting for a ready task</span><span></span></li>`;
-        return `<li class="d-loop-run"><span class="d-loop-id">${esc(a)} … ${esc(b)}:</span> <span class="d-muted">idle, waiting for a ready task</span></li>`;
+        if (a === b) return `<li><span class="d-loop-id">${esc(a)}</span><span class="d-muted">${esc(idleWord)}</span><span></span></li>`;
+        return `<li class="d-loop-run"><span class="d-loop-id">${esc(a)} … ${esc(b)}:</span> <span class="d-muted">${esc(idleWord)}</span></li>`;
       }
       const x = r.lease;
       // The foundry holds its task on its own lease (not on a loop): it reads as the foundry, waiting for its answer.
@@ -1183,7 +1186,6 @@
             <button class="btn" type="button" data-act="preset" data-mode="live" title="Claude Code does the work. Money is spent.">Use live (Claude Code)</button>
           </div></section>
         <form id="settings-form" class="d-form" aria-label="Settings"><div id="settings-fields">Loading…</div>
-          <p class="d-muted" id="memory-auto"></p>
           <p class="d-muted" id="family-note"></p>
           <div class="d-actions"><button class="btn primary" type="button" data-act="save">Save settings</button><span class="d-saved" id="settings-saved" role="status"></span></div>
         </form>
@@ -1225,31 +1227,48 @@
     </div></fieldset>`;
   }
 
+  // One group of the settings fields: a fieldset like the Maker and Checker ones. `tail` goes under the grid.
+  function settingsGroup(label, grid, tail) {
+    return `<fieldset class="d-presets"><legend class="d-label">${esc(label)}</legend><div class="d-grid">${grid}</div>${tail || ''}</fieldset>`;
+  }
+
+  // The settings fields in four groups, then the agents (Maker, Checker, council seats) and the open-order checkbox.
+  function settingsFieldsHTML(s) {
+    const seats = (s.council || []).map((c, i) => agentFields('council-' + i, 'Council seat ' + (i + 1), c)).join('');
+    const work = settingsGroup('Work', `
+      <label class="field"><span>Loops</span><input name="pool_size" type="number" min="1" max="10" value="${esc(s.pool_size)}" title="How many maker loops work at once (the blueprint has 10)."><span class="d-muted">How many maker loops work at once. The blueprint has 10.</span></label>
+      <label class="field"><span>Approaches per task</span><input name="approaches" type="number" min="1" max="4" value="${esc(s.approaches)}" title="${esc(approachesTitle(!!s.approaches_in_turn))}"><span class="d-muted">Unlike approaches for each task. The first that passes is posted.</span></label>
+      <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."><span class="d-muted">Tries before the council decides.</span></label>
+      <label class="d-check" title="The next approach is only made when this one does not pass its test."><input type="checkbox" name="approaches_in_turn"${s.approaches_in_turn ? ' checked' : ''}> Make approaches one after another (uses less money and memory)</label>
+      <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>`);
+    const spending = settingsGroup('Spending', `
+      <label class="field"><span>Limit per order (US dollars)</span><input name="order_cap_usd" type="number" min="0" step="1" value="${esc(s.order_cap_usd || 0)}" title="The most the AI agents may spend on one order. At the limit the order parks for a person."><span class="d-muted">0 = none.</span></label>
+      <label class="field"><span>Cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."><span class="d-muted">The most one task may spend.</span></label>`,
+      "<p class=\"d-muted\">With a Claude plan you get no bill for the agents. The dollars are an estimate of their work, which counts towards your plan's usage limits.</p>");
+    const memory = settingsGroup('Memory of this computer', `
+      <label class="field"><span>Memory for all agents</span><input name="memory_limit_gb" type="number" min="0" step="0.5" value="${esc(s.memory_limit_gb || 0)}" title="The most memory all agents and their programs may use together. A program that takes more is stopped alone; agents that do not fit wait."><span class="d-muted">GB. 0 = automatic.</span></label>
+      <label class="field"><span>Memory per agent</span><input name="agent_memory_gb" type="number" min="0" step="0.5" value="${esc(s.agent_memory_gb || 0)}" title="The most memory one agent may use, with every program it starts. A program that takes more is stopped alone; agents that do not fit wait."><span class="d-muted">GB. 0 = automatic.</span></label>`,
+      '<p class="d-muted" id="memory-auto"></p>');
+    const sandboxHelp = s.sandbox !== undefined
+      ? `<ul class="d-sandbox-help" aria-label="What each sandbox setting does">${SANDBOX_HELP.map(([v, t]) => `<li><b class="mono">${esc(v)}</b>: ${esc(t.slice(v.length + 2))}</li>`).join('')}</ul>`
+      : '';
+    const safety = settingsGroup('Safety and foundry', `
+      ${s.sandbox !== undefined ? `<label class="field"><span>Sandbox</span><select name="sandbox" title="How live agents' shell commands are run">${opts(SANDBOX_OPTS, s.sandbox)}</select></label>` : ''}
+      <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>`, sandboxHelp);
+    return `${work}${spending}${memory}${safety}
+        ${agentFields('maker', 'Maker (writes the design)', s.maker)}
+        ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
+        ${seats}
+        <div id="also-order" class="d-check" hidden><label class="d-check"><input type="checkbox" name="also_order"> <span id="also-order-name"></span></label></div>`;
+  }
+
   async function loadSettingsForm(first) {
     try {
       ST.settings = await api('GET', '/api/settings');
       const s = ST.settings;
       if (first || !$('#settings-fields').dataset.ready) {
-        const seats = (s.council || []).map((c, i) => agentFields('council-' + i, 'Council seat ' + (i + 1), c)).join('');
         $('#settings-fields').dataset.ready = '1';
-        put('#settings-fields', `<div class="d-grid">
-          <label class="field"><span>Loops (pool size)</span><input name="pool_size" type="number" min="1" max="10" value="${esc(s.pool_size)}" title="How many maker loops work at once (the blueprint has 10)."></label>
-          <label class="field"><span>Approaches per task</span><input name="approaches" type="number" min="1" max="4" value="${esc(s.approaches)}" title="Unlike approaches made at once; the first that passes is posted."></label>
-          <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."></label>
-          <label class="field"><span>AI spend limit per order (US dollars, 0 = none)</span><input name="order_cap_usd" type="number" min="0" step="1" value="${esc(s.order_cap_usd || 0)}" title="The most the AI agents may spend on one order. At the limit the order parks for a person."></label>
-          <label class="field"><span>Spend cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."></label>
-          <label class="field"><span>Memory for all agents together (GB, 0 = automatic)</span><input name="memory_limit_gb" type="number" min="0" step="0.5" value="${esc(s.memory_limit_gb || 0)}" title="The most memory all agents and their programs may use together. A program that takes more is stopped alone; agents that do not fit wait."></label>
-          <label class="field"><span>Memory per agent (GB, 0 = automatic)</span><input name="agent_memory_gb" type="number" min="0" step="0.5" value="${esc(s.agent_memory_gb || 0)}" title="The most memory one agent may use, with every program it starts. A program that takes more is stopped alone; agents that do not fit wait."></label>
-          <label class="d-check" title="The next approach is only made when this one does not pass its test."><input type="checkbox" name="approaches_in_turn"${s.approaches_in_turn ? ' checked' : ''}> Make unlike approaches one after another (uses less money and memory)</label>
-          <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>
-          ${s.sandbox !== undefined ? `<label class="field"><span>Sandbox</span><select name="sandbox" title="How live agents' shell commands are run">${opts(SANDBOX_OPTS, s.sandbox)}</select></label>` : ''}
-          <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>
-        </div>
-        ${s.sandbox !== undefined ? `<ul class="d-sandbox-help" aria-label="What each sandbox setting does">${SANDBOX_HELP.map(([v, t]) => `<li><b class="mono">${esc(v)}</b>: ${esc(t.slice(v.length + 2))}</li>`).join('')}</ul>` : ''}
-        ${agentFields('maker', 'Maker (writes the design)', s.maker)}
-        ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
-        ${seats}
-        <div id="also-order" class="d-check" hidden><label class="d-check"><input type="checkbox" name="also_order"> <span id="also-order-name"></span></label></div>`);
+        put('#settings-fields', settingsFieldsHTML(s));
       }
       put('#mode-now', `New orders run as: <b>${esc(modeText(s))}</b>.`);
       put('#family-note', esc(familyNote(s)));

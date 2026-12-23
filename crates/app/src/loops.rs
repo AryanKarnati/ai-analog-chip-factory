@@ -2,7 +2,7 @@
 //! leases on open orders. Each loop is a thread; the work itself is `TaskLoop::run`.
 
 use crate::taskloop::TaskLoop;
-use factory_core::Result;
+use factory_core::{Error, Result};
 use factory_core::util::{Signal, note, now};
 use factory_engine::Engine;
 use factory_guard::Guard;
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub const IDLE: Duration = Duration::from_millis(200);
 /// How often the supervisor refreshes every open order.
 pub const SUPERVISE: Duration = Duration::from_secs(1);
+/// While the pool stops, the agents in flight are cancelled again this often.
+const CANCEL_AGAIN: Duration = Duration::from_millis(100);
 /// A loop error is printed at most once this often for the same text.
 const REPORT_GAP: Duration = Duration::from_secs(60);
 
@@ -113,9 +115,6 @@ impl LoopPool {
 
     /// Cancels the agents in flight, asks every loop to stop, then waits up to `timeout` in total.
     pub fn stop(&self, timeout: Duration) {
-        if catch_unwind(AssertUnwindSafe(|| self.work.cancel_all())).is_err() {
-            note("could not cancel the agents in flight");
-        }
         let everyone: Vec<Rec> = {
             let mut st = self.state.lock();
             st.running = false;
@@ -126,16 +125,30 @@ impl LoopPool {
         for rec in &everyone {
             rec.stop.set();
         }
+        self.cancel_agents();
         let deadline = Instant::now() + timeout;
         for mut rec in everyone {
             let Some(handle) = rec.thread.take() else { continue };
             if handle.thread().id() == std::thread::current().id() {
                 continue;
             }
-            let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
-            if rec.ended.wait(left) {
-                let _ = handle.join();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if rec.ended.wait(left.min(CANCEL_AGAIN).as_secs_f64()) {
+                    let _ = handle.join();
+                    break;
+                }
+                if left.is_zero() {
+                    break;
+                }
+                self.cancel_agents();            // it may have taken a task just after the call before
             }
+        }
+    }
+
+    fn cancel_agents(&self) {
+        if catch_unwind(AssertUnwindSafe(|| self.work.cancel_all())).is_err() {
+            note("could not cancel the agents in flight");
         }
     }
 
@@ -205,7 +218,10 @@ impl LoopPool {
 
     fn run_loop(&self, id: &str, stop: &Signal, doing: &Mutex<Option<Doing>>) {
         while !stop.is_set() {
-            let (order, task) = match self.pick(id) {
+            // a panic must not end the loop: nothing would start it again
+            let picked = catch_unwind(AssertUnwindSafe(|| self.pick(id)))
+                .unwrap_or_else(|panic| Err(Error::other(panic_text(panic.as_ref()))));
+            let (order, task) = match picked {
                 Ok(Some(picked)) => picked,
                 Ok(None) => {
                     stop.wait(IDLE.as_secs_f64());
@@ -325,7 +341,10 @@ impl Supervisor {
         let spawned = std::thread::Builder::new().name("supervisor".into()).spawn(move || {
             let _ended = Ended(t_ended);
             while !t_stop.is_set() {
-                refresh_open(&engine);
+                // a panic must not end the supervisor: leases would never expire again
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| refresh_open(&engine))) {
+                    note(format!("the supervisor hit an error and goes on: {}", panic_text(panic.as_ref())));
+                }
                 t_stop.wait(interval.as_secs_f64());
             }
         });
