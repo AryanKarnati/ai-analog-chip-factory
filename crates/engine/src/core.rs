@@ -511,3 +511,7 @@ impl Engine {
 pub(crate) fn loop_lease(st: &TaskState) -> Option<&str> {
     st.lease.as_deref().filter(|l| st.status == Status::Active && *l != FOUNDRY_LEASE)
 }
+
+#[cfg(test)]
+#[path = "core_tests.rs"]
+mod tests;
