@@ -74,6 +74,8 @@ pub(crate) const SEALED_BREACH: &str = "P5 breach: the maker's files hold test i
 pub(crate) const P8_BREACH: &str = "P8 breach: a maker reached the factory's controls.";
 pub(crate) const P8_RED_BREACH: &str = "P8 breach: a red team reached the factory's controls.";
 pub(crate) const NO_VERDICT: &str = "The red team gave no verdict.";
+/// What an attempt that a stopped or failed run left open says.
+pub(crate) const STOPPED_TEXT: &str = "The run stopped before this attempt ended.";
 pub(crate) const REJECTED_AGAIN: &str = "These are the very files the foundry rejected. Change what its report names: ";
 /// A posted answer, kept in its approach folder for the next rerun (§5.5 U).
 pub(crate) const ANSWER_FILE: &str = "answer.json";
@@ -475,6 +477,9 @@ impl TaskLoop {
         self.cancels.lock().push(run.cancel.clone());
         let end = catch_unwind(AssertUnwindSafe(|| self.work(&run)))
             .unwrap_or_else(|panic| Err(Halt::Err(Error::other(panic_text(&*panic)))));
+        if end.is_err() {
+            self.close_open_attempts(&run);
+        }
         match end {
             Ok(()) | Err(Halt::Stop) => {}
             Err(Halt::Err(Error::Unavailable { reason, retry_at, cost_usd })) => self.hold(&run, &reason, retry_at, cost_usd),
@@ -543,6 +548,22 @@ impl TaskLoop {
     /// Where hidden tests run: a temp folder under the order's checker folder, never in /tmp (§5.5 J).
     pub(crate) fn hidden_root(&self, order_id: &str) -> PathBuf {
         self.runs_dir.join(order_id).join("checker").join("run")
+    }
+
+    /// A run that ended early (a cancel, or an error) closes the attempts it left open as expired: the try was cut short, and
+    /// no agent may look as if it still works. Only while the lease is still this run's: another loop's attempts are not
+    /// touched.
+    fn close_open_attempts(&self, run: &Run) {
+        let Ok(state) = self.engine.state(&run.order_id, &run.task_id) else { return };
+        if state.lease.as_deref() != Some(run.loop_id.as_str()) {
+            return;
+        }
+        let Ok(attempts) = self.engine.store.attempts(&run.order_id, Some(&run.task_id)) else { return };
+        for a in attempts.iter().filter(|a| a.outcome == "running") {
+            if let Some(id) = a.id {
+                let _ = self.engine.store.finish_attempt(id, "expired", a.cost_usd, STOPPED_TEXT);
+            }
+        }
     }
 
     /// An unexpected error: the engine gives the lease back and counts the error.

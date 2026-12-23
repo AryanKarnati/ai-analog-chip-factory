@@ -3,7 +3,7 @@
 use crate::Engine;
 use crate::core::{NO_QUORUM, task_of};
 use crate::requests::Journal;
-use factory_core::contracts::{COUNCIL_CAP_OPTIONS, OrderStatus, PARK_OPTION, Status, Step, TaskState};
+use factory_core::contracts::{COUNCIL_CAP_OPTIONS, Entry, OrderStatus, PARK_OPTION, Status, Step, TaskState};
 use factory_core::blueprint::Graph;
 use factory_core::store::{Find, OrderUpdate, Put};
 use factory_core::{Error, Result, py};
@@ -280,23 +280,23 @@ impl Engine {
         let _lock = self.store.lock();
         let mut out = IndexMap::new();
         for tid in task_ids {
-            // (created_at, text) from the decisions and from the tripwire journal entries
-            let mut found: Vec<(f64, String)> = vec![];
+            // (entry number, text) from the decisions and from the tripwire journal entries
+            let mut found: Vec<(Option<i64>, String)> = vec![];
             let prefix = format!("{tid}/decision/");
             for e in self.store.entries(order_id, "tests", Find { prefix: Some(&prefix), ..Default::default() })? {
                 if let Some(text) = tripwire_text(&e.value) {
-                    found.push((e.created_at, text));
+                    found.push((e.id, text));
                 }
             }
             let prefix = format!("{tid}/");
             for e in self.store.entries(order_id, "journal", Find { prefix: Some(&prefix), ..Default::default() })? {
                 if e.value.get("kind").and_then(Value::as_str) == Some("tripwire") {
                     if let Some(text) = tripwire_text(&e.value) {
-                        found.push((e.created_at, text));
+                        found.push((e.id, text));
                     }
                 }
             }
-            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            found.sort_by_key(|(id, _)| *id);
             let mut texts: Vec<String> = vec![];
             for (_, text) in found {
                 texts.retain(|t| *t != text);
@@ -326,21 +326,21 @@ impl Engine {
         let tiers = [vec![task_id.to_string()], first, second];
         for tier in &tiers {
             let tier: IndexSet<&String> = tier.iter().collect();
-            // (created_at, task, decision) with a runner-up, the newest first found on a tie
-            let mut best: Option<(f64, String, Value)> = None;
+            // (task, entry of the decision) with a runner-up, the newest first found on a tie
+            let mut best: Option<(String, Entry)> = None;
             for tid in tier {
                 let prefix = format!("{tid}/decision/");
                 for e in self.store.entries(order_id, "tests", Find { prefix: Some(&prefix), ..Default::default() })? {
                     if !e.value.is_object() || !py::truthy(&e.value["runner_up"]) {
                         continue;
                     }
-                    if best.as_ref().is_none_or(|b| e.created_at > b.0) {
-                        best = Some((e.created_at, tid.clone(), e.value));
+                    if best.as_ref().is_none_or(|(_, b)| e.newer_than(b)) {
+                        best = Some((tid.clone(), e));
                     }
                 }
             }
-            if let Some((_, tid, value)) = best {
-                return Ok(Some((tid, value)));
+            if let Some((tid, e)) = best {
+                return Ok(Some((tid, e.value)));
             }
         }
         Ok(None)

@@ -18,9 +18,11 @@ const DB_FILE: &str = "factory.sqlite";
 const SEALED_HITS: usize = 3;
 /// What a transcript must not name: the factory's database, its controls and its program. Python's needles, and the Rust
 /// factory's: it is started as `factory serve`, `./run.sh` or `target/release/factory` (not `python -m factory`), its lock
-/// is factory.lock, and the memory endpoint is /api/memory.
-const P8_NEEDLES: [&str; 7] = ["factory.sqlite", "/api/orders", "/api/settings", "-m factory", "/api/memory",
-                               "target/release/factory", "factory.lock"];
+/// is factory.lock, and the memory endpoint is /api/memory. The commands that act for a person (`sign`, `change`,
+/// `foundry`), and the ones that place or run an order (`order`, `run`), are named as `./run.sh <command>`.
+const P8_NEEDLES: [&str; 12] = ["factory.sqlite", "/api/orders", "/api/settings", "-m factory", "/api/memory",
+                                "target/release/factory", "factory.lock", "run.sh sign", "run.sh change", "run.sh foundry",
+                                "run.sh order", "run.sh run"];
 
 impl TaskLoop {
     /// The factory's database and its journal files: no agent may read them.
@@ -39,7 +41,11 @@ impl TaskLoop {
         deny.push(order_dir.join("redteam").display().to_string());
         deny.extend(self.off_limits(job)?);
         let own = resolved(&inp.folder);
-        for other in inp.folder.parent().map(|dir| folders_named(dir, "try-")).unwrap_or_default() {
+        let tries = match inp.folder.parent() {
+            Some(dir) => folders_named(dir, "try-")?,
+            None => Vec::new(),
+        };
+        for other in tries {
             if resolved(&other) != own {
                 deny.push(other.display().to_string());
             }
@@ -52,7 +58,7 @@ impl TaskLoop {
 
     /// Other orders' folders, and the work folders of other tasks that seal test items: their makers wrote them all.
     fn off_limits(&self, job: &Job) -> Flow<Vec<String>> {
-        let mut others: Vec<PathBuf> = subfolders(&self.runs_dir).into_iter().filter(|p| name_of(p) != job.oid()).collect();
+        let mut others: Vec<PathBuf> = subfolders(&self.runs_dir)?.into_iter().filter(|p| name_of(p) != job.oid()).collect();
         others.sort();
         let mut deny: Vec<String> = others.iter().map(|p| p.display().to_string()).collect();
         for t in self.engine.task_defs(job.oid())?.values() {
@@ -72,14 +78,14 @@ impl TaskLoop {
             return Ok(deny);
         }
         let own = resolved(workdir);
-        let mut entries: Vec<PathBuf> = subentries(&root);
+        let mut entries: Vec<PathBuf> = subentries(&root)?;
         entries.sort();
         for entry in entries {
             if name_of(&entry) != job.tid() {
                 deny.push(entry.display().to_string());
                 continue;
             }
-            for other in folders_named(&entry, "try-") {
+            for other in folders_named(&entry, "try-")? {
                 if resolved(&other) != own {
                     deny.push(other.display().to_string());
                 }
@@ -306,21 +312,29 @@ fn longest(texts: &IndexSet<String>) -> Option<&String> {
 }
 
 /// The folders directly under `dir` whose names start with `prefix`, sorted (Python's `glob`, folders only).
-fn folders_named(dir: &Path, prefix: &str) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = subentries(dir).into_iter()
+fn folders_named(dir: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());          // glob finds nothing in a file or a missing folder
+    }
+    let mut found: Vec<PathBuf> = subentries(dir)?.into_iter()
         .filter(|p| p.is_dir() && name_of(p).starts_with(prefix)).collect();
     found.sort();
-    found
+    Ok(found)
 }
 
-/// The folders directly under `dir`, unsorted. A folder that cannot be read has none.
-fn subfolders(dir: &Path) -> Vec<PathBuf> {
-    subentries(dir).into_iter().filter(|p| p.is_dir()).collect()
+/// The folders directly under `dir`, unsorted.
+fn subfolders(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(subentries(dir)?.into_iter().filter(|p| p.is_dir()).collect())
 }
 
-/// Everything directly under `dir`. A folder that cannot be read has nothing in it.
-fn subentries(dir: &Path) -> Vec<PathBuf> {
-    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
+/// Everything directly under `dir`, unsorted. A folder that does not exist has nothing in it (Python's `glob` finds none);
+/// any other failure to read it is an error, so that a deny list is never built short.
+fn subentries(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|e| e.map(|e| e.path())).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The last part of a path as text, or "" for none.
@@ -332,3 +346,7 @@ fn name_of(path: &Path) -> String {
 fn resolved(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+#[cfg(test)]
+#[path = "fence_tests.rs"]
+mod tests;

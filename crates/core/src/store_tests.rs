@@ -411,6 +411,27 @@ fn test_attempts_start_finish() {
     assert!(matches!(store.finish_attempt(9999, "pass", 0.0, ""), Err(Error::NotFound(_))));
 }
 
+#[test]
+fn test_the_order_of_attempts_and_entries_does_not_hang_on_the_clock() {
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let ahead = Attempt { started_at: crate::util::now() + 5.0, ..Attempt::new("o1", "a", 1, 0, "checker", "/w/1") };
+    let first = store.start_attempt(&ahead).unwrap();                  // then the clock steps back by 5 s
+    let second = store.start_attempt(&Attempt::new("o1", "a", 1, 0, "maker", "/w/2")).unwrap();
+    let ids: Vec<_> = store.attempts("o1", Some("a")).unwrap().iter().filter_map(|a| a.id).collect();
+    assert_eq!(ids, [first, second]);
+    store.finish_attempt(first, "pass", 0.0, "").unwrap();
+    let got = store.get_attempt(first).unwrap().unwrap();
+    assert_eq!(got.ended_at, Some(got.started_at), "nothing ends before it began");
+
+    let entry = |id, created_at| Entry {
+        order_id: "o1".into(), page: "journal".into(), key: "a/x".into(), version: 1, value: json!(1), author: "a".into(),
+        rung: None, unit: None, attempt_id: None, inputs: vec![], hidden: false, created_at, id: Some(id),
+    };
+    assert!(entry(2, 10.0).newer_than(&entry(1, 11.0)) && !entry(1, 11.0).newer_than(&entry(2, 10.0)));
+    assert!(!entry(2, 10.0).newer_than(&entry(1, 10.0)), "written together: a tie");
+}
+
 // ───────────────────────── events ─────────────────────────
 
 #[test]

@@ -196,6 +196,9 @@ stopped.
   for a signature: a fifth of a processor core.
 - **`run` works on its own order:** `./run.sh run order-1` leaves every other order alone, also one that is still marked as
   running. A live order costs money, so only the person who asked for it gets it.
+- **The clock does not tell the order:** the clock of a Linux inside Windows (WSL) steps back by a second every few minutes.
+  Python sorted attempts, councils and notes by their time, so the next maker could be told the wrong history. Here the
+  number of the record decides. Waits and time limits use the steady clock.
 - **The dry run is not limited:** its programs are the factory's own and tiny, so its guard is `Guard::off()`.
 
 ## 5. What stays Python
@@ -204,3 +207,7 @@ Agents write circuits, models and tests in Python, because the tools of the trad
 `assets/made.py` runs inside their tests, `assets/check_text.py` reads the text of a test before it runs, and the built-in
 tools (`assets/tools/`) are small Python programs. The dry run's checker writes its tests in Python too. The factory itself
 needs no Python; a run does.
+
+## 6. The task loop: accepted differences
+
+When the agent service goes away while approaches are judged, only the approaches not yet tested are marked expired; a tested one keeps its own result.

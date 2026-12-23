@@ -66,7 +66,7 @@ impl Engine {
                 .into_iter()
                 .filter(|e| matches!(e.value.get("kind").and_then(Value::as_str), Some("finding" | "council" | "tripwire")))
                 .collect();
-            notes.sort_by(|a, b| a.created_at.total_cmp(&b.created_at));
+            notes.sort_by_key(|e| e.id);
             let from = notes.len().saturating_sub(200);
             found.add(notes.split_off(from));
         }
@@ -213,7 +213,7 @@ impl Engine {
                 if e.inputs.is_empty() {
                     continue;
                 }
-                if best.as_ref().is_none_or(|b| e.created_at > b.created_at) {
+                if best.as_ref().is_none_or(|b| e.newer_than(b)) {
                     best = Some(e);
                 }
             }
