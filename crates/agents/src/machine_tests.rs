@@ -522,10 +522,17 @@ fn test_test_needs_never_lists_the_real_home_or_its_parents() {
     assert!(!needs.iter().any(|p| p == "/home" || p == "/"));
 }
 
-/// A test that needs the sandbox: returns false (and says so) when bubblewrap does not start here.
+/// The machine of a real-sandbox test: the repository's own tools and lab (.tools, .lab), the home the test gives, and
+/// the environment of this process. Its root is the repository, as it is for the factory itself.
+fn real_machine(home: &Path) -> Machine {
+    let env = std::env::vars().collect();
+    Machine::new(factory_core::util::repo_root(), home, env)
+}
+
+/// A real-sandbox test runs only where the sandbox starts: false (and a line that says so) when it does not.
 fn sandbox_here(m: &Machine) -> bool {
     if !m.sandbox_available() {
-        eprintln!("skipped: bubblewrap and socat are not available here");
+        eprintln!("skipped: bubblewrap and socat do not start on this computer");
         return false;
     }
     true
@@ -533,11 +540,10 @@ fn sandbox_here(m: &Machine) -> bool {
 
 #[test]
 fn test_real_jail_hides_private_files_and_shows_only_what_is_needed() {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
-    let Ok(private) = tempfile::Builder::new().prefix("factory-home-").tempdir_in("/var/tmp") else { return };
+    let private = tempfile::Builder::new().prefix("factory-home-").tempdir_in("/var/tmp").expect("a folder in /var/tmp");
     let home = fs::canonicalize(private.path()).unwrap();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &home, env);
+    let m = real_machine(&home);
     if !sandbox_here(&m) {
         return;
     }
@@ -560,9 +566,8 @@ fn test_real_jail_hides_private_files_and_shows_only_what_is_needed() {
 
 #[test]
 fn test_real_inner_jail_writes_only_its_own_folder() {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &base, env);
+    let m = real_machine(&base);
     if !sandbox_here(&m) {
         return;
     }
@@ -607,9 +612,8 @@ fn test_real_inner_jail_writes_only_its_own_folder() {
 
 #[test]
 fn test_real_lab_python_imports_json_in_the_jail() {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &base, env);
+    let m = real_machine(&base);
     if !sandbox_here(&m) {
         return;
     }
@@ -623,14 +627,16 @@ fn test_real_lab_python_imports_json_in_the_jail() {
 
 #[test]
 fn test_installed_programs_run_in_the_jail() {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &base, env);
+    let m = real_machine(&base);
     if !sandbox_here(&m) {
         return;
     }
     for (program, flag) in [("ngspice", "--version"), ("klayout", "-v")] {
-        let Some(exe) = m.which(program) else { continue };
+        let Some(exe) = m.which(program) else {
+            eprintln!("skipped: {program} is not on the search path");
+            continue;
+        };
         let root = mkdirs(&base.join(format!("run-{program}")));
         let mut argv = m.jail(&root, &[], &IndexMap::new(), &m.test_needs(None));
         argv.extend([exe, flag.into()]);
@@ -645,9 +651,8 @@ fn test_real_jail_cannot_start_a_windows_program() {
     if !windows.exists() {
         return;
     }
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &base, env);
+    let m = real_machine(&base);
     if !sandbox_here(&m) {
         return;
     }
@@ -737,20 +742,23 @@ fn test_versions_leaves_out_a_program_that_prints_no_number() {
 
 #[test]
 fn test_an_agent_can_simulate_where_tmp_is_read_only() {
-    let env: BTreeMap<String, String> = std::env::vars().collect();
     let (_dir, base) = tmp();
-    let m = Machine::new(&base, &base, env);
-    let Some(bwrap) = m.which("bwrap") else { return };
-    if !(sandbox_here(&m) && m.which("ngspice").is_some() && m.which("cc").is_some()) {
+    let m = real_machine(&base);
+    if !sandbox_here(&m) {
         return;
     }
-    let work = mkdirs(&base.join("work"));
-    fs::write(work.join("t.cir"), "* t\nV1 a 0 1\nR1 a 0 1k\n.op\n.print op i(V1)\n.end\n").unwrap();
+    let bwrap = m.which("bwrap").expect("bwrap was just started");
+    if m.which("ngspice").is_none() || m.which("cc").is_none() {
+        eprintln!("skipped: ngspice or the C compiler is not on the search path");
+        return;
+    }
+    // as in the Python test: the test's own folder is the one writable folder, and the agent's own folder lies in it
+    fs::write(base.join("t.cir"), "* t\nV1 a 0 1\nR1 a 0 1k\n.op\n.print op i(V1)\n.end\n").unwrap();
     let own = mkdirs(&base.join("own"));
     let own_text = s(&own);
     let simulate = |path: &str| {
         Command::new(&bwrap)
-            .args(["--dev-bind", "/", "/", "--ro-bind", "/tmp", "/tmp", "--bind", &s(&work), &s(&work), "--chdir", &s(&work)])
+            .args(["--dev-bind", "/", "/", "--ro-bind", "/tmp", "/tmp", "--bind", &s(&base), &s(&base), "--chdir", &s(&base)])
             .args(["ngspice", "-b", "t.cir"])
             .env_clear()
             .envs([("PATH", path), ("TMPDIR", own_text.as_str())])
@@ -762,7 +770,8 @@ fn test_an_agent_can_simulate_where_tmp_is_read_only() {
     for _ in 0..2 {
         let done = simulate(&m.agent_env()["PATH"]);
         let out = String::from_utf8_lossy(&done.stdout).into_owned();
-        assert!(done.status.success() && out.contains("-1.00000e-03"), "{out}");
+        let err = String::from_utf8_lossy(&done.stderr).into_owned();
+        assert!(done.status.success() && out.contains("-1.00000e-03"), "{err}");
     }
     let left: Vec<String> = fs::read_dir(&own).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(left, ["ngspice-tmpfile.so"], "nothing else is left behind");
