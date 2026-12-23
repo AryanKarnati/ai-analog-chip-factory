@@ -285,6 +285,72 @@ fn test_a_test_cancelled_while_it_runs_is_no_failed_try_and_no_finding() {
     assert!(journal_of(&env, &oid, TASK).is_empty(), "nothing is journaled");
 }
 
+/// A test runner whose check is cancelled while it runs (the cancel of a stopped run); the check says no problem.
+struct CancelAtCheck;
+impl RunTests for CancelAtCheck {
+    fn check(&self, bench: &Bench, _parts: &[Part], _base_dir: &Path) -> Vec<String> {
+        if let Some(cancel) = &bench.cancel {
+            cancel.set();
+        }
+        Vec::new()
+    }
+}
+
+#[test]
+fn test_a_cancel_during_a_checker_call_closes_its_attempt_as_expired() {
+    let env = env_with(|_| {}, |_| {});
+    let oid = new_order(&env);
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env))).with_tester(Arc::new(CancelAtCheck));
+    take(&env, &oid, TASK);
+    tl.run(&oid, TASK, LOOP);
+    let attempts = outcomes(&env, &oid, TASK);
+    assert!(attempts.iter().any(|(role, _)| role == "checker"), "the checker was called: {attempts:?}");
+    assert!(attempts.iter().any(|(role, o)| role == "checker" && o == "expired"), "its attempt is closed: {attempts:?}");
+    assert!(!attempts.iter().any(|(_, o)| o == "running"), "no attempt is left running: {attempts:?}");
+}
+
+#[test]
+fn test_a_cancel_inside_the_checker_call_leaves_no_attempt_running() {
+    let env = env_with(|_| {}, |_| {});
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).checker(|call| {
+        if let Some(cancel) = &call.cancel {
+            cancel.set();
+        }
+        None
+    }));
+    let tl = loop_for(&env, &agents);
+    take(&env, &oid, TASK);
+    tl.run(&oid, TASK, LOOP);
+    assert_eq!(agents.role_calls("checker").len(), 1, "the checker was called once");
+    let attempts = outcomes(&env, &oid, TASK);
+    assert!(!attempts.iter().any(|(_, o)| o == "running"), "no attempt is left running: {attempts:?}");
+}
+
+#[test]
+fn test_a_cancel_during_a_red_team_call_closes_its_attempt_as_expired() {
+    let env = env_with(|s| s.max_tries = 1, |_| {});
+    let oid = new_order(&env);
+    let hook: Hook = Box::new(|call: &AgentCall| {
+        if let Some(cancel) = &call.cancel {
+            cancel.set();
+        }
+        Some(answered(json!({"pass": true, "findings": ["checked"], "case": ""})))
+    });
+    let routed = Arc::new(Routed { inner: Arc::new(Scripted::new(&env)), hook });
+    let agents: Arc<dyn AgentBackend> = routed;
+    let tl = TaskLoop::new(env.eng.clone(), env.tools.clone(), &env.runs, Guard::off(), Machine::here(),
+                           Arc::new(move |_, _| Ok(agents.clone())))
+        .with_council(council("more budget"))
+        .with_tester(tester(|_| None));
+    take(&env, &oid, JUDGED);
+    tl.run(&oid, JUDGED, LOOP);
+    let attempts = outcomes(&env, &oid, JUDGED);
+    assert!(attempts.iter().any(|(role, o)| role == "redteam" && o == "expired"), "its attempt is closed: {attempts:?}");
+    assert!(!attempts.iter().any(|(_, o)| o == "running"), "no attempt is left running: {attempts:?}");
+    assert_ne!(status(&env, &oid, JUDGED), Status::Done, "a cancelled red team passes nothing");
+}
+
 // ───────────────────────── after a decision the attempt from before it is closed ─────────────────────────
 
 #[test]
