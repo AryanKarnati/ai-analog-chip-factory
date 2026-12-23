@@ -17,10 +17,13 @@ mod post;
 mod requests;
 mod rulers;
 mod sha1;
+mod stash;
 mod view;
 
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod tests1;
 
 pub use crate::core::{byte_forms, holds_sealed, sealed_texts};
 pub use crate::orders::StageMoney;
