@@ -6,8 +6,6 @@ use factory_core::util;
 use indexmap::IndexMap;
 use serde_json::json;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::process::Command;
 
 const MAKES: &str = "MAKES: a fast fit of the error model, quoted exactly.";
 const TEST: &str = "TEST: replay every layer and compare bit for bit, exactly as written.";
@@ -431,90 +429,8 @@ fn checker_text() -> String {
 
 // ───────────────────────── the Python comparison ─────────────────────────
 
-/// The Python side of the comparison: each case is run through the Python prompts. The one change this comparison applies
-/// to the Python text is the memory line of the machine (agent_memory_gb), added after the Cores line as the Rust code does.
-const HARNESS: &str = r##"
-import json, sys, types
-from factory import prompts
-from factory.contracts import TaskDef
-
-MEMORY_LINE = ("You may use up to {:.1f} GB of memory, all your programs together. A program that takes more is stopped at once "
-               "(it says \"Killed\", exit code 137). So estimate before you run: work in small batches, keep one copy of large "
-               "data, use float32 or smaller, one heavy process at a time.")
-_python_machine_lines = prompts._machine_lines
-
-def _machine_lines(machine):
-    lines = _python_machine_lines(machine)
-    limit = machine.get("agent_memory_gb")
-    if isinstance(limit, (int, float)) and not isinstance(limit, bool):
-        at = next(i for i, line in enumerate(lines) if line.startswith("Cores: "))
-        lines.insert(at + 1, MEMORY_LINE.format(limit))
-    return lines
-
-prompts._machine_lines = _machine_lines
-
-def task(d):
-    return TaskDef.from_dict(d)
-
-def info(d):
-    entries = [types.SimpleNamespace(page=e["page"], value=e["value"]) for e in d["entries"]]
-    return {"versions": d["versions"], "guessed": d["guessed"], "entries": entries}
-
-SAME_TIME = " Other approaches are made at the same time, each in its own folder, and none of them can see yours."
-IN_TURN = ("The approaches are made one after another, each in its own folder: the next one is made only when this one "
-           "does not pass its test.")
-
-def run(case):
-    fn, a = case["fn"], case["args"]
-    if fn == "maker":
-        text = prompts.maker_prompt(
-            task(a["task"]), a["order"], info(a["info"]), a["tools"], a["cases"], a["approach"], a["hint"],
-            decisions=a["decisions"], rerun=a["rerun"], open_description=a["open"], machine=a["machine"], web=a["web"],
-            approaches=a["approaches"], minutes=a["minutes"], budget_usd=a["budget"], blueprint_raw=a["blueprint"],
-            stopped=a["stopped"], asked=a["asked"], tasks=[task(t) for t in a["tasks"]])
-        if a["in_turn"] and a["approaches"] > 1:
-            # the one change of the approaches in turn: the sentence about the folders reads as the Rust code writes it
-            assert text.count(SAME_TIME) == 1
-            text = text.replace(SAME_TIME, " " + IN_TURN)
-        return text
-    if fn == "checker":
-        return prompts.checker_prompt(
-            task(a["task"]), a["order"], info(a["info"]), a["cases"], a["canary"], tools_index=a["tools"],
-            decisions=a["decisions"], problems=a["problems"], rerun=a["rerun"], machine=a["machine"], web=a["web"],
-            sealed=a["sealed"], earlier=a["earlier"], minutes=a["minutes"], budget_usd=a["budget"],
-            blueprint_raw=a["blueprint"])
-    if fn == "redteam":
-        return prompts.redteam_prompt(
-            task(a["task"]), a["order"], a["answer"], decisions=a["decisions"], machine=a["machine"], web=a["web"],
-            blueprint_raw=a["blueprint"])
-    if fn == "council_context":
-        return prompts.council_context(
-            task(a["task"]), a["order"], cases=a["cases"], decisions=a["decisions"], report=a["report"], spent=a["spent"],
-            cap=a["cap"], tries=a["tries"], note=a["note"], choices=a["choices"], runner_up=a["runner_up"],
-            stage_line=a["stage_line"], optional=a["optional"], blueprint_raw=a["blueprint"])
-    if fn == "council_answer":
-        return prompts.council_answer_prompt(a["question"], a["options"], a["context"])
-    if fn == "council_rank":
-        return prompts.council_rank_prompt(a["question"], a["answers"])
-    if fn == "council_vote":
-        return prompts.council_vote_prompt(a["question"], a["options"], a["answers"], a["rankings"])
-    raise ValueError(fn)
-
-if __name__ == "__main__":
-    with open(sys.argv[1], encoding="utf-8") as handle:
-        cases = json.load(handle)
-    sys.stdout.write(json.dumps([run(case) for case in cases]))
-"##;
-
-/// Index of the first byte where the two texts differ (or the shorter length), for the failure message.
-fn first_difference(a: &str, b: &str) -> usize {
-    a.bytes()
-        .zip(b.bytes())
-        .position(|(x, y)| x != y)
-        .unwrap_or(a.len().min(b.len()))
-}
-
-/// Cases as (arguments for Python, Rust text): makers, checkers, red teams, council contexts and the three council prompts.
+/// Cases as (arguments, Rust text): makers, checkers, red teams, council contexts and the three council prompts. The
+/// recording holds the Python text of each, in the same order.
 fn comparison_cases() -> Vec<(Value, String)> {
     let mut cases: Vec<(Value, String)> = Vec::new();
     let mut add = |args: Value, text: String| cases.push((args, text));
@@ -769,32 +685,79 @@ fn comparison_cases() -> Vec<(Value, String)> {
     k.runner_up = Some(json!({"task": "t", "question": "Q?", "runner_up": "B"}));
     k.tries = Some(1);
     add(k.args(), k.text());
+
+    // the edges of the limits: a form value of exactly 200 characters stays whole, 201 is cut (non-ASCII, so bytes differ)
+    let mut m = Maker::new();
+    m.order = order_of("order-1", "Edges", json!({"exact": "é".repeat(200), "over": "é".repeat(201), "model": "x"}));
+    add(m.args(), m.text());
+
+    // a council context of exactly 7999, 8000 and 8001 characters, made of emoji (four bytes each)
+    for total in [7999, 8000, 8001] {
+        let k = council_of_length(total);
+        add(k.args(), k.text());
+    }
+
+    // a limit of 0.0 is no limit: no " of its $0.00 cap", no "about 0 minutes"
+    let mut k = Council::new();
+    k.spent = Some(0.5);
+    k.cap = Some(0.0);
+    add(k.args(), k.text());
+    let mut m = Maker::new();
+    m.minutes = Some(0.0);
+    m.budget = Some(2.5);
+    add(m.args(), m.text());
+
+    // the example order with its speed written as 20000.0 is still the example order
+    let mut m = Maker::new();
+    m.order = order_of(
+        "order-1",
+        "Example",
+        json!({"model": "meta-llama/Llama-3.1-8B", "targets": {"tokens_per_s": 20000.0, "context_len": 131072}}),
+    );
+    add(m.args(), m.text());
+
+    // a tripwire that is a list: Python shows it as its repr (float forms, and characters Python escapes)
+    let mut k = Council::new();
+    k.decisions = vec![json!({"question": "Q?", "choice": "c", "argument": "a",
+                              "tripwire": [1e16, 1e-05, "a\u{a0}b\u{ad}c\u{200d}d\u{2028}e"]})];
+    k.report = "\u{1c}r\u{1c}".into();
+    add(k.args(), k.text());
+
     cases
 }
 
+/// A council context of exactly `total` characters (up to 8000): one case of emoji fills the room that an empty case leaves.
+fn council_of_length(total: usize) -> Council {
+    let mut k = Council::new();
+    k.cases = vec![String::new()];
+    let empty = k.text().chars().count();
+    k.cases = vec!["🙂".repeat(total - empty)];
+    if total <= 8000 {
+        assert_eq!(k.text().chars().count(), total);
+    }
+    k
+}
+
+/// Index of the first byte where the two texts differ (or the shorter length), for the failure message.
+fn first_difference(a: &str, b: &str) -> usize {
+    a.bytes()
+        .zip(b.bytes())
+        .position(|(x, y)| x != y)
+        .unwrap_or(a.len().min(b.len()))
+}
+
+/// Recorded from the Python factory, commit df2a85f: the text of each case, in the order of comparison_cases(). The
+/// recording holds the Python prompts with the two changes that the Rust code makes too: the memory line of the machine
+/// and the sentence of the approaches in turn.
 #[test]
 fn test_prompts_are_the_python_prompts_letter_for_letter() {
     let cases = comparison_cases();
     assert!(cases.len() >= 25, "the comparison has {} cases", cases.len());
-    let dir = tempfile::tempdir().expect("a temporary folder");
-    let script = dir.path().join("harness.py");
-    let cases_file = dir.path().join("cases.json");
-    std::fs::write(&script, HARNESS).expect("the harness is written");
-    let args: Vec<Value> = cases.iter().map(|(args, _)| args.clone()).collect();
-    std::fs::write(&cases_file, serde_json::to_string(&args).expect("cases are JSON")).expect("the cases are written");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let out = Command::new("python3")
-        .arg(&script)
-        .arg(&cases_file)
-        .env("PYTHONPATH", &root)
-        .output()
-        .expect("python3 runs");
-    assert!(
-        out.status.success(),
-        "the Python harness failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let python: Vec<String> = serde_json::from_slice(&out.stdout).expect("the harness prints a JSON list");
+    let python: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/prompts_from_python.json"))
+            .expect("the recording exists"),
+    )
+    .expect("the recording is a JSON list of texts");
     assert_eq!(python.len(), cases.len());
     for (i, ((_, rust), py)) in cases.iter().zip(&python).enumerate() {
         if rust != py {
@@ -1435,9 +1398,42 @@ fn test_a_checker_keeps_its_earlier_test() {
 
 // ───────────────────────── made.py (DESIGN.md §5.5 Y) ─────────────────────────
 
+/// Python's `inspect.Signature.bind` for the shown calls: `positional` arguments, then the keyword names. False when Python
+/// would refuse the call. The parameters are Python's `inspect.signature` ones, in made_signatures_from_python.json.
+fn binds(params: &[Value], positional: usize, keywords: &[&str]) -> bool {
+    let kind = |p: &Value| p["kind"].as_str().unwrap_or_default().to_string();
+    let takes_positional = |p: &&Value| matches!(kind(p).as_str(), "POSITIONAL_ONLY" | "POSITIONAL_OR_KEYWORD");
+    let positional_params: Vec<&Value> = params.iter().filter(takes_positional).collect();
+    let has = |k: &str| params.iter().any(|p| kind(p) == k);
+    if positional > positional_params.len() && !has("VAR_POSITIONAL") {
+        return false;
+    }
+    let mut bound: Vec<&str> = positional_params.iter().take(positional).filter_map(|p| p["name"].as_str()).collect();
+    for keyword in keywords {
+        let named = params.iter().find(|p| p["name"] == *keyword && kind(p) != "POSITIONAL_ONLY");
+        match named {
+            Some(p) if !bound.contains(keyword) => bound.push(p["name"].as_str().unwrap_or_default()),
+            Some(_) => return false,
+            None if has("VAR_KEYWORD") => {}
+            None => return false,
+        }
+    }
+    params.iter().all(|p| {
+        let required = !p["default"].as_bool().unwrap_or(false) && !kind(p).starts_with("VAR_");
+        !required || bound.contains(&p["name"].as_str().unwrap_or_default())
+    })
+}
+
 #[test]
 fn test_the_checkers_prompt_explains_made_py_as_it_is() {
-    // Only the text is checked here: the Python test also binds each call to the real made.py signatures.
+    // Recorded from the Python factory, commit df2a85f: made.py's signatures as inspect.signature gives them.
+    let recorded: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/made_signatures_from_python.json"),
+        )
+        .expect("the recording exists"),
+    )
+    .expect("the recording is JSON");
     let text = made_lines().join("\n");
     assert!(checker_text().contains(&text));
     let named: BTreeSet<String> = text
@@ -1452,13 +1448,19 @@ fn test_the_checkers_prompt_explains_made_py_as_it_is() {
         .collect();
     let expected: BTreeSet<String> = ["run", "call", "calls", "Failed"].iter().map(|n| n.to_string()).collect();
     assert_eq!(named, expected);
-    for shape in [
-        "made.run([\"python\", \"outputs/plan.py\", \"--seed\", \"3\"], timeout=60)",
-        "made.run([\"ngspice\", \"-b\", \"bench.cir\"], files={\"bench.cir\": text})",
-        "made.call(\"outputs/plan.py\", \"settle\", 3.0, corner=\"ss\")",
-        "made.calls(\"outputs/plan.py\", \"settle\", [[3.0], [4.0]])",
-    ] {
+    // each call the prompt shows: its text, the made.py function, the positional count and the keyword names
+    let shown: [(&str, &str, usize, &[&str]); 4] = [
+        ("made.run([\"python\", \"outputs/plan.py\", \"--seed\", \"3\"], timeout=60)", "run", 1, &["timeout"]),
+        ("made.run([\"ngspice\", \"-b\", \"bench.cir\"], files={\"bench.cir\": text})", "run", 1, &["files"]),
+        ("made.call(\"outputs/plan.py\", \"settle\", 3.0, corner=\"ss\")", "call", 3, &["corner"]),
+        ("made.calls(\"outputs/plan.py\", \"settle\", [[3.0], [4.0]])", "calls", 3, &[]),
+    ];
+    let calls_in_text = ["made.run(", "made.call(", "made.calls("].iter().map(|c| text.matches(c).count()).sum::<usize>();
+    assert_eq!(calls_in_text, shown.len());
+    for (shape, function, positional, keywords) in shown {
         assert!(text.contains(shape), "missing {shape}");
+        let params = recorded["signatures"][function].as_array().expect("the signature is recorded");
+        assert!(binds(params, positional, keywords), "{shape} does not bind to made.{function}");
     }
     for word in ["subprocess", "multiprocessing", "importlib", "ctypes"] {
         assert!(text.contains(word), "missing {word}");

@@ -1,0 +1,465 @@
+{
+ "attempts": [
+  {
+   "approach": 0,
+   "cost_usd": 0.75,
+   "ended_at": 1016.0,
+   "id": 1,
+   "order_id": "py-1",
+   "outcome": "fail",
+   "role": "maker",
+   "started_at": 1797998515.917462,
+   "summary": "ü summary",
+   "task_id": "a",
+   "try_n": 1,
+   "workdir": "/w/1"
+  }
+ ],
+ "council": [
+  {
+   "bad": null,
+   "choice": "more budget",
+   "created_at": 1017.0,
+   "id": 1,
+   "n": 1.0,
+   "task_id": "a"
+  }
+ ],
+ "entries": {
+  "journal": [],
+  "library": [],
+  "orders": [
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1012.0,
+    "hidden": false,
+    "id": 9,
+    "inputs": [],
+    "key": "py/both",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": null,
+    "unit": null,
+    "value": 1,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1013.0,
+    "hidden": false,
+    "id": 10,
+    "inputs": [],
+    "key": "py/both",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": null,
+    "unit": null,
+    "value": 1.0,
+    "version": 2
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1.0,
+    "hidden": false,
+    "id": 13,
+    "inputs": [],
+    "key": "py/half",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": null,
+    "unit": null,
+    "value": "� x",
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1005.0,
+    "hidden": false,
+    "id": 2,
+    "inputs": [],
+    "key": "py/huge",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": 1e+16,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1011.0,
+    "hidden": false,
+    "id": 8,
+    "inputs": [],
+    "key": "py/nan",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": null,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1010.0,
+    "hidden": false,
+    "id": 7,
+    "inputs": [],
+    "key": "py/nested",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": {
+     "a": {
+      "ü": true
+     },
+     "b": [
+      1,
+      2.5,
+      null
+     ]
+    },
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1006.0,
+    "hidden": false,
+    "id": 3,
+    "inputs": [],
+    "key": "py/tenth",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": 0.1,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1009.0,
+    "hidden": false,
+    "id": 6,
+    "inputs": [],
+    "key": "py/text",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": "ü",
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1004.0,
+    "hidden": false,
+    "id": 1,
+    "inputs": [],
+    "key": "py/tiny",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": 1e-05,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1008.0,
+    "hidden": false,
+    "id": 5,
+    "inputs": [],
+    "key": "py/whole",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": 7,
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "py",
+    "created_at": 1007.0,
+    "hidden": false,
+    "id": 4,
+    "inputs": [],
+    "key": "py/whole_float",
+    "order_id": "py-1",
+    "page": "orders",
+    "rung": "model",
+    "unit": "ü",
+    "value": 3.0,
+    "version": 1
+   }
+  ],
+  "requests": [],
+  "tests": [
+   {
+    "attempt_id": null,
+    "author": "checker",
+    "created_at": 1015.0,
+    "hidden": false,
+    "id": 12,
+    "inputs": [
+     {
+      "key": "py/both",
+      "page": "orders",
+      "version": 2
+     }
+    ],
+    "key": "t/open",
+    "order_id": "py-1",
+    "page": "tests",
+    "rung": null,
+    "unit": null,
+    "value": {
+     "canary": "shown"
+    },
+    "version": 1
+   },
+   {
+    "attempt_id": null,
+    "author": "checker",
+    "created_at": 1014.0,
+    "hidden": true,
+    "id": 11,
+    "inputs": [],
+    "key": "t/secret",
+    "order_id": "py-1",
+    "page": "tests",
+    "rung": null,
+    "unit": null,
+    "value": {
+     "canary": "Z1"
+    },
+    "version": 1
+   }
+  ],
+  "tools": []
+ },
+ "events": [
+  {
+   "data": {
+    "nan": null,
+    "one": 1,
+    "onef": 1.0
+   },
+   "id": 1,
+   "kind": "claim",
+   "loop": "loop-1",
+   "message": "ü step",
+   "order_id": "py-1",
+   "task_id": "a",
+   "ts": 12.5
+  }
+ ],
+ "order": {
+  "created_at": 1001.0,
+  "finished_at": 123.5,
+  "form": {
+   "bad": null,
+   "n": 1.0,
+   "spec": "ü"
+  },
+  "id": "py-1",
+  "name": "Made in Python ü",
+  "note": "ü",
+  "settings": {
+   "big": 1e+16,
+   "pool_size": 3
+  },
+  "status": "running"
+ },
+ "orders": [
+  {
+   "created_at": 1001.0,
+   "finished_at": 123.5,
+   "form": {
+    "bad": null,
+    "n": 1.0,
+    "spec": "ü"
+   },
+   "id": "py-1",
+   "name": "Made in Python ü",
+   "note": "ü",
+   "settings": {
+    "big": 1e+16,
+    "pool_size": 3
+   },
+   "status": "running"
+  }
+ ],
+ "settings": {
+  "bad": null,
+  "pool_size": 3,
+  "ratio": 1.0
+ },
+ "states": [
+  {
+   "approach_hint": null,
+   "cap_usd": 5.0,
+   "claim_inputs": {},
+   "councils": 0,
+   "errors": 2,
+   "extra_uses": [
+    "lab-1"
+   ],
+   "inputs": {
+    "x": 2
+   },
+   "last_outcome": null,
+   "lease": "loop-1",
+   "lease_expires": 1000.0,
+   "max_tries": 3,
+   "note": "ü note",
+   "order_id": "py-1",
+   "post_attempt": null,
+   "progress": null,
+   "reopened": [],
+   "reopened_read": 0,
+   "restart": false,
+   "result_version": 0,
+   "run_open": false,
+   "sit_owed": false,
+   "spent_total_usd": 1.5,
+   "spent_usd": 0.25,
+   "stale": false,
+   "status": "active",
+   "step": "make",
+   "task_id": "a",
+   "tries": 2,
+   "updated_at": 1002.0
+  },
+  {
+   "approach_hint": null,
+   "cap_usd": 5.0,
+   "claim_inputs": {},
+   "councils": 0,
+   "errors": 0,
+   "extra_uses": [],
+   "inputs": {},
+   "last_outcome": null,
+   "lease": null,
+   "lease_expires": null,
+   "max_tries": 3,
+   "note": "",
+   "order_id": "py-1",
+   "post_attempt": null,
+   "progress": null,
+   "reopened": [],
+   "reopened_read": 0,
+   "restart": false,
+   "result_version": 0,
+   "run_open": false,
+   "sit_owed": false,
+   "spent_total_usd": 0.0,
+   "spent_usd": 0.0,
+   "stale": false,
+   "status": "blocked",
+   "step": "locked",
+   "task_id": "b",
+   "tries": 1,
+   "updated_at": 1003.0
+  }
+ ],
+ "tasks": [
+  {
+   "council": null,
+   "dynamic": false,
+   "flow": [
+    0,
+    1
+   ],
+   "guess": null,
+   "id": "a",
+   "kind": "make",
+   "lane": "l",
+   "makes": "",
+   "name": "Task a",
+   "needs": [],
+   "oracle": [],
+   "reads": [],
+   "redo": null,
+   "req": [],
+   "rung": null,
+   "sign": null,
+   "stage": "s",
+   "test": null,
+   "tools": [],
+   "uses": [],
+   "was": "",
+   "who": null,
+   "writes": []
+  },
+  {
+   "council": null,
+   "dynamic": false,
+   "flow": [
+    0,
+    1
+   ],
+   "guess": null,
+   "id": "b",
+   "kind": "make",
+   "lane": "l",
+   "makes": "",
+   "name": "Task b",
+   "needs": [
+    "a"
+   ],
+   "oracle": [],
+   "reads": [],
+   "redo": null,
+   "req": [],
+   "rung": null,
+   "sign": null,
+   "stage": "s",
+   "test": null,
+   "tools": [],
+   "uses": [],
+   "was": "",
+   "who": null,
+   "writes": []
+  },
+  {
+   "council": null,
+   "dynamic": true,
+   "flow": [
+    1,
+    2
+   ],
+   "guess": null,
+   "id": "lab-1",
+   "kind": "lab",
+   "lane": "l",
+   "makes": "",
+   "name": "Lab",
+   "needs": [],
+   "oracle": [],
+   "reads": [],
+   "redo": null,
+   "req": [],
+   "rung": null,
+   "sign": null,
+   "stage": "s",
+   "test": null,
+   "tools": [],
+   "uses": [],
+   "was": "",
+   "who": null,
+   "writes": []
+  }
+ ]
+}
