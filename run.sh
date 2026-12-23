@@ -1,12 +1,30 @@
 #!/usr/bin/env bash
 # The factory's one command. The first start builds the program, which takes a few minutes. Later starts take a second.
-#   ./run.sh                       start the factory and its website, http://127.0.0.1:8765 (Ctrl+C stops it)
+#   ./run.sh                       start the factory and its website, http://127.0.0.1:8765 (Ctrl+C stops it; closing the
+#                                  window does not)
+#   ./run.sh stop                  stop it from any terminal
 #   ./run.sh setup                 prepare this computer for real agents (once)
 #   ./run.sh doctor                see what is ready on this computer
 #   ./run.sh order | run | status | show | change | sign | foundry     work with orders from the terminal
 #   ./run.sh <command> --help      what a command takes
 set -euo pipefail
 cd "$(dirname "$0")"
+
+# The lock file names the factory that runs now. Its number may have gone to another program since, so its name is checked.
+if [ "${1:-}" = stop ]; then
+  pid=$(grep -o '"pid":[0-9]*' runs/factory.lock 2>/dev/null | cut -d: -f2 || true)
+  if [ -z "$pid" ] || [ "$(cat "/proc/$pid/comm" 2>/dev/null)" != factory ]; then
+    echo "The factory is not running."
+    exit 0
+  fi
+  kill -INT "$pid"
+  for _ in $(seq 1 60); do
+    [ -d "/proc/$pid" ] || { echo "The factory has stopped. Everything that is finished is kept."; exit 0; }
+    sleep 0.5
+  done
+  echo "The factory is still stopping. Run ./run.sh stop again to end it at once." >&2
+  exit 1
+fi
 
 if ! command -v cargo >/dev/null && [ -f "$HOME/.cargo/env" ]; then . "$HOME/.cargo/env"; fi
 if ! command -v cargo >/dev/null; then
@@ -42,4 +60,6 @@ case "${1:-}" in
   -h | --help) ;;
   -*) set -- serve "$@" ;;
 esac
+# An order runs for hours, so a closed terminal window does not end the factory (Ctrl+C and `./run.sh stop` do).
+if [ "$1" = serve ]; then trap '' HUP; fi
 exec target/release/factory "$@"

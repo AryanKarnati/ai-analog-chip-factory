@@ -40,7 +40,12 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     app.start(true)?;
     keep_beating(&lock);
     con.say(format!("The factory is on {address}"));
-    con.say("Open this address in your browser. Ctrl+C here stops the factory.");
+    con.say(if factory_core::util::outlives_terminal() {
+        "Open this address in your browser. The factory goes on when this window is closed. Ctrl+C here stops it, or \
+         ./run.sh stop in any window."
+    } else {
+        "Open this address in your browser. Ctrl+C here stops the factory."
+    });
     con.say(memory_line(limits));
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");

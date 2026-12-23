@@ -52,7 +52,9 @@ foundry: you upload the files yourself, and you record the answer.
 # then open http://127.0.0.1:8765
 ```
 
-`./run.sh` alone starts the factory and its dashboard. Press Ctrl+C in the terminal to stop it.
+`./run.sh` alone starts the factory and its dashboard. Press Ctrl+C in the terminal to stop it,
+or run `./run.sh stop` from any terminal. Closing the window does not stop it. On Windows, keep one Ubuntu window open:
+Windows shuts Linux down when the last one is closed.
 
 What you need on this computer:
 
