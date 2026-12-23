@@ -72,7 +72,7 @@ impl TaskLoop {
 
     /// The hidden items of every sealed prompt, by file name <task>-<name>.json, for a task that reads the tests
     /// page (§5.5 H). Makers never get them.
-    fn sealed(&self, job: &Job) -> Flow<Files> {
+    pub(crate) fn sealed(&self, job: &Job) -> Flow<Files> {
         let mut out = Files::new();
         if !job.task.reads.iter().any(|r| r == "tests") {
             return Ok(out);
@@ -131,7 +131,7 @@ pub(crate) fn reusable(open: &Entry, inp: &Inputs) -> bool {
 
 /// order.json, one <dep>.json per input, library.json, requests.json, journal.json, and rung_gaps.json when there
 /// are any (DESIGN §5.1, §5.5 G and N).
-fn write_inputs(inputs: &Path, order: &OrderRow, info: &InputsInfo, order_dir: &Path, tripwires: &IndexMap<String, Vec<String>>,
+pub(crate) fn write_inputs(inputs: &Path, order: &OrderRow, info: &InputsInfo, order_dir: &Path, tripwires: &IndexMap<String, Vec<String>>,
                 gaps: &[Value], others: Option<&Map<String, Value>>) -> io::Result<()> {
     fs::create_dir_all(inputs)?;
     let form = if py::truthy(&order.form) { order.form.clone() } else { json!({}) };
@@ -178,7 +178,7 @@ fn library_doc(entries: &[Entry], inputs: &Path, order_dir: &Path) -> io::Result
 
 /// What a task posted, as its dependents read it: its numbers with their notes and bands, its summary, its files and
 /// its tripwires.
-fn dep_doc(dep: &str, version: i64, entries: &[Entry], inputs: &Path, order_dir: &Path, tripwires: &[String]) -> io::Result<Value> {
+pub(crate) fn dep_doc(dep: &str, version: i64, entries: &[Entry], inputs: &Path, order_dir: &Path, tripwires: &[String]) -> io::Result<Value> {
     let mut notes: HashMap<String, String> = HashMap::new();
     let mut bands = Map::new();
     for e in entries.iter().filter(|e| e.author == dep) {
@@ -213,7 +213,7 @@ fn dep_doc(dep: &str, version: i64, entries: &[Entry], inputs: &Path, order_dir:
 
 /// Copies the files of an entry read-only into inputs/<dep>/, each under its listed path (§5.5 M). Returns their
 /// paths, which start with inputs/.
-fn copy_artifacts(value: &Value, dep: &str, inputs: &Path, order_dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn copy_artifacts(value: &Value, dep: &str, inputs: &Path, order_dir: &Path) -> io::Result<Vec<String>> {
     let Some(listed) = value["files"].as_array() else { return Ok(Vec::new()) };
     let dest_dir = inputs.join(dep);
     let mut made = Vec::new();
