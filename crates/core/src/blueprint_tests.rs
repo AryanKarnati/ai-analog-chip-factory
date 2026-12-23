@@ -1,0 +1,266 @@
+//! Tests for blueprint.rs: loading, tool and validation rules, and the work graph (step, rank, extra uses).
+
+use super::*;
+use crate::contracts::TaskDef;
+use crate::util::blueprint_json;
+use std::collections::{BTreeMap, HashSet};
+
+const DERIVED_JSON: &str = "parallel/src/data_derived.json";
+const GRAPH_JS: &str = "parallel/src/graph.js";
+/// Python's Graph (factory/blueprint.py) on the real blueprint, printed with json.dumps: rank, remaining, critical and
+/// before of two tasks.
+const PYTHON_GRAPH: &str = r#"{"rank": ["survey-prior", "define-evals", "run-reference", "trace-ops", "sign-access", "set-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-targets", "device-data", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yield", "system-spec", "pick-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l17-24", "sweep-l25-32", "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-round", "pick-plan", "flow-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circuit", "dft-circuit", "elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "restore-circuit", "mvm-layout", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "attn-layout", "dft-layout", "elem-layout", "link-layout", "restore-layout", "compile-weights", "timing-layout", "tokenio-layout", "floorplan", "package-plan", "assemble-chip", "fault-sim", "finish-gdsii", "predict-lock", "sign-tapeout", "seal-tests", "lab-argmax", "lab-kv", "lab-link", "lab-restore", "foundry-accept"], "remaining": {"foundry-accept": 0, "sign-tapeout": 1, "predict-lock": 2, "finish-gdsii": 2, "fault-sim": 3, "assemble-chip": 3, "compile-weights": 4, "timing-layout": 4, "tokenio-layout": 4, "dft-layout": 4, "link-layout": 4, "restore-layout": 4, "elem-layout": 4, "attn-layout": 4, "mvm-layout": 5, "timing-circuit": 5, "pick-circuit": 5, "package-plan": 4, "floorplan": 4, "dft-circuit": 5, "link-circuit": 5, "restore-circuit": 5, "embed-circuit": 5, "elem-circuit": 5, "attn-circuit": 5, "kv-circuit": 5, "mvm-circuit": 6, "event-chain": 6, "bias-layout": 4, "pad-ring": 5, "pick-plan": 7, "bias-circuit": 5, "flow-check": 6, "freeze-spec": 8, "pick-process": 9, "allow-round": 8, "lab-link": 0, "lab-restore": 0, "lab-argmax": 0, "lab-kv": 0, "device-data": 10, "plan-time": 8, "plan-charge": 8, "plan-current": 8, "plan-test-yield": 9, "system-spec": 9, "sweep-head": 9, "sweep-l25-32": 9, "sweep-l17-24": 9, "sweep-l09-16": 9, "sweep-l01-08": 9, "cost-schedule": 10, "sign-access": 11, "physics-budget": 10, "noise-probe": 10, "set-targets": 10, "profile-ranges": 9, "fold-weights": 10, "clear-rights": 9, "set-envelope": 10, "survey-prior": 12, "seal-tests": 0, "run-reference": 11, "define-evals": 11, "trace-ops": 11}, "critical": ["assemble-chip", "compile-weights", "device-data", "event-chain", "fault-sim", "finish-gdsii", "foundry-accept", "freeze-spec", "mvm-circuit", "mvm-layout", "pick-circuit", "pick-plan", "pick-process", "predict-lock", "sign-access", "sign-tapeout", "survey-prior", "timing-circuit", "timing-layout", "tokenio-layout"], "before": {"sign-access": ["survey-prior"], "foundry-accept": ["survey-prior", "define-evals", "run-reference", "trace-ops", "sign-access", "set-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-targets", "device-data", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yield", "system-spec", "pick-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l17-24", "sweep-l25-32", "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-round", "pick-plan", "flow-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circuit", "dft-circuit", "elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "restore-circuit", "mvm-layout", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "attn-layout", "dft-layout", "elem-layout", "link-layout", "restore-layout", "compile-weights", "timing-layout", "tokenio-layout", "floorplan", "package-plan", "assemble-chip", "fault-sim", "finish-gdsii", "predict-lock", "sign-tapeout", "lab-argmax", "lab-kv", "lab-link", "lab-restore"]}}"#;
+
+fn repo_file(name: &str) -> std::path::PathBuf {
+    crate::util::repo_root().join(name)
+}
+
+fn load() -> Blueprint {
+    Blueprint::load(None).expect("the blueprint loads")
+}
+
+fn derived() -> Value {
+    let text = std::fs::read_to_string(repo_file(DERIVED_JSON)).expect("data_derived.json is there");
+    serde_json::from_str(&text).expect("data_derived.json is JSON")
+}
+
+fn task(id: &str, stage: &str, lane: &str, needs: &[&str]) -> TaskDef {
+    TaskDef {
+        id: id.into(),
+        name: id.into(),
+        stage: stage.into(),
+        lane: lane.into(),
+        flow: (1, 1),
+        kind: "make".into(),
+        needs: needs.iter().map(|n| n.to_string()).collect(),
+        ..TaskDef::default()
+    }
+}
+
+fn task_list(bp: &Blueprint) -> Vec<TaskDef> {
+    bp.tasks.values().cloned().collect()
+}
+
+fn first_stage_and_lane(bp: &Blueprint) -> (String, String) {
+    let stage = bp.stage_order[0].clone();
+    let lane = bp.stages[&stage]["lanes"][0]["id"].as_str().expect("a lane has an id").to_string();
+    (stage, lane)
+}
+
+fn expected_list(value: &Value) -> Vec<String> {
+    value.as_array().expect("a list").iter().map(|v| v.as_str().expect("text").to_string()).collect()
+}
+
+#[test]
+fn test_loads_65_tasks() {
+    let bp = load();
+    assert_eq!(bp.tasks.len(), 65);
+    assert_eq!(bp.tasks.keys().cloned().collect::<Vec<_>>(), bp.tasks.values().map(|t| t.id.clone()).collect::<Vec<_>>());
+    assert_eq!(bp.stage_order, bp.raw["stages"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+    assert_eq!(bp.stage_order.len(), 4);
+}
+
+#[test]
+fn test_validate_clean() {
+    assert!(load().validate().is_empty());
+}
+
+#[test]
+fn test_tool_names_and_maker_tools() {
+    let bp = load();
+    assert_eq!(bp.tool_names().len(), 40);
+    let mut sorted = bp.tool_names();
+    sorted.sort();
+    assert_eq!(bp.tool_names(), sorted);
+    assert_eq!(bp.maker_tools.len(), 15);
+}
+
+#[test]
+fn test_ruler_and_builders() {
+    let bp = load();
+    assert!(bp.is_ruler("check-rules"));
+    assert!(!bp.is_ruler("chip-sim"));
+    assert_eq!(bp.tool_builders("physics-budget"), vec!["physics-budget".to_string()]);
+    assert!(bp.tool_builders("precheck-gds").iter().any(|b| b == "flow-check"));
+}
+
+#[test]
+fn test_task_dicts_are_copies() {
+    let bp = load();
+    let mut dicts = bp.task_dicts();
+    assert_eq!(dicts, bp.raw["tasks"].as_array().unwrap().clone());
+    dicts[0]["name"] = Value::String("changed".into());
+    assert_ne!(bp.raw["tasks"][0]["name"], "changed");
+}
+
+#[test]
+fn test_req_ids_sorted() {
+    let ids = load().req_ids();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(ids, sorted);
+}
+
+#[test]
+fn test_step_matches_derived() {
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    let want = derived()["step"].clone();
+    for (id, step) in &g.step {
+        assert_eq!(Value::from(*step), want[id], "step of {id}");
+    }
+    assert_eq!(g.step.len(), want.as_object().unwrap().len());
+    assert_eq!(g.max_step, 13);
+}
+
+#[test]
+fn test_per_step_counts_match_derived() {
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
+    for s in g.step.values() {
+        *counts.entry(*s).or_default() += 1;
+    }
+    let want: BTreeMap<i64, i64> = derived()["summary"]["perStep"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.parse().unwrap(), v.as_i64().unwrap()))
+        .collect();
+    assert_eq!(counts, want);
+}
+
+#[test]
+fn test_rank_remaining_critical_and_before_match_python() {
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    let want: Value = serde_json::from_str(PYTHON_GRAPH).unwrap();
+    assert_eq!(g.rank, expected_list(&want["rank"]));
+    let remaining: BTreeMap<String, i64> = g.remaining.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    let want_remaining: BTreeMap<String, i64> =
+        want["remaining"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), v.as_i64().unwrap())).collect();
+    assert_eq!(remaining, want_remaining);
+    let mut critical: Vec<String> = g.critical.iter().cloned().collect();
+    critical.sort();
+    assert_eq!(critical, expected_list(&want["critical"]));
+    for (id, upstream) in want["before"].as_object().unwrap() {
+        assert_eq!(g.before(id).as_slice(), expected_list(upstream).as_slice(), "before {id}");
+    }
+}
+
+#[test]
+fn test_rank_matches_graph_js() {
+    if std::process::Command::new("node").arg("--version").output().is_err() {
+        eprintln!("node is not installed: skipped");
+        return;
+    }
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    let src = std::fs::read_to_string(repo_file(GRAPH_JS)).unwrap();
+    let lines: Vec<&str> = src.lines().collect();
+    let start = lines.iter().position(|l| l.contains("const feeds = {}")).expect("graph.js has the feeds");
+    let end = lines
+        .iter()
+        .position(|l| l.contains("(a < b ? -1 : a > b ? 1 : 0));"))
+        .expect("graph.js has the RANK comparator");
+    let preamble = "const fs = require('fs');\n\
+        const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));\n\
+        const T = spec.tasks;\n\
+        const byId = {};\n\
+        T.forEach(t => { byId[t.id] = t; });\n\
+        const stageById = {};\n\
+        spec.stages.forEach((s, i) => { s.idx = i; stageById[s.id] = s; });\n";
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("rank_check.js");
+    let body = format!("{preamble}{}\nconsole.log(JSON.stringify(RANK));\n", lines[start..=end].join("\n"));
+    std::fs::write(&script, body).unwrap();
+    let out = std::process::Command::new("node")
+        .arg(&script)
+        .arg(blueprint_json())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let js_rank: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(g.rank, js_rank);
+}
+
+#[test]
+fn test_extra_uses_shows_in_used_by_and_dependents() {
+    let bp = load();
+    let (stage, lane) = first_stage_and_lane(&bp);
+    let mut lab = task("lab-q24", &stage, &lane, &[]);
+    lab.kind = "lab".into();
+    lab.dynamic = true;
+    let mut tasks = task_list(&bp);
+    tasks.push(lab);
+    let extra: IndexMap<String, Vec<String>> = IndexMap::from([("plan-current".to_string(), vec!["lab-q24".to_string()])]);
+    let g = Graph::new(&tasks, &bp.stage_order, &extra).unwrap();
+    assert!(g.used_by["lab-q24"].iter().any(|u| u == "plan-current"));
+    assert!(g.uses_of("plan-current").iter().any(|u| u == "lab-q24"));
+    assert!(g.dependents("lab-q24").iter().any(|d| d == "plan-current"));
+    let plain = Graph::new(&tasks, &bp.stage_order, &IndexMap::new()).unwrap();
+    assert!(!plain.used_by["lab-q24"].iter().any(|u| u == "plan-current"));
+}
+
+#[test]
+fn test_dependents_have_no_duplicates() {
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    for tid in bp.tasks.keys() {
+        let deps = g.dependents(tid);
+        let unique: HashSet<&String> = deps.iter().collect();
+        assert_eq!(deps.len(), unique.len());
+    }
+}
+
+#[test]
+fn test_critical_contains_finish_tasks() {
+    let bp = load();
+    let g = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    assert!(g.critical.contains("foundry-accept"));
+    assert!(g.critical.contains("sign-tapeout"));
+}
+
+#[test]
+fn test_cycle_raises_value_error() {
+    let bp = load();
+    let (stage, lane) = first_stage_and_lane(&bp);
+    let tasks = [task("a", &stage, &lane, &["b"]), task("b", &stage, &lane, &["a"])];
+    let err = Graph::new(&tasks, &bp.stage_order, &IndexMap::new()).unwrap_err();
+    assert_eq!(err.kind(), "ValueError");
+    assert_eq!(err.to_string(), "cycle in needs among: a, b");
+}
+
+#[test]
+fn test_before_is_everything_upstream_except_what_runs_after() {
+    let bp = load();
+    let graph = Graph::new(&task_list(&bp), &bp.stage_order, &IndexMap::new()).unwrap();
+    assert_eq!(graph.before("sign-access").as_slice(), ["survey-prior".to_string()].as_slice());
+    let before = graph.before("foundry-accept");
+    for t in ["sign-tapeout", "finish-gdsii", "attn-layout", "lab-kv", "trace-ops"] {
+        assert!(before.iter().any(|b| b == t), "{t} is upstream of foundry-accept");
+    }
+    assert!(!before.iter().any(|b| b == "foundry-accept"));
+    let in_rank_order: Vec<&String> = graph.rank.iter().filter(|t| before.contains(t)).collect();
+    assert_eq!(before.iter().collect::<Vec<_>>(), in_rank_order);
+    let asked = Graph::new(
+        &task_list(&bp),
+        &bp.stage_order,
+        &IndexMap::from([("survey-prior".to_string(), vec!["lab-kv".to_string(), "define-evals".to_string()])]),
+    )
+    .unwrap();
+    assert!(asked.tasks["lab-kv"].needs.iter().any(|n| n == "sign-access"));
+    let mut got: Vec<String> = asked.before("sign-access").to_vec();
+    got.sort();
+    assert_eq!(got, vec!["define-evals".to_string(), "survey-prior".to_string()]);
+}
+
+#[test]
+fn test_a_blueprint_without_a_needed_part_is_invalid() {
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(blueprint_json()).unwrap()).unwrap();
+    raw.as_object_mut().unwrap().remove("makerTools");
+    let err = Blueprint::new(raw).unwrap_err();
+    assert_eq!(err.kind(), "ValueError");
+    assert_eq!(err.to_string(), "the blueprint has no makerTools");
+}
