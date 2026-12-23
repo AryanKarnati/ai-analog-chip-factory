@@ -54,7 +54,7 @@ impl RunLock {
             .open(&path)
             .map_err(io_error)?;
         if !lock_exclusive(&file) {
-            return Err(Error::invalid(busy_text(&path)));
+            return Err(Error::invalid(busy_text(&path, address)));
         }
         let last = last_end(&path, had_note);
         if let LastEnd::CutOff { .. } = last {
@@ -123,11 +123,17 @@ fn lock_exclusive(file: &File) -> bool {
 }
 
 /// The text for a folder whose factory is still running: its address and pid, from its note.
-fn busy_text(path: &Path) -> String {
+fn busy_text(path: &Path, address: &str) -> String {
     let note: Value = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let address = note["address"].as_str().unwrap_or("?");
+    let shown = note["address"].as_str().unwrap_or("?");
     let pid = note["pid"].as_i64().map_or("?".to_string(), |p| p.to_string());
-    format!("The factory already works in this folder: {address} (process {pid}). Use its website, or stop it first.")
+    // A website has an address that starts with http; a run has a command, and its only way out is to stop it.
+    let way_out = if address.starts_with("http") {
+        "Use its website, or stop it first."
+    } else {
+        "Stop it first, or wait until it has finished."
+    };
+    format!("The factory already works in this folder: {shown} (process {pid}). {way_out}")
 }
 
 /// How the factory that wrote the note ended. An empty or unreadable note is a factory that was cut off.

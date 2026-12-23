@@ -253,3 +253,30 @@ fn test_run_program_does_not_wait_for_a_program_that_prints_a_lot() {
     let words = ["sh".to_string(), "-c".into(), "head -c 5000000 /dev/zero".into()];
     assert_eq!(run_program(&words, None), Some(0));
 }
+
+#[test]
+fn test_a_lab_whose_make_failed_is_made_again() {
+    // The first venv makes bin/python and then fails: pip does not work in such a lab, so the next setup makes it again.
+    let dir = tempfile::tempdir().unwrap();
+    let machine = fake_computer(&dir.path().join("pc"), &[], &[]);
+    let py = machine.lab_dir().join("bin/python");
+    let mut venvs = Vec::new();
+    let mut program = |words: &[String], _: Option<&Path>| -> Exit {
+        if words.iter().any(|w| w == "venv") {
+            venvs.push(words.to_vec());
+            fs::create_dir_all(py.parent().unwrap()).unwrap();
+            fs::write(&py, "").unwrap();
+            return if venvs.len() == 1 { Some(1) } else { Some(0) };
+        }
+        if words.iter().any(|w| w == "--version") {
+            return if venvs.len() >= 2 { Some(0) } else { Some(1) };
+        }
+        Some(0)
+    };
+    let (first, _, _) = with_console(&machine, |con| setup_lab(&machine, &mut program, con));
+    assert!(!first.unwrap());
+    let (second, out, _) = with_console(&machine, |con| setup_lab(&machine, &mut program, con));
+    assert!(second.unwrap(), "{out}");
+    assert_eq!(venvs.len(), 2);
+    assert!(venvs[1].iter().any(|w| w == "--clear"), "the lab folder is cleared by venv: {:?}", venvs[1]);
+}

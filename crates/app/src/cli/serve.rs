@@ -29,10 +29,11 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     let lock = Arc::new(lock);
     let factory = open_with_agents(&args.runs, place, con)?;
     let paused = factory.pause_after_crash(last)?;
-    let listener = TcpListener::bind((args.host.as_str(), args.port)).map_err(|e| {
-        Error::other(format!("The factory could not open {address} ({e}). Another program may use port {}: close it, or choose \
-                              another port with --port.", args.port))
-    })?;
+    // Said before the port is opened, so that they are seen also when the port is taken.
+    for id in &paused {
+        con.say(waiting_line(id));
+    }
+    let listener = TcpListener::bind((args.host.as_str(), args.port)).map_err(|e| bind_error(args, &address, &e))?;
     let limits = factory.guard.limits();
     let app = App::new(factory, &hosts);
     app.start(true)?;
@@ -40,9 +41,6 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     con.say(format!("The factory is on {address}"));
     con.say("Open this address in your browser. Ctrl+C here stops the factory.");
     con.say(memory_line(limits));
-    for id in paused {
-        con.say(waiting_line(&id));
-    }
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");
     Ok(true)
@@ -86,11 +84,34 @@ pub(super) fn waiting_line(id: &str) -> String {
     format!("{id} waits for you. Its page says why; press Start there to go on.")
 }
 
+/// The same, for `run`, which has no website: the person starts the website to see the order.
+pub(super) fn waiting_for_start(id: &str) -> String {
+    format!("{id} waits for you. Start the website with ./run.sh: its page says why; press Start there to go on.")
+}
+
+/// Why the web address could not be opened: the port is taken, or the host is not an address of this computer.
+fn bind_error(args: &Serve, address: &str, e: &std::io::Error) -> Error {
+    if e.kind() == std::io::ErrorKind::AddrInUse {
+        return Error::other(format!("The factory could not open {address} ({e}). Another program may use port {}: close it, or \
+                                     choose another port with --port.", args.port));
+    }
+    Error::other(format!("The factory could not open {address} ({e}). Check --host: it must be an address of this computer, \
+                          such as 127.0.0.1 or 0.0.0.0."))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testkit::{args, shell};
     use super::super::{Command, execute};
     use super::*;
+
+    #[test]
+    fn a_host_that_is_not_this_computer_says_so_and_not_the_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = shell(&["serve", "--host", "203.0.113.7", "--port", "0", "--runs", dir.path().to_str().unwrap()]);
+        assert_eq!(said.code, 1);
+        assert!(said.err.contains("Check --host") && !said.err.contains("Another program"), "{}", said.err);
+    }
 
     fn hosts(line: &[&str]) -> Result<Vec<String>> {
         let Command::Serve(a) = args(line) else { panic!("not serve") };
@@ -153,6 +174,7 @@ mod tests {
         let port = taken.local_addr().unwrap().port().to_string();
         let said = shell(&["serve", "--port", &port, "--runs", runs.to_str().unwrap()]);
         assert!(said.code == 1 && said.err.contains(&format!("Another program may use port {port}")), "{}", said.err);
+        assert!(said.out.contains(&format!("{id} waits for you")), "the waiting line is said before the port: {}", said.out);
         let order = f.store.get_order(&id).unwrap().unwrap();
         assert!(order.status == OrderStatus::Paused && order.note.unwrap_or_default().starts_with(CUT_OFF));
     }

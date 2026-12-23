@@ -5,7 +5,7 @@
 //! puts the engine, the loops and the supervisor around them.
 
 use super::orders::event_line;
-use super::serve::{keep_beating, memory_line, waiting_line};
+use super::serve::{keep_beating, memory_line, waiting_for_start};
 use super::{Console, Run, no_order, open_with_agents};
 use crate::factory::Factory;
 use crate::loops::{LoopPool, Supervisor, Work};
@@ -37,11 +37,17 @@ static STOPS: AtomicUsize = AtomicUsize::new(0);
 
 /// True when the order finished.
 pub fn run(args: &Run, place: Place, con: &mut Console) -> Result<bool> {
-    run_as(args, place, con, &|f| Arc::new(f.task_loop()))
+    run_as(args, place, con, &|f| Arc::new(f.task_loop()), &check_here)
 }
 
-/// `run` with the work of the loops chosen by the caller (the tests put in a work that does nothing).
-fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory) -> Arc<dyn Work>) -> Result<bool> {
+/// Looks at this computer for the order, and says what it found to the engine.
+fn check_here(f: &Factory, id: &str) -> Result<()> {
+    f.engine.check_machine(id, &f.machine.versions()).map(|_| ())
+}
+
+/// `run` with the work of the loops and the check of this computer chosen by the caller (the tests put in their own).
+fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory) -> Arc<dyn Work>,
+          check: &dyn Fn(&Factory, &str) -> Result<()>) -> Result<bool> {
     let address = format!("./run.sh run {}", args.order);
     // Held until this function ends: a second run in this folder is refused, and the lock says this run is over.
     let (lock, last) = RunLock::take(&args.runs.dir(), &address, &place)?;
@@ -50,7 +56,7 @@ fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory
     let f = open_with_agents(&args.runs, place, con)?;
     // The other live orders wait for a person; this one is started below, because the person asked for it.
     for id in f.pause_after_crash(last)?.iter().filter(|id| **id != args.order) {
-        con.say(waiting_line(id));
+        con.say(waiting_for_start(id));
     }
     f.engine.recover()?;
     let order = f.store.get_order(&args.order)?.ok_or_else(|| no_order(&args.order))?;
@@ -64,7 +70,8 @@ fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory
     let last_shown = f.store.last_event_id(&args.order)?;
     f.start_order(&args.order)?;
     if order.status != OrderStatus::Running {
-        f.check_machine(&args.order);
+        // What this computer has is information for the person: a check that fails does not stop the run.
+        let _ = check(&f, &args.order);
     }
     let pool = LoopPool::new(f.engine.clone(), f.guard.clone(), work_of(&f), f.engine.settings().pool_size);
     let supervisor = Supervisor::new(f.engine.clone(), LOOK_EVERY);
@@ -177,11 +184,13 @@ fn follow(args: &Run, mut last: i64, look: Look, con: &mut Console) -> Result<bo
     }
 }
 
-/// The moment the run gives up, when there is a time limit. A limit of 0 means none (as Python's `if args.timeout`).
+/// The moment the run gives up, when there is a time limit. A limit of 0 means none (as Python's `if args.timeout`); a
+/// negative one has passed already.
 fn deadline_of(timeout: Option<f64>) -> Option<Instant> {
     let seconds = timeout.filter(|s| *s != 0.0)?;
-    let span = Duration::try_from_secs_f64(seconds.max(0.0)).ok()?;
-    Instant::now().checked_add(span)
+    let span = Duration::try_from_secs_f64(seconds.abs()).unwrap_or(Duration::MAX);
+    let now = Instant::now();
+    if seconds > 0.0 { now.checked_add(span) } else { Some(now.checked_sub(span).unwrap_or(now)) }
 }
 
 /// Prints a hold when it starts, and again only when it changes. Its reason is what a person reads.
