@@ -375,7 +375,7 @@ fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
 }
 
 /// The memory of each program of a job without control groups: its pages, and its files in /memfd: and /dev/shm (each file
-/// once, with the first program that holds it). `limit` and `total` decide whether the precise memory is read.
+/// once, with the first program that holds it). `limit` and `total` (the job's part of it) decide whether the precise memory is read.
 fn watched_programs(members: Vec<Proc>, limit: u64, total: u64) -> Vec<Program> {
     let held: Vec<Vec<(FileId, u64)>> = members.iter().map(|p| held_files(p.pid)).collect();
     let resident = if held.iter().any(|files| !files.is_empty()) { resident_files(&members) } else { HashMap::new() };
@@ -576,7 +576,8 @@ impl Watcher {
         let watched = |job: &JobRec| job.group.is_none() || shared.groups.is_none();
         // The process table is read only when a job has no control group: the groups know their own members.
         let table = if running.iter().any(|j| watched(j)) { Some(scan(&shared.mark)) } else { None };
-        let total = shared.book.lock().limits.total;
+        // Each job's part of the total: many jobs together can reach it while each is far below its own limit.
+        let total = shared.book.lock().limits.total / running.len().max(1) as u64;
         let mut views = Vec::new();
         for job in running {
             let view = match (&job.group, shared.groups.is_some()) {
