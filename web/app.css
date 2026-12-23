@@ -156,6 +156,10 @@ dl + .d-actions { margin-top: 12px; }
 .d-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 12px; align-items: end; }
 .d-grid .field input, .d-grid .field select, .d-grid .field textarea { width: 100%; }
 .d-grid .field textarea { font: 13px var(--f-ui); padding: 6px 8px; border: 1px solid var(--hair); border-radius: 2px; background: var(--card); color: var(--ink); }
+/* a help text under a field: plain words, not the small capitals of the label. Fields with one start at the same height */
+.d-grid .field > span.d-muted { font: 12.5px/1.4 var(--f-ui); letter-spacing: 0; text-transform: none; }
+#settings-fields .d-grid { align-items: start; }
+#settings-fields .d-grid > .d-check { align-self: center; }
 .d-check { display: flex; align-items: center; gap: 8px; font-size: 13.5px; }
 .d-presets { border: 1px solid var(--hair); border-radius: 2px; padding: 10px 12px; display: grid; gap: 8px; margin: 0; min-width: 0; }
 .d-radio { display: flex; gap: 8px; align-items: flex-start; font-size: 13.5px; }
