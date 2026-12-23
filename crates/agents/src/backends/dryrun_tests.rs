@@ -1,5 +1,5 @@
 use super::*;
-use factory_core::contracts::RULER_OPTIONS;
+use factory_core::contracts::{MAKER_SCHEMA, RULER_OPTIONS};
 use factory_core::util::Signal;
 use std::collections::BTreeMap;
 use std::process::{Command, Output};
@@ -398,8 +398,8 @@ fn test_dryrun_maker_output_and_data_shape() {
     assert!(res.ok);
     assert_eq!(res.cost_usd, 0.0);
     let data = res.data.clone().unwrap();
-    for key in ["summary", "numbers", "artifacts", "tools", "journal"] {
-        assert!(data.get(key).is_some(), "{key}");
+    for key in MAKER_SCHEMA["required"].as_array().unwrap() {
+        assert!(data.get(key.as_str().unwrap()).is_some(), "{key}");
     }
     assert_eq!(data["artifacts"], json!(["outputs/dryrun.json"]));
     assert_eq!(data["tools"], json!([]));
@@ -571,6 +571,20 @@ fn test_dryrun_checker_writes_both_test_files() {
     assert!(data.get("requests").is_none(), "a checker files no requests (round 6)");
     assert!(call.workdir.join("tests/open/test_open.py").exists());
     assert!(call.workdir.join("tests/hidden/test_hidden.py").exists());
+}
+
+#[test]
+fn test_dryrun_checker_twice_in_one_folder_says_unchanged() {
+    let dir = tempdir().unwrap();
+    let backend = DryRunBackend::new(&AgentConfig::new("dryrun", None, "dryrun"), &settings(0.001, 0.0), None);
+    let call = std_call(&dir.path().join("checker"), "checker", "make", 1, 0, json!({}));
+    let first = backend.run(&call, None).data.unwrap();
+    assert!(first.get("unchanged_because").is_none());
+    let second = backend.run(&call, None).data.unwrap();
+    assert_eq!(
+        second["unchanged_because"],
+        "The dry run checks one number, whatever was decided."
+    );
 }
 
 #[test]
