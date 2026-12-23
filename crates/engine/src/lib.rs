@@ -16,11 +16,14 @@ mod people;
 mod post;
 mod requests;
 mod rulers;
+mod sha1;
 mod stash;
 mod view;
 
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod tests1;
 #[cfg(test)]
 mod tests2;
 
