@@ -5,7 +5,7 @@ use crate::{Engine, Hold};
 use chrono::{DateTime, Local};
 use factory_core::contracts::{FOUNDRY_LEASE, OrderStatus, Status, Step, TaskState};
 use factory_core::store::OrderUpdate;
-use factory_core::util::now;
+use factory_core::util::{now, remove_tree};
 use factory_core::{Error, Result};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -19,11 +19,17 @@ pub(crate) fn free(st: &mut TaskState) {
     st.step = Step::Ready;
 }
 
+/// A unix time as local time, or None when it is not a date this computer can show.
+fn local_time(ts: f64) -> Option<DateTime<Local>> {
+    if !ts.is_finite() {
+        return None;
+    }
+    DateTime::from_timestamp(ts.floor() as i64, 0).map(|t| t.with_timezone(&Local))
+}
+
 /// Local time as HH:MM, with the day when it is not today.
 fn clock(ts: f64) -> String {
-    let Some(at) = DateTime::from_timestamp(ts.floor() as i64, 0).map(|t| t.with_timezone(&Local)) else {
-        return "?".into();
-    };
+    let Some(at) = local_time(ts) else { return "?".into() };
     let format = if at.date_naive() == Local::now().date_naive() { "%H:%M" } else { "%H:%M on %a %d %b" };
     at.format(format).to_string()
 }
@@ -53,7 +59,7 @@ impl Engine {
         let mut count = 0;
         for oid in self.open_orders()? {
             for left in leftovers(&self.runs_dir.join(&oid).join("checker")) {
-                let _ = std::fs::remove_dir_all(left);
+                remove_tree(&left);
             }
             count += self.change(&oid, || {
                 let mut given_back = 0;
@@ -136,6 +142,8 @@ impl Engine {
     /// A known retry_at is used as it is. Otherwise the wait starts at 60 s and doubles to 900 s while holds
     /// follow one another. Concurrent holds keep the later end and log only a new reason or a new minute.
     pub fn hold(&self, order_id: &str, task_id: &str, loop_id: &str, reason: &str, retry_at: Option<f64>) -> Result<()> {
+        // a retry time this computer cannot show counts as none
+        let retry_at = retry_at.filter(|at| local_time(*at).is_some());
         self.change(order_id, || {
             let time = now();
             let cur = self.kept.lock().holds.get(order_id).cloned();

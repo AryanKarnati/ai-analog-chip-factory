@@ -6,12 +6,12 @@ use factory_core::contracts::{
     Event, FOUNDRY_LEASE, NAME_RE, OrderRow, OrderStatus, RESERVED_NAMES, Status, Step, TaskDef, TaskState,
 };
 use factory_core::store::OrderUpdate;
-use factory_core::util::{now, sha256_hex};
+use factory_core::util::{now, realpath, sha256_hex};
 use factory_core::{Error, Result, py};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub(crate) const NO_QUORUM: &str = "The council could not reach a quorum.";
 /// A hold with no known retry time: first wait, then doubling.
@@ -21,8 +21,6 @@ pub(crate) const HOLD_MAX_S: f64 = 900.0;
 /// each lab task that lands makes the task run again, so without a limit the work never ends.
 pub(crate) const LABS_PER_TASK: usize = 4;
 pub(crate) const SEAL_MAX_BYTES: u64 = 20 * 1024 * 1024;
-/// Marks a stashed artifact that held a hidden item.
-pub(crate) const SEALED_COPY: &str = "sealed";
 /// Shorter texts are too common to say where they came from.
 const SEALED_MIN_CHARS: usize = 20;
 /// Stored, but never a move (DESIGN 5.5 D).
@@ -47,9 +45,12 @@ fn step_for(status: Status) -> Step {
     }
 }
 
-/// Titles that differ only in capitals, spaces or punctuation are the same request. Keeps letters and digits.
+/// Titles that differ only in capitals, spaces or punctuation are the same request. Keeps letters and digits, as Python's
+/// `isalnum` does: combining marks are not letters here.
 pub(crate) fn title_key(title: &str) -> String {
-    title.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+    static WORD: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{N}]$").expect("a fixed pattern"));
+    let mut buf = [0u8; 4];
+    title.to_lowercase().chars().filter(|c| WORD.is_match(c.encode_utf8(&mut buf))).collect()
 }
 
 /// The number in a request key: Q-24 is 24. Requests are numbered in the order they were made.
@@ -154,11 +155,25 @@ pub(crate) fn changed_fields(old: Option<&Value>, new: Option<&Value>) -> Vec<(S
 pub(crate) fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same(p, q)),
         (Value::Object(x), Value::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
         }
-        _ => a == b,
+        // as in Python, true is 1 and false is 0
+        _ => match (as_number(a), as_number(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
+    }
+}
+
+/// A number, or true and false as 1 and 0 (Python counts them as numbers).
+fn as_number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => n.as_f64(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        _ => None,
     }
 }
 
@@ -232,11 +247,11 @@ pub(crate) fn moving(graph: &Graph, states: &IndexMap<String, TaskState>, task_i
 
 /// A file under approach_dir, or None if it is missing or escapes the folder (also through a link).
 pub(crate) fn inside(approach_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
-    let base = approach_dir.filter(|_| !name.is_empty())?.canonicalize().ok()?;
+    let base = realpath(approach_dir.filter(|_| !name.is_empty())?);
     if Path::new(name).components().any(|c| matches!(c, Component::Prefix(_))) {
         return None;
     }
-    let path = base.join(name).canonicalize().ok()?;
+    let path = realpath(&base.join(name));
     (path.starts_with(&base) && path.is_file()).then_some(path)
 }
 
@@ -297,6 +312,8 @@ impl Engine {
     /// Writes that belong together: all of them or none (`Store::transaction`, which holds the lock). When they are undone,
     /// what the engine keeps in memory about the order is worked out again.
     pub(crate) fn change<T>(&self, order_id: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        // held across the undo and the forget, so nobody sees the kept graph in between
+        let _lock = self.store.lock();
         let done = self.store.transaction(work);
         if done.is_err() {
             self.forget_graph(order_id);
