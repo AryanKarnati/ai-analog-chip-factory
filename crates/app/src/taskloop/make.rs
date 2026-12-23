@@ -194,13 +194,6 @@ impl TaskLoop {
         Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }))
     }
 
-    /// A breach of P8 (a maker reached the factory's controls): journaled, and the approach is void.
-    fn p8_breach(&self, job: &Job, ap: &mut Approach) -> Flow<()> {
-        self.engine.journal(job.oid(), job.tid(), P8_BREACH, "finding")?;
-        ap.fail(P8_BREACH, Mark::Void);
-        Ok(())
-    }
-
     /// The previous run's files, read-only, in previous/ (§5.5 D): the rerun's artifacts, and the library blocks this
     /// task offered (§5.5 X). A file listed twice is copied once: the artifact comes first and wins.
     fn copy_previous(&self, job: &Job, ap: &Approach, inp: &Inputs) -> Flow<()> {
