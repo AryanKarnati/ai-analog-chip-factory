@@ -17,9 +17,16 @@ mod testfirst;
 
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod tests_councils;
+#[cfg(test)]
+mod tests_basics;
 
 #[cfg(test)]
 mod tests_reruns;
+
+#[cfg(test)]
+mod tests_rules;
 
 use factory_agents::council::{Council, Decide, Question};
 use factory_agents::foundry::{FoundryFactory, make_foundry};
