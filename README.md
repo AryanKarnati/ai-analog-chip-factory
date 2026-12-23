@@ -7,6 +7,14 @@ runs. It describes a factory. A trained model, such as Llama 3.1 8B, goes in and
 GDSII file per die comes out, for a fully analog, clockless chip. The factory stops when the foundry accepts those
 files.
 
+Some words used below:
+
+- A **die** is one chip cut from a silicon wafer.
+- **GDSII** is the standard file format that holds a chip's layout, the drawing of every part.
+- A **foundry** is the company that makes the chips. A **tapeout** is the moment the files are sent to it.
+- A **signature** is a person's written approval. Only a person can give one.
+- A **process kit** is the set of rules and device models that one foundry publishes for its process.
+
 This repository turns that description into a working system:
 
 - a **work graph** that holds the blueprint's 65 tasks, opens each task's lock when what it needs is on the shared
@@ -25,12 +33,33 @@ This repository turns that description into a working system:
 The source of truth is `parallel/src/make_data.py`, which writes `parallel/src/data.json`. The factory reads that
 file, so changing the blueprint changes the factory.
 
+## What a dry run is, and is not
+
+A **dry run** is the default mode. It runs the whole factory with made-up results, and it shows every mechanism at
+work: tests written first, failed tries going to the journal, reruns when inputs move, leases, signatures and the
+foundry. No AI model is called and nothing is spent.
+
+A dry run is not a chip design. The files it makes are placeholders. Nothing in a dry run is a chip that a foundry
+could make.
+
+Only a live order, with real agents and real tools, does real work. Even then the factory does not send anything to a
+foundry: you upload the files yourself, and you record the answer.
+
 ## Quick start
 
 ```sh
-./run.sh                       # first run creates .venv and installs fastapi, uvicorn, pytest, httpx
+./run.sh                       # the first start builds the program with cargo; this takes a few minutes
 # then open http://127.0.0.1:8765
 ```
+
+`./run.sh` alone starts the factory and its dashboard. Press Ctrl+C in the terminal to stop it.
+
+What you need on this computer:
+
+- **Rust**, to build the program. Install it from https://rustup.rs (no sudo needed). When Rust is missing,
+  `./run.sh` says how to install it.
+- **Python 3**, for live orders and for the dry run's tools. The agents' work and tests are Python programs. The
+  factory itself is one Rust program.
 
 In the dashboard, click **New order** and pick a preset:
 
@@ -39,19 +68,18 @@ In the dashboard, click **New order** and pick a preset:
 
 Then watch the **Work graph** tab. When a task needs a person, the **Needs you** button appears.
 
-The factory starts in **dry-run mode**, which calls no AI models and costs nothing. Agents are simulated, using the
-blueprint's own timings and failure rates. A whole order runs to the finish in about a minute, and you see every
-mechanism at work: tests written first, failed tries going to the journal, reruns when inputs move, leases,
-signatures and the foundry.
-
-Run an order without the dashboard:
+A dry run of an order takes about a minute, and you see every mechanism at work. The dashboard is the easy way to use
+it. To run an order from the terminal instead:
 
 ```sh
-.venv/bin/python -m factory order --preset order1          # prints order-1
-.venv/bin/python -m factory run order-1 --auto-sign        # dry run only: runs to the finish line in the terminal
-.venv/bin/python -m factory status order-1
-.venv/bin/python -m factory doctor                         # which tools and process kits were found
+./run.sh order --preset order1          # prints the order's id, such as order-1
+./run.sh run order-1 --auto-sign        # dry run only: runs to the finish line in the terminal
+./run.sh status order-1
+./run.sh doctor                         # which tools and process kits were found
 ```
+
+The commands are `setup`, `doctor`, `order`, `run`, `status`, `show`, `change`, `sign` and `foundry`. Each one is
+`./run.sh <command> ...`. The exact options are in `DESIGN.md` (section 8.3) and in the program's own help.
 
 ## Read a result
 
@@ -62,8 +90,8 @@ are also on the **Pages** tab, and clicking an entry's key shows every version o
 On the command line:
 
 ```sh
-.venv/bin/python -m factory show order-1          # the done tasks and their summaries
-.venv/bin/python -m factory show order-1 TASK     # one task: its summary, numbers, and its files with full paths
+./run.sh show order-1          # the done tasks and their summaries
+./run.sh show order-1 TASK     # one task: its summary, numbers, and its files with full paths
 ```
 
 A task's files lie in `runs/<order>/pages/`, in the folder its maker used.
@@ -73,7 +101,7 @@ A task's files lie in `runs/<order>/pages/`, in the folder its maker used.
 Press **Change the order** on the Overview, or run:
 
 ```sh
-.venv/bin/python -m factory change order-1 --set targets.tokens_per_s=10000 --set budget_usd=5000
+./run.sh change order-1 --set targets.tokens_per_s=10000 --set budget_usd=5000
 ```
 
 Every task reads the change again. A result that still passes its test on the new order is kept, and the others are
@@ -92,14 +120,14 @@ run `ngspice`, `klayout` and Python there.
 **1. Prepare this computer once.** Everything goes inside this folder, and nothing needs `sudo`:
 
 ```sh
-.venv/bin/python -m factory setup                                      # the sandbox and the agents' Python (about 2 GB)
-.venv/bin/python -m factory setup --model roneneldan/TinyStories-1M    # the Pilot order's model weights
-.venv/bin/python -m factory doctor                                     # what is ready, and how to fix what is not
+./run.sh setup                                    # the sandbox and the agents' Python (about 2 GB)
+./run.sh setup --model roneneldan/TinyStories-1M  # the Pilot order's model weights
+./run.sh doctor                                   # what is ready, and how to fix what is not
 ```
 
 **2. Place a live order.** In **Settings**, press **Use live**, then place a **Pilot** order. It waits until you press
 **Start**. The start box lists what is ready on this computer and what the order may spend. On the command line,
-`run order-1 --yes` starts it. It stops first when a check is not ready, unless you add `--anyway`.
+`./run.sh run order-1 --yes` starts it. It stops first when a check is not ready, unless you add `--anyway`.
 
 What to know before you press Start:
 
@@ -107,6 +135,8 @@ What to know before you press Start:
   - Each task run has a spend cap (default $5). At the cap, the council chooses more budget, another approach, the
     fallback, or parking the order.
   - The whole order has an AI spend limit (live default $50). At the limit the order parks and waits for you.
+- **One approach at a time.** In the live preset, the approaches of a try are made one after another. The next one is
+  made only when the one before did not pass its test. This costs less money and less memory.
 - **Usage limits.** When Claude's usage limit is reached, the order waits and goes on by itself when the limit
   resets. Waiting never counts as a failed try.
 - **Safety.** Live agents run shell commands on this computer.
@@ -137,6 +167,45 @@ What to know before you press Start:
   The open process kits (SKY130, IHP SG13G2) suit a pilot order. The software runs the blueprint faithfully; whether
   the agents can finish every task of a real 8-billion-weight chip is what a real order will show.
 
+## It keeps your computer alive
+
+Agents write and run programs of their own. One of them once used all the memory of the computer, and the website
+and the terminal were closed with it. The factory now limits memory, so that this cannot happen again:
+
+- Each agent has a memory limit, for all the programs it starts together. Each test has one too.
+- All agents together have a memory limit too.
+- A program that goes over its limit is stopped alone. The agent sees "Killed" and carries on, with a lighter way.
+- An agent that does not fit into the free memory waits, and starts by itself when there is room. More loops than fit
+  are harmless: the extra ones wait.
+- The **Memory** card on the Overview shows the limits, what is running, what is waiting, and how many programs were
+  stopped.
+
+On a computer with 8 GB of memory, Linux reports about 7.6 GB. The factory then allows about 6.1 GB for all agents and
+tests together, and at most 3.0 GB for one agent.
+
+To change the limits, open **Settings**. The two settings are `memory_limit_gb` (all agents together) and
+`agent_memory_gb` (one agent). Both are in GB, and `0` means the factory works the number out from this computer.
+
+On Windows, the factory runs inside WSL (Linux for Windows). Windows gives WSL only half of the computer's memory by
+default. To give it more, create a file named `.wslconfig` in your Windows user folder, with these two lines (here
+12 GB, for a 16 GB computer):
+
+```
+[wsl2]
+memory=12GB
+```
+
+Then run `wsl --shutdown` in PowerShell, and start the factory again.
+
+If this Linux has no systemd (the service manager that puts each agent in its own memory box), the factory watches
+the programs itself. It stops the largest program when the computer runs short of memory, or when one agent goes over
+its limit.
+
+If the computer or the factory is cut off while a live order is running, that order waits when the factory starts
+again. A note says so. Every finished task is kept. Press **Start** to go on. A dry run goes on by itself.
+
+For the details of the design, see `DESIGN-RUST.md`.
+
 ## Finish a live order
 
 A live order ends when the foundry accepts its files. Two signatures belong to a person, and no agent can give them
@@ -159,10 +228,10 @@ With the manual foundry, the Overview's **Needs a person** card lists three step
 On the command line:
 
 ```sh
-.venv/bin/python -m factory sign order-1 TASK --as "Your name"
-.venv/bin/python -m factory foundry order-1 --accept --checksums sums.txt
-.venv/bin/python -m factory foundry order-1 --accept --no-checksums
-.venv/bin/python -m factory foundry order-1 --reject --report "Die 1 is open"
+./run.sh sign order-1 TASK --as "Your name"
+./run.sh foundry order-1 --accept --checksums sums.txt
+./run.sh foundry order-1 --accept --no-checksums
+./run.sh foundry order-1 --reject --report "Die 1 is open"
 ```
 
 `--auto-sign` works only for a dry run. A person signs a live order.
@@ -171,35 +240,46 @@ On the command line:
 
 | Blueprint | Code |
 |---|---|
-| Work graph: locks, ready list, leases | `factory/engine.py`, `factory/loops.py` |
-| Task loop: claim → read → test first → make → test → post → unlock | `factory/taskloop.py`, `factory/testrun.py` |
-| Six shared pages, versions, provenance | `factory/store.py` (SQLite at `runs/factory.sqlite`) |
-| Checkers, makers, council seats | `factory/backends/` (dry run, Claude Code, any CLI), `factory/prompts.py`, `factory/council.py` |
-| Tools page, ruler locks | `factory/tools/` (11 real wrappers for ngspice, KLayout, checksums and scoring; makers build the maker tools, checkers write missing rulers) |
-| This computer: sandbox, Python, model files, readiness | `factory/machine.py`, `factory/setup.py` |
-| The foundry | `factory/foundry.py` (dry run, local precheck, or manual: record the foundry's answer in the dashboard) |
-| Dashboard | `web/`, served by `factory/server.py`; the live work graph reuses the blueprint's own `graph.js` |
+| Work graph: locks, ready list, leases | `crates/core/src/blueprint.rs`; `crates/engine/src/` (statuses in `core.rs`, leases in `leases.rs`); `crates/app/src/loops.rs` |
+| Task loop: claim → read → test first → make → test → post → unlock | `crates/app/src/taskloop/`; the test runner is `crates/agents/src/testrun.rs` |
+| Six shared pages, versions, provenance | `crates/core/src/store.rs` (SQLite at `runs/factory.sqlite`) |
+| Checkers, makers, council seats | `crates/agents/src/backends/` (dry run, Claude Code, any CLI), `crates/agents/src/prompts/`, `crates/agents/src/council.rs` |
+| Tools page, ruler locks | `crates/core/src/tools.rs`, `crates/engine/src/rulers.rs`; the 11 built-in tools (ngspice, KLayout, checksums and scoring) are in `assets/tools/`. Makers build the maker tools, checkers write missing rulers |
+| What a maker made runs inside the test | `assets/made.py` (copied beside every test) |
+| This computer: sandbox, Python, model files, readiness | `crates/agents/src/machine.rs`, `crates/app/src/cli/setup.rs` |
+| Memory: each agent, and all agents together | `crates/guard/` (see `DESIGN-RUST.md`) |
+| The foundry | `crates/agents/src/foundry.rs` (dry run, local precheck, or manual: record the foundry's answer in the dashboard) |
+| Command line | `crates/app/src/cli/` (the parser is `cli/mod.rs`) |
+| Settings and presets | settings in `crates/core/src/contracts.rs`; presets in `crates/core/src/presets.rs` |
+| Dashboard | `web/`, served by `crates/app/src/server/`; the live work graph reuses the blueprint's own `graph.js` |
 
-`DESIGN.md` has the full build design, including every rule and the API.
+`DESIGN.md` has the full build design, including every rule and the API. `DESIGN-RUST.md` says what the Rust program
+does differently, and why.
 
 ## Tests
 
 ```sh
-./test.sh                    # every test, in parallel (about 2 minutes)
-./test.sh engine taskloop    # only some files
+./test.sh                    # every test, in groups
 ```
 
-The suite makes no model calls and needs no network. It runs whole orders to the finish: in dry-run mode, and in live
-mode with a fake `claude` that answers the real prompts.
+The test run makes no model calls and needs no network. The Rust tests sit beside the code they test. The Python
+helpers in `assets/` have their own tests in `assets/tests/`. Whole orders run to the finish in the tests: in dry-run
+mode, and in live mode with a fake `claude` that answers the real prompts.
 
 ## Layout
 
 ```
-parallel/        the blueprint website (source in parallel/src; build with python3 parallel/build.py)
-factory/         the factory (python -m factory ...)
-web/             the dashboard
-tests/           the test suite
-runs/            orders, agents' folders and the database (not committed)
-.tools/ .lab/    the sandbox programs and the agents' Python, made by `setup` (not committed)
-models/          model weights (not committed)
+crates/      the program, in Rust: core (shared types, database, blueprint), guard (memory),
+             agents (this computer, backends, prompts, foundry, test runner), engine (the work graph),
+             app (task loop, loops, web server, command line)
+assets/      Python that agents and tests run: made.py, check_text.py, the built-in tools (tools/),
+             their tests (tests/), the ngspice launcher (bin/)
+parallel/    the blueprint website (source in parallel/src; build with python3 parallel/build.py)
+web/         the dashboard
+runs/        orders, agents' folders and the database (not committed)
+.tools/ .lab/ the sandbox programs and the agents' Python, made by `setup` (not committed)
+models/      model weights (not committed)
+run.sh       the one command: starts the factory, or runs a command of it
+test.sh      runs every test
+DESIGN.md, DESIGN-RUST.md   the build design (the rules), and what the Rust program changed
 ```

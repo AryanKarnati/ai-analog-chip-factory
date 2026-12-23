@@ -2,8 +2,8 @@
 marked needs_sandbox check what the maker's code can reach; the others hold with and without the sandbox.
 
 The factory runs the tests in Rust (crates/agents/src/testrun.rs). These tests run one test file the same way, with
-run_tests below, so that they test assets/made.py as the factory puts it beside a test. The sandbox prefixes still come
-from factory/machine.py, which is ported separately (see the report of the port)."""
+run_tests below, so that they test assets/made.py as the factory puts it beside a test. The sandbox prefixes come
+from crates/agents/src/machine.rs."""
 import dataclasses
 import json
 import os
@@ -93,7 +93,7 @@ def _last_json_object(stdout: str) -> dict:
 
 
 def _fault(code, said, stderr: str) -> str | None:
-    """What the test itself did wrong (the rules of factory/testrun.py, which the factory keeps for the Rust port)."""
+    """What the test itself did wrong (the rules of crates/agents/src/testrun.rs)."""
     if code == made.FAULT_EXIT:
         marked = [line for line in stderr.splitlines() if line.startswith(made.FAULT_MARK)]
         return marked[-1][len(made.FAULT_MARK):] if marked else "It broke a rule of made.py."
