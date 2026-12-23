@@ -253,7 +253,7 @@ impl TaskLoop {
 
     /// The foundry's report when the task was reopened by its rejection and this maker's files are exactly the ones
     /// it rejected (same names, same sha256). None otherwise (round 6). Such an approach fails before any test.
-    fn rejected_again(&self, job: &Job, inp: &Inputs, ap: &Approach) -> Flow<Option<String>> {
+    pub(crate) fn rejected_again(&self, job: &Job, inp: &Inputs, ap: &Approach) -> Flow<Option<String>> {
         let Some(rerun) = inp.rerun.as_ref() else { return Ok(None) };
         let outside = self.engine.task_defs(job.oid())?;
         let mut reopened = rerun["reopened"].as_array().into_iter().flatten();
