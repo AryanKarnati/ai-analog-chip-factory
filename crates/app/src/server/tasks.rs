@@ -173,7 +173,7 @@ async fn sign(State(app): State<Arc<App>>, Path((oid, tid)): Path<(String, Strin
 fn sign_answer(app: &App, oid: &str, tid: &str, body: &Map<String, Value>) -> Reply<Value> {
     app.need_task(oid, tid)?;
     let signer = text_field(body, "signer");
-    let signer = signer.trim();
+    let signer = factory_core::py::strip(&signer);
     if signer.is_empty() {
         return Err(Refusal::new(422, SIGN_NAME_NEEDED));
     }

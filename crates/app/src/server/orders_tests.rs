@@ -186,6 +186,21 @@ fn test_order_settings_checks_and_409() {
 }
 
 #[test]
+fn test_order_settings_that_cannot_be_read_are_refused() {
+    let site = site();
+    let oid = site.order();
+    let url = format!("/api/orders/{oid}/settings");
+    let r = site.put(&url, json!({"autostart": null}));
+    assert_eq!((r.status, r.detail().as_str()), (422, "autostart must be true or false."));
+    let r = site.put(&url, json!({"maker": {"type": "dryrun", "model": 5}}));
+    assert_eq!((r.status, r.detail().as_str()), (422, "maker.model must be text or nothing."));
+    let r = site.put(&url, json!({"council": null}));
+    assert_eq!((r.status, r.detail().as_str()), (422, "council must be a list of seats."));
+    let order = site.eng().order_settings(&oid).unwrap();
+    assert_eq!((order.autostart, order.maker.kind.as_str(), order.council.len()), (true, "dryrun", 3));
+}
+
+#[test]
 fn test_order_view_has_live_and_hold() {
     let site = site();
     let oid = site.order();

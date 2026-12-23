@@ -19,6 +19,7 @@ use crate::loops::{LoopPool, SUPERVISE, Supervisor};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, middleware};
 use factory_core::contracts::OrderRow;
@@ -199,13 +200,24 @@ where
     work(app, job).await.map(Json)
 }
 
+/// The media type of a Content-Type header, in lower case, without its parameters.
+fn media_type(value: &axum::http::HeaderValue) -> String {
+    value.to_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
 /// The JSON object a request holds. An empty request counts as `{}` for `Body<true>`, and is refused for `Body<false>`.
 pub(crate) struct Body<const MAY_BE_EMPTY: bool>(pub Map<String, Value>);
 
 impl<S: Send + Sync, const MAY_BE_EMPTY: bool> FromRequest<S> for Body<MAY_BE_EMPTY> {
     type Rejection = Refusal;
     async fn from_request(request: Request, state: &S) -> Result<Self, Refusal> {
+        let not_json = request.headers().get(CONTENT_TYPE).is_some_and(|v| media_type(v) != "application/json");
         let bytes = Bytes::from_request(request, state).await.map_err(|e| Refusal::new(e.status().as_u16(), e.body_text()))?;
+        let has_body = !bytes.iter().all(u8::is_ascii_whitespace);
+        if has_body && not_json {
+            // a second fence against other websites: a form posted from elsewhere is never JSON
+            return Err(Refusal::new(415, "Send JSON (Content-Type: application/json)."));
+        }
         match py::loads(&String::from_utf8_lossy(&bytes)) {
             Ok(Value::Object(map)) => Ok(Body(map)),
             Ok(Value::Null) if MAY_BE_EMPTY => Ok(Body(Map::new())),

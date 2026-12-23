@@ -399,6 +399,11 @@ impl Supervisor {
         }
     }
 
+    /// Whether the supervisor's thread is running (for the server's tests).
+    pub fn running(&self) -> bool {
+        self.running.lock().as_ref().is_some_and(Running::alive)
+    }
+
     pub fn tick(&self) {
         refresh_open(&self.engine);
     }
