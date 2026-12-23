@@ -15,10 +15,16 @@ if ! command -v cargo >/dev/null; then
   echo "Then run ./run.sh again." >&2
   exit 1
 fi
+if ! command -v cc >/dev/null; then
+  echo "Rust needs a C compiler, and there is none on this computer. On Ubuntu this installs it:" >&2
+  echo "  sudo apt install build-essential" >&2
+  echo "Then run ./run.sh again." >&2
+  exit 1
+fi
 
 # Building needs memory too. Where systemd can, the build gets a limit of its own, so that it cannot take the rest of the
 # computer down.
-build=(cargo build --release -p factory)
+build=(cargo build --release --locked -p factory)
 limit=(systemd-run --user --scope --quiet --collect -p OOMPolicy=continue -p MemorySwapMax=256M -p MemoryMax=3G --)
 if "${limit[@]}" true 2>/dev/null; then build=("${limit[@]}" "${build[@]}"); fi
 if [ -x target/release/factory ]; then

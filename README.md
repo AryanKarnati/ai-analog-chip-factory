@@ -58,6 +58,7 @@ What you need on this computer:
 
 - **Rust**, to build the program. Install it from https://rustup.rs (no sudo needed). When Rust is missing,
   `./run.sh` says how to install it.
+- **A C compiler**, which Rust needs. On Ubuntu: `sudo apt install build-essential`.
 - **Python 3**, for live orders and for the dry run's tools. The agents' work and tests are Python programs. The
   factory itself is one Rust program.
 
@@ -131,12 +132,14 @@ run `ngspice`, `klayout` and Python there.
 
 What to know before you press Start:
 
-- **Cost.** There are two limits, both in Settings:
+- **Cost.** With a Claude plan (Pro or Max) you get no bill for the agents: their work counts towards your plan's usage
+  limits, and the dollars the factory shows are an estimate of what that work is worth. There are two limits, both in
+  Settings:
   - Each task run has a spend cap (default $5). At the cap, the council chooses more budget, another approach, the
     fallback, or parking the order.
   - The whole order has an AI spend limit (live default $50). At the limit the order parks and waits for you.
-- **One approach at a time.** In the live preset, the approaches of a try are made one after another. The next one is
-  made only when the one before did not pass its test. This costs less money and less memory.
+- **One approach at a time.** A live order makes one approach per try. When you set more in Settings, they are made one
+  after another: the next one only when the one before did not pass its test. This costs less money and less memory.
 - **Usage limits.** When Claude's usage limit is reached, the order waits and goes on by itself when the limit
   resets. Waiting never counts as a failed try.
 - **Safety.** Live agents run shell commands on this computer.
@@ -259,7 +262,9 @@ does differently, and why.
 ## Tests
 
 ```sh
-./test.sh                    # every test, in groups
+./test.sh                    # every test, many at once
+./test.sh engine guard       # only the tests with one of these words in their crate, module or name
+./test.sh --jobs 3           # fewer at once
 ```
 
 The test run makes no model calls and needs no network. The Rust tests sit beside the code they test. The Python
