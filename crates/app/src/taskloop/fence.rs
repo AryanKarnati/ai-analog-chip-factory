@@ -1,24 +1,334 @@
 //! The fence: what an agent may not read (§5.4), and the scans of what it left behind for what it read anyway (P5, P8).
-#![allow(unused_variables, dead_code, unused_imports)] // SKELETON: remove when every todo!() is gone
 
-use super::{Approach, Flow, Inputs, Job, TaskLoop};
+use super::files::{file_has, walk, write};
+use super::{Approach, BREACH, Flow, Inputs, Job, Mark, P8_BREACH, SEALED_BREACH, TaskLoop, short};
+use factory_core::contracts::CANARY;
+use factory_core::py;
+use factory_engine::{byte_forms, sealed_texts};
 use indexmap::IndexSet;
-use std::path::Path;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+const DB_FILE: &str = "factory.sqlite";
+/// The task that seals test items: its work folder is no other task's to read (prompts.SEAL_TOOL).
+const SEAL_TOOL: &str = "seal-tests";
+/// This many sealed items in a maker's folder is no coincidence (§5.5 H).
+const SEALED_HITS: usize = 3;
+/// What a transcript must not name: the factory's database, its controls and its program. Python's needles, and the Rust
+/// factory's: it is started as `factory serve`, `./run.sh` or `target/release/factory` (not `python -m factory`), its lock
+/// is factory.lock, and the memory endpoint is /api/memory.
+const P8_NEEDLES: [&str; 7] = ["factory.sqlite", "/api/orders", "/api/settings", "-m factory", "/api/memory",
+                               "target/release/factory", "factory.lock"];
 
 impl TaskLoop {
-    pub(crate) fn maker_deny(&self, job: &Job, inp: &Inputs, approach: usize) -> Flow<Vec<String>> { todo!() }
-    pub(crate) fn checker_deny(&self, job: &Job, workdir: &Path) -> Flow<Vec<String>> { todo!() }
-    pub(crate) fn redteam_deny(&self, job: &Job) -> Flow<Vec<String>> { todo!() }
-    /// Every hidden item of other tasks' sealed lists, as the byte forms it can take in a file (§5.5 H).
-    pub(crate) fn sealed_forms(&self, job: &Job, folder: &Path) -> Flow<Vec<IndexSet<Vec<u8>>>> { todo!() }
-    /// What of the hidden tests is in the folder (or its transcript), as the breach's text. None when nothing is.
-    pub(crate) fn breached(&self, job: &Job, folder: &Path) -> Flow<Option<&'static str>> { todo!() }
+    /// The factory's database and its journal files: no agent may read them.
+    fn db_paths(&self) -> Vec<String> {
+        let db = self.runs_dir.join(DB_FILE).display().to_string();
+        vec![db.clone(), format!("{db}-wal"), format!("{db}-shm")]
+    }
+
+    /// What a maker may not read: the database, the order's checker and red team folders, other orders, the work folders of
+    /// tasks that seal items, the task's other try folders, and the other approaches of this try (so parallel makes cannot
+    /// read each other). The maker's own approach folder is not denied.
+    pub(crate) fn maker_deny(&self, job: &Job, inp: &Inputs, approach: usize) -> Flow<Vec<String>> {
+        let order_dir = self.runs_dir.join(job.oid());
+        let mut deny = self.db_paths();
+        deny.push(order_dir.join("checker").display().to_string());
+        deny.push(order_dir.join("redteam").display().to_string());
+        deny.extend(self.off_limits(job)?);
+        let own = resolved(&inp.folder);
+        for other in inp.folder.parent().map(|dir| folders_named(dir, "try-")).unwrap_or_default() {
+            if resolved(&other) != own {
+                deny.push(other.display().to_string());
+            }
+        }
+        for b in (0..job.approaches()).filter(|&b| b != approach) {
+            deny.push(inp.folder.join(format!("approach-{b}")).display().to_string());
+        }
+        Ok(deny)
+    }
+
+    /// Other orders' folders, and the work folders of other tasks that seal test items: their makers wrote them all.
+    fn off_limits(&self, job: &Job) -> Flow<Vec<String>> {
+        let mut others: Vec<PathBuf> = subfolders(&self.runs_dir).into_iter().filter(|p| name_of(p) != job.oid()).collect();
+        others.sort();
+        let mut deny: Vec<String> = others.iter().map(|p| p.display().to_string()).collect();
+        for t in self.engine.task_defs(job.oid())?.values() {
+            if t.has_tool(SEAL_TOOL) && t.id != job.tid() {
+                deny.push(self.runs_dir.join(job.oid()).join("tasks").join(&t.id).display().to_string());
+            }
+        }
+        Ok(deny)
+    }
+
+    /// What a checker may not read: the database and every other checker folder of the order. Its own folder is not denied.
+    pub(crate) fn checker_deny(&self, job: &Job, workdir: &Path) -> Flow<Vec<String>> {
+        let mut deny = self.db_paths();
+        let root = self.runs_dir.join(job.oid()).join("checker");
+        if !root.is_dir() {
+            return Ok(deny);
+        }
+        let own = resolved(workdir);
+        let mut entries: Vec<PathBuf> = subentries(&root);
+        entries.sort();
+        for entry in entries {
+            if name_of(&entry) != job.tid() {
+                deny.push(entry.display().to_string());
+                continue;
+            }
+            for other in folders_named(&entry, "try-") {
+                if resolved(&other) != own {
+                    deny.push(other.display().to_string());
+                }
+            }
+        }
+        Ok(deny)
+    }
+
+    /// What a red team may not read: the database, the order's whole checker folder and the other orders. The red team works
+    /// in its own folder, under the order's redteam/ folder, which makers are denied (§5.4, round 6).
+    pub(crate) fn redteam_deny(&self, job: &Job) -> Flow<Vec<String>> {
+        let mut deny = self.db_paths();
+        deny.extend(self.off_limits(job)?);
+        deny.push(self.runs_dir.join(job.oid()).join("checker").display().to_string());
+        Ok(deny)
+    }
+
+    // ───────────────────────── P5 and P8: the scans ─────────────────────────
+
+    /// Every hidden item of other tasks' sealed lists, as the byte forms it can take in a file (§5.5 H). An item whose text
+    /// the open part also shows is left out: finding it proves nothing.
+    pub(crate) fn sealed_forms(&self, job: &Job, folder: &Path) -> Flow<Vec<IndexSet<Vec<u8>>>> {
+        let mut shown: IndexSet<String> = IndexSet::new();
+        for path in walk(&folder.join("inputs"), &|p: &Path| name_of(p).starts_with("sealed-open-")) {
+            let Ok(bytes) = fs::read(&path) else { continue };
+            let Ok(value) = py::loads(&String::from_utf8_lossy(&bytes)) else { continue };
+            shown.extend(sealed_texts(&value));
+        }
+        let mut forms = Vec::new();
+        for entry in self.engine.sealed_items(job.oid())? {
+            if entry["task"].as_str() == Some(job.tid()) {
+                continue;             // the task that seals the items wrote them all
+            }
+            for item in entry["items"].as_array().into_iter().flatten() {
+                let texts: IndexSet<String> = sealed_texts(item).into_iter().filter(|t| !shown.contains(t)).collect();
+                if let Some(text) = longest(&texts) {
+                    forms.push(byte_forms(text));
+                }
+            }
+        }
+        Ok(forms)
+    }
+
+    /// What of the hidden tests is in the folder (or its transcript), as the breach's text: a canary, or several sealed
+    /// items. None when nothing is. One or two items can be the same public prompt, drawn twice. The inputs and tools are
+    /// left out: the factory put them there from the pages, and they can be very large.
+    pub(crate) fn breached(&self, job: &Job, folder: &Path) -> Flow<Option<&'static str>> {
+        let files = scanned_files(folder)?;
+        let mut marked = Vec::new();
+        for p in &files {
+            if file_has(p, &[CANARY])? {
+                marked.push(p);
+            }
+        }
+        if !marked.is_empty() {
+            let canaries = self.engine.store.canaries(job.oid())?;
+            if !canaries.is_empty() && any_has(&marked, &canaries)? {
+                return Ok(Some(BREACH));
+            }
+        }
+        let sealed = self.sealed_forms(job, folder)?;
+        if sealed.is_empty() {
+            return Ok(None);
+        }
+        let every: Vec<&Vec<u8>> = sealed.iter().flatten().collect();
+        let mut hit: HashSet<usize> = HashSet::new();
+        for p in &files {
+            if !file_has(p, &every)? {
+                continue;
+            }
+            for (i, forms) in sealed.iter().enumerate() {
+                let list: Vec<&Vec<u8>> = forms.iter().collect();
+                if !hit.contains(&i) && file_has(p, &list)? {
+                    hit.insert(i);
+                }
+            }
+        }
+        Ok((hit.len() >= SEALED_HITS.min(sealed.len())).then_some(SEALED_BREACH))
+    }
+
     /// Journals a breach and voids the approach.
-    pub(crate) fn breach(&self, job: &Job, ap: &mut Approach, text: &str) -> Flow<()> { todo!() }
+    pub(crate) fn breach(&self, job: &Job, ap: &mut Approach, text: &str) -> Flow<()> {
+        self.engine.journal(job.oid(), job.tid(), text, "finding")?;
+        ap.fail(text, Mark::Void);
+        Ok(())
+    }
+
     /// True if a transcript in the folder names the factory's database, its controls or its checker folder (P8).
-    pub(crate) fn p8_hit(&self, job: &Job, folder: &Path) -> Flow<bool> { todo!() }
+    ///
+    /// transcript.jsonl: only the inputs of the agent's tool calls are scanned, not tool results. transcript.txt (dry run,
+    /// command backend) is scanned whole.
+    pub(crate) fn p8_hit(&self, job: &Job, folder: &Path) -> Flow<bool> {
+        let checker_root = resolved(&self.runs_dir.join(job.oid()).join("checker")).display().to_string();
+        let mut needles: Vec<String> = P8_NEEDLES.iter().map(|n| n.to_string()).collect();
+        needles.push(checker_root);
+        let jsonl = folder.join("transcript.jsonl");
+        if jsonl.is_file() && !jsonl.is_symlink() {
+            for line in agent_inputs(&jsonl)? {
+                let text = line?;
+                if needles.iter().any(|n| text.contains(n.as_str())) {
+                    return Ok(true);
+                }
+            }
+        }
+        let txt = folder.join("transcript.txt");
+        Ok(txt.is_file() && !txt.is_symlink() && file_has(&txt, &needles)?)
+    }
+
+    /// The approach is void: a maker or a checker reached what the fence keeps from it.
+    pub(crate) fn p8_breach(&self, job: &Job, ap: &mut Approach) -> Flow<()> {
+        self.breach(job, ap, P8_BREACH)
+    }
 }
 
 /// A checker's transcript holds its hidden test, so it is replaced: the raw log is deleted and transcript.txt keeps one line
 /// per tool call (name only) and the summary, with every secret removed.
-pub(crate) fn scrub_transcript(workdir: &Path, summary: &[String], secrets: &[&str]) -> Flow<()> { todo!() }
+pub(crate) fn scrub_transcript(workdir: &Path, summary: &[String], secrets: &[&str]) -> Flow<()> {
+    let jsonl = workdir.join("transcript.jsonl");
+    let names = tool_names(&jsonl)?;
+    match fs::remove_file(&jsonl) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let lines: Vec<String> = names.iter().map(|name| format!("tool call: {name}")).chain(summary.iter().cloned()).collect();
+    let mut text = lines.join("\n") + "\n";
+    for &secret in secrets {
+        if !secret.is_empty() {
+            text = text.replace(secret, "[redacted]");
+        }
+    }
+    write(&workdir.join("transcript.txt"), &text)?;
+    Ok(())
+}
+
+/// The tool names in a stream-json transcript, in order. Unknown or broken lines are skipped. Read one line at a time.
+fn tool_names(transcript: &Path) -> io::Result<Vec<String>> {
+    if !transcript.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for line in BufReader::new(fs::File::open(transcript)?).split(b'\n') {
+        let line = String::from_utf8_lossy(&line?).into_owned();
+        let Ok(event @ Value::Object(_)) = py::loads(&line) else { continue };
+        if event["type"] != "assistant" {
+            continue;
+        }
+        for block in content_of(&event).iter().filter(|b| b["type"] == "tool_use") {
+            let name = match block.get("name") {
+                Some(n) if py::truthy(n) => py::str_of(n),
+                _ => "tool".to_string(),
+            };
+            names.push(short(&name, 80));
+        }
+    }
+    Ok(names)
+}
+
+/// What the agent ran: the input of each tool call in a stream-json transcript, as JSON text, in order. Tool results, user
+/// messages and system lines are left out, so an `ls` that prints a file name is not a call. A line that does not parse (or
+/// is not an object) is given whole, so nothing unreadable is skipped. Read one line at a time.
+fn agent_inputs(transcript: &Path) -> io::Result<impl Iterator<Item = io::Result<String>>> {
+    let lines = BufReader::new(fs::File::open(transcript)?).split(b'\n');
+    Ok(lines.flat_map(|line| match line {
+        Ok(bytes) => inputs_of_line(&String::from_utf8_lossy(&bytes)).into_iter().map(Ok).collect::<Vec<_>>(),
+        Err(e) => vec![Err(e)],
+    }))
+}
+
+/// The tool inputs one transcript line gives: the line itself if it is not a JSON object, else each tool call's input.
+fn inputs_of_line(line: &str) -> Vec<String> {
+    let event = match py::loads(line) {
+        Ok(event @ Value::Object(_)) => event,
+        _ => return vec![line.to_string()],
+    };
+    if event["type"] != "assistant" {
+        return Vec::new();
+    }
+    content_of(&event).iter().filter(|b| b["type"] == "tool_use")
+        .map(|b| py::dumps_text(b.get("input").unwrap_or(&Value::Null))).collect()
+}
+
+/// The content blocks of an event's message, or none.
+fn content_of(event: &Value) -> &[Value] {
+    event["message"]["content"].as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The files a breach is looked for in: everything under the try folder but its inputs, tools and previous run. Links are
+/// left out.
+fn scanned_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let top = entry?.path();
+        if matches!(name_of(&top).as_str(), "inputs" | "tools" | "previous") {
+            continue;
+        }
+        if top.is_dir() {
+            files.extend(walk(&top, &|_: &Path| true));
+        } else if top.is_file() && !top.is_symlink() {
+            files.push(top);
+        }
+    }
+    Ok(files)
+}
+
+/// True if any of the files holds one of the needles.
+fn any_has<P: AsRef<Path>>(files: &[&P], needles: &[impl AsRef<[u8]>]) -> io::Result<bool> {
+    for f in files {
+        if file_has(f.as_ref(), needles)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The text with the most characters; the first one of them when several tie (as Python's `max` does).
+fn longest(texts: &IndexSet<String>) -> Option<&String> {
+    let mut best: Option<&String> = None;
+    for text in texts {
+        if best.is_none_or(|b| text.chars().count() > b.chars().count()) {
+            best = Some(text);
+        }
+    }
+    best
+}
+
+/// The folders directly under `dir` whose names start with `prefix`, sorted (Python's `glob`, folders only).
+fn folders_named(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = subentries(dir).into_iter()
+        .filter(|p| p.is_dir() && name_of(p).starts_with(prefix)).collect();
+    found.sort();
+    found
+}
+
+/// The folders directly under `dir`, unsorted. A folder that cannot be read has none.
+fn subfolders(dir: &Path) -> Vec<PathBuf> {
+    subentries(dir).into_iter().filter(|p| p.is_dir()).collect()
+}
+
+/// Everything directly under `dir`. A folder that cannot be read has nothing in it.
+fn subentries(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect()
+}
+
+/// The last part of a path as text, or "" for none.
+fn name_of(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// The path with its links and '..' resolved, as Python's `resolve()`; the path itself when it cannot be resolved.
+fn resolved(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
