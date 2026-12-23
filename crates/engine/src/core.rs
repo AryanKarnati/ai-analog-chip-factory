@@ -101,7 +101,7 @@ pub fn holds_sealed<'a>(data: &[u8], texts: impl IntoIterator<Item = &'a String>
 }
 
 /// Whether `part` occurs in `data` (Python's `part in data`).
-pub(crate) fn contains(data: &[u8], part: &[u8]) -> bool {
+pub fn contains(data: &[u8], part: &[u8]) -> bool {
     let Some(first) = part.first() else { return true };
     if part.len() > data.len() {
         return false;

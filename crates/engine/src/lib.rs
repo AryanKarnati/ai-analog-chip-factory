@@ -21,7 +21,7 @@ mod view;
 #[cfg(test)]
 mod testkit;
 
-pub use crate::core::{byte_forms, holds_sealed, sealed_texts};
+pub use crate::core::{byte_forms, contains, holds_sealed, sealed_texts};
 pub use crate::orders::StageMoney;
 
 use factory_core::Result;

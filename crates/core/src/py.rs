@@ -5,6 +5,54 @@
 
 use serde_json::{Map, Value};
 
+/// `json.loads(text)`. Python also reads what is not JSON: NaN and the infinities (written so by Python programs), numbers
+/// that are too large, and half of a surrogate pair. The first three become null, since nothing can be counted with them,
+/// and the last becomes the replacement character.
+pub fn loads(text: &str) -> serde_json::Result<Value> {
+    serde_json::from_str(text).or_else(|e| match as_plain_json(text) {
+        Some(plain) => serde_json::from_str(&plain),
+        None => Err(e),
+    })
+}
+
+/// The text with everything that only Python reads replaced, or None when there is nothing to replace.
+fn as_plain_json(text: &str) -> Option<String> {
+    const NOT_NUMBERS: [&str; 3] = ["NaN", "Infinity", "-Infinity"];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut in_text = false;
+    while let Some(c) = rest.chars().next() {
+        let mut take = c.len_utf8();
+        let mut put = None;
+        if in_text && c == '\\' {
+            (take, put) = escape_of(rest);
+        } else if c == '"' {
+            in_text = !in_text;
+        } else if !in_text && let Some(word) = NOT_NUMBERS.iter().find(|w| rest.starts_with(**w)) {
+            (take, put) = (word.len(), Some("null"));
+        } else if !in_text && (c == '-' || c.is_ascii_digit()) {
+            take = rest.find(|c: char| !matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E')).unwrap_or(rest.len());
+            put = rest[..take].parse::<f64>().is_ok_and(f64::is_infinite).then_some("null");
+        }
+        out.push_str(put.unwrap_or(&rest[..take]));
+        rest = &rest[take..];
+    }
+    (out != text).then_some(out)
+}
+
+/// How long the escape at the start of the text is, and what replaces it when it is half of a surrogate pair.
+fn escape_of(text: &str) -> (usize, Option<&'static str>) {
+    let unit = |at: usize| {
+        let hex = text.get(at..at + 6)?.strip_prefix("\\u")?;
+        u32::from_str_radix(hex, 16).ok()
+    };
+    match (unit(0), unit(6)) {
+        (Some(0xD800..=0xDBFF), Some(0xDC00..=0xDFFF)) => (12, None),
+        (Some(0xD800..=0xDFFF), _) => (6, Some("\\ufffd")),
+        _ => (1 + text[1..].chars().next().map_or(0, char::len_utf8), None),
+    }
+}
+
 /// How `dumps_with` writes JSON. The default is `json.dumps(value)`.
 #[derive(Debug, Clone, Copy)]
 pub struct Style {
@@ -137,7 +185,13 @@ pub fn number(n: &serde_json::Number) -> String {
 
 /// Splits a finite float into its sign, its shortest digits and the power of ten of its first digit.
 fn digits_of(f: f64) -> (bool, String, i32) {
-    let text = format!("{:e}", f.abs());
+    let mut text = format!("{:e}", f.abs());
+    // Two shortest texts can be equally near. Python takes the one that ends in an even digit, Rust the upper one.
+    let places = text.find('e').unwrap_or(1).saturating_sub(2);
+    let even = format!("{:.*e}", places, f.abs());
+    if even != text && even.parse() == Ok(f.abs()) {
+        text = even;
+    }
     let (mantissa, exp) = text.split_once('e').expect("Rust always writes an exponent here");
     (f.is_sign_negative(), mantissa.replace('.', ""), exp.parse().expect("the exponent is a whole number"))
 }
@@ -279,6 +333,31 @@ mod tests {
             (-0.0, "-0.0"), (5e-324, "5e-324"), (0.30000000000000004, "0.30000000000000004"), (100.0, "100.0"),
         ] {
             assert_eq!(float_repr(f), want);
+        }
+    }
+
+    #[test]
+    fn of_two_shortest_texts_the_even_one_is_taken() {
+        for (f, want) in [(111659285584252.125, "111659285584252.12"), (1184456753338030.25, "1184456753338030.2"),
+                          (9007199254740993.0, "9007199254740992.0"), (2f64.powi(70), "1.1805916207174113e+21")] {
+            assert_eq!(float_repr(f), want);
+        }
+    }
+
+    #[test]
+    fn what_only_python_reads_is_read() {
+        let cases = [
+            (r#"{"a": NaN, "b": [Infinity, -Infinity, 1], "NaN": "a NaN \" NaN"}"#,
+             json!({"a": null, "b": [null, null, 1], "NaN": "a NaN \" NaN"})),
+            (r#"[1e999, -1e999, 1.5, "1e999"]"#, json!([null, null, 1.5, "1e999"])),
+            (r#"["\ud83d", "\ud83d\ude00", "\ude00x", "\\ud83d"]"#, json!(["\u{fffd}", "😀", "\u{fffd}x", "\\ud83d"])),
+            (r#"{"plain": [1, 2.0, "é"]}"#, json!({"plain": [1, 2.0, "é"]})),
+        ];
+        for (text, want) in cases {
+            assert_eq!(loads(text).unwrap(), want, "{text}");
+        }
+        for bad in ["", "NaNs", "{\"a\": }", "[1,]", "\"\\", "\"\\u12", "nan"] {
+            assert!(loads(bad).is_err(), "{bad}");
         }
     }
 
