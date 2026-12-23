@@ -327,7 +327,7 @@ fn files_of(value: &Value) -> Vec<&Map<String, Value>> {
 
 /// The files that differ between two artifacts values: (files gone, files added), gone None when empty. None when they
 /// hold the same files.
-fn files_moved(old: Option<&Value>, new: &Value) -> Option<(Value, Value)> {
+pub(crate) fn files_moved(old: Option<&Value>, new: &Value) -> Option<(Value, Value)> {
     let old_files = old.map_or_else(Vec::new, files_of);
     let new_files = files_of(new);
     let id = |f: &Map<String, Value>| (f.get("name").cloned(), f.get("sha256").cloned());
