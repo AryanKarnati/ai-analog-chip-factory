@@ -27,6 +27,8 @@ mod tests_reruns;
 
 #[cfg(test)]
 mod tests_rules;
+#[cfg(test)]
+mod tests_judge;
 
 use factory_agents::council::{Council, Decide, Question};
 use factory_agents::foundry::{FoundryFactory, make_foundry};
@@ -605,7 +607,8 @@ impl TaskLoop {
                 Ok(Outcome::Fail(Failure::new(n, case, kind)))
             }
             Err(halt) if halt.is_unavailable() => {
-                self.finish_attempts(&mut approaches, true)?;
+                // Only the approaches not yet tested are expired (Mark::as_str); a tested one keeps its own result and case.
+                self.finish_attempts(&mut approaches, false)?;
                 Err(halt)
             }
             end => end,
