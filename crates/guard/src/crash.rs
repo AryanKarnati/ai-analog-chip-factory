@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 const LOCK_FILE: &str = "factory.lock";
@@ -18,7 +19,9 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup/";
 const SCOPE_PREFIX: &str = "analog-chip-factory-";
 const SCOPE_SUFFIX: &str = ".scope";
 
-/// Held while the factory runs. Dropping it says that the factory stopped as it should.
+/// Held while the factory runs. Dropping it says that the factory stopped as it should, but only after `started`: a start
+/// that fails before the crash was dealt with (a database that cannot be read, a full disk) must leave the note as cut off,
+/// or the next start would let the live orders of the crashed factory go on without a person.
 pub struct RunLock {
     file: File,
     pid: u32,
@@ -26,6 +29,7 @@ pub struct RunLock {
     started_at: f64,
     jobs: Option<String>,
     mark: String,
+    started: AtomicBool,
 }
 
 /// How the factory before this one ended.
@@ -71,6 +75,7 @@ impl RunLock {
             started_at: now(),
             jobs,
             mark: queue::process_mark().to_string(),
+            started: AtomicBool::new(false),
         };
         lock.write(false).map_err(io_error)?;
         Ok((lock, last))
@@ -79,6 +84,13 @@ impl RunLock {
     /// Notes that the factory still runs. Called about once a minute.
     pub fn beat(&self) {
         let _ = self.write(false);
+    }
+
+    /// Called once the crash of the factory before (if there was one) is dealt with: its live orders are paused in the
+    /// database. Only then may the drop write "clean". Until this is called the note stays "clean": false, so a start that
+    /// fails later is seen as a cut off start too.
+    pub fn started(&self) {
+        self.started.store(true, Ordering::SeqCst);
     }
 
     /// Writes the note in place, from the start, and cuts off what is left over. The file is never empty while it is
@@ -104,8 +116,9 @@ impl RunLock {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
-        // A panic is no clean end: the factory was cut off.
-        let _ = self.write(!std::thread::panicking());
+        // A panic is no clean end: the factory was cut off. Nor is a start that never got past the crash (see `started`).
+        let clean = self.started.load(Ordering::SeqCst) && !std::thread::panicking();
+        let _ = self.write(clean);
         // Said aloud, because closing the file is not enough: a program that is just being started holds a copy of it.
         // SAFETY: flock only gives back the lock on this open file.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
