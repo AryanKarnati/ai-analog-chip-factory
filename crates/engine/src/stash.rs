@@ -13,7 +13,7 @@ use factory_core::{Error, Result};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A file kept under runs/<order>: its place there, its sha256 and its size.
 #[derive(Debug, Clone)]
@@ -142,11 +142,16 @@ impl Engine {
         }
         let not_json = || refuse(format!("{file} is not JSON."));
         let data = std::fs::read(&src).map_err(|_| not_json())?;
-        let parsed: Value = serde_json::from_slice(&data).map_err(|_| not_json())?;
+        // Python reads a UTF-8 byte order mark as part of the encoding, so it is skipped here
+        let body = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+        let parsed: Value = serde_json::from_slice(body).map_err(|_| not_json())?;
         let items = match parsed {
             Value::Array(items) if items.len() >= 2 => items,
             _ => return Err(refuse(format!("{file} must be a JSON list of at least 2 items."))),
         };
+        if has_wide_integer(body) {
+            return Err(refuse(format!("{file} holds a whole number of more than 64 bits. Write it as a text.")));
+        }
         let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         if !is_name(&stem) {
             return Err(refuse(format!("{file} has a name that is not allowed.")));
@@ -178,16 +183,23 @@ impl Engine {
         let texts: IndexSet<String> = stash.seals.values().flat_map(|s| texts_of(&s.items)).collect();
         let whole: HashSet<String> = stash.seals.values().map(|s| s.sha256.clone()).collect();
         let own: HashSet<String> = stash.seals.values().map(|s| s.name.clone()).collect();
-        for (name, copied) in stash.artifacts.iter_mut() {
+        // Decide for every stored path first: two artifacts may share one copy (the same content under two names).
+        let mut marked: Vec<(String, PathBuf)> = Vec::new();
+        for (name, copied) in stash.artifacts.iter() {
             let Copied::File(stored) = copied else { continue };
             if own.contains(name) {
                 continue;
             }
             let path = self.runs_dir.join(order_id).join(&stored.path);
             if whole.contains(&stored.sha) || holds_sealed(&std::fs::read(&path)?, &texts) {
-                remove_copy(&path)?;
-                *copied = Copied::Sealed;
+                marked.push((name.clone(), path));
             }
+        }
+        for (_, path) in &marked {
+            remove_copy(path)?;
+        }
+        for (name, _) in marked {
+            stash.artifacts.insert(name, Copied::Sealed);
         }
         Ok(())
     }
@@ -247,9 +259,56 @@ fn float_of(value: &Value) -> Option<f64> {
     match value {
         Value::Bool(b) => Some(f64::from(u8::from(*b))),
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::String(s) => py_float(s),
         _ => None,
     }
+}
+
+/// Python's `float(text)` for text: white space around it, and single underscores between digits (`1_0` is 10).
+fn py_float(text: &str) -> Option<f64> {
+    let chars: Vec<char> = py::strip(text).chars().collect();
+    let digit = |c: Option<&char>| c.is_some_and(char::is_ascii_digit);
+    let mut plain = String::new();
+    for (i, ch) in chars.iter().enumerate() {
+        if *ch != '_' {
+            plain.push(*ch);
+        } else if !(digit(i.checked_sub(1).and_then(|j| chars.get(j))) && digit(chars.get(i + 1))) {
+            return None;
+        }
+    }
+    plain.parse().ok()
+}
+
+/// True when the JSON text holds a whole number that fits neither i64 nor u64: serde_json would make it a float, and the
+/// items would change without a word. Strings are skipped (escapes included); the text is valid JSON already.
+fn has_wide_integer(text: &[u8]) -> bool {
+    let (mut in_string, mut escaped, mut i) = (false, false, 0);
+    while i < text.len() {
+        let b = text[i];
+        i += 1;
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b.is_ascii_digit() || b == b'-' {
+            let start = i - 1;
+            while i < text.len() && matches!(text[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
+                i += 1;
+            }
+            let token = &text[start..i];
+            let whole = !token.iter().any(|c| matches!(c, b'.' | b'e' | b'E'));
+            let fits = std::str::from_utf8(token).is_ok_and(|t| t.parse::<i64>().is_ok() || t.parse::<u64>().is_ok());
+            if whole && !fits {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Python's `re.fullmatch(NAME_RE, text)`: the `$` of NAME_RE must not match before a last newline.

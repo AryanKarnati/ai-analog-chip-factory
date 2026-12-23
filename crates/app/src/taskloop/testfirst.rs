@@ -382,7 +382,7 @@ impl TaskLoop {
             }
         }
         let Ok(text) = fs::read_to_string(ap.folder.join(ANSWER_FILE)) else { return Ok(None) };
-        let Ok(answer) = serde_json::from_str::<Value>(&text) else { return Ok(None) };
+        let Ok(answer) = py::loads(&text) else { return Ok(None) };
         ap.answer = Some(answer);        // tested whole (§5.5 U); post leaves what it asked for out again
         ap.summary = "The earlier result still holds.".into();
         Ok(Some(ap))

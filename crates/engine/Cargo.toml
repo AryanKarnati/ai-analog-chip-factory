@@ -11,6 +11,8 @@ indexmap.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 chrono.workspace = true
+memchr = "2.8.4"
+aho-corasick = "1.1.5"
 
 [dev-dependencies]
 tempfile.workspace = true
