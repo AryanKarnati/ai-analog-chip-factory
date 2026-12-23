@@ -66,7 +66,7 @@ pub fn join_file(dir: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).open(dir.join("cgroup.procs"))
 }
 
-/// Stops every program in the group.
+/// Stops every program in the group and in the groups inside it (cgroup.kill works on the whole subtree).
 pub fn kill_all(dir: &Path) {
     let _ = fs::write(dir.join("cgroup.kill"), "1");
 }
@@ -87,12 +87,30 @@ pub fn wait_empty(dir: &Path, within: Duration) -> bool {
     }
 }
 
-/// Removes an empty group. True when it is gone; a group that still holds something is kept for a later try.
+/// The group and every group a program made inside it, the deepest first.
+pub fn tree(dir: &Path) -> Vec<PathBuf> {
+    fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    collect(&entry.path(), out);
+                }
+            }
+        }
+        out.push(dir.to_path_buf());
+    }
+    let mut out = Vec::new();
+    collect(dir, &mut out);
+    out
+}
+
+/// Removes a group and the groups inside it, the deepest first. True when all are gone; a group that still holds a
+/// program is kept for a later try.
 pub fn remove(dir: &Path) -> bool {
-    match fs::remove_dir(dir) {
+    tree(dir).iter().all(|d| match fs::remove_dir(d) {
         Ok(()) => true,
         Err(err) => err.kind() == io::ErrorKind::NotFound,
-    }
+    })
 }
 
 /// The memory the group uses now, in bytes.
@@ -116,12 +134,19 @@ pub fn oom_kills(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// The pids of the programs in the group.
+/// The pids of the programs in the group and in the groups inside it.
 pub fn procs(dir: &Path) -> Vec<i32> {
-    let Ok(text) = fs::read_to_string(dir.join("cgroup.procs")) else { return Vec::new() };
-    text.lines().filter_map(|line| line.trim().parse().ok()).collect()
+    tree(dir)
+        .iter()
+        .filter_map(|d| fs::read_to_string(d.join("cgroup.procs")).ok())
+        .flat_map(|text| text.lines().filter_map(|line| line.trim().parse::<i32>().ok()).collect::<Vec<_>>())
+        .collect()
 }
 
 fn read_number(path: &Path) -> u64 {
     fs::read_to_string(path).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
 }
+
+#[cfg(test)]
+#[path = "groups_tests.rs"]
+mod tests;

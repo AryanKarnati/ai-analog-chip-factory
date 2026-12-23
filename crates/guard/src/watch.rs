@@ -1,17 +1,23 @@
-//! The watch (3.4): without control groups it measures each job and stops the largest program of a job over its limit.
-//! With or without them, it stops the largest program of the largest job when the computer runs short of memory.
+//! The watch (3.4): measures the jobs that have no control group and stops the largest program of a job over its limit.
+//! With or without control groups, it stops the largest program of the largest job when the computer runs short of memory.
 use crate::groups;
 use crate::queue::{self, JobRec, Shared};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How often the watch looks.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// How many rounds a job's stop may take to find the programs that its stopped programs started.
+const STOP_ROUNDS: usize = 10;
+/// The variable that tags every program of a job: FACTORY_JOB=<mark>-<job number>.
+pub(crate) const TAG: &str = "FACTORY_JOB";
 
 /// A process, as the watch knows it: its pid and its start time, which tells a pid's owner from a later owner of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +26,7 @@ pub(crate) struct Proc {
     pub start: u64,
 }
 
-/// A program of a job with its memory: resident pages minus shared pages, in bytes.
+/// A program of a job with its memory: anonymous and shared memory the process holds, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Program {
     pub pid: i32,
@@ -52,6 +58,8 @@ struct Stat {
 pub(crate) struct Table {
     stats: HashMap<i32, Stat>,
     children: HashMap<i32, Vec<i32>>,
+    /// the job number of each process that carries this guard's tag
+    jobs: HashMap<i32, u64>,
 }
 
 /// The watch's memory: how many looks in a row found the computer short of memory.
@@ -114,10 +122,20 @@ fn parse_stat(text: &str) -> Option<Stat> {
     Some(Stat { state, ppid, start })
 }
 
-/// Every process that is alive, with its children.
-fn scan() -> Table {
+/// The job number a process carries in its environment, when the tag belongs to this guard's mark.
+fn tagged_job(pid: i32, mark: &str) -> Option<u64> {
+    let environ = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{TAG}={mark}-");
+    environ
+        .split(|b| *b == 0)
+        .find_map(|entry| std::str::from_utf8(entry).ok()?.strip_prefix(prefix.as_str())?.parse().ok())
+}
+
+/// Every process that is alive, with its children and its job tags.
+fn scan(mark: &str) -> Table {
     let mut stats = HashMap::new();
     let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    let mut jobs = HashMap::new();
     if let Ok(entries) = fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
@@ -125,11 +143,14 @@ fn scan() -> Table {
             if stat.state == 'Z' || stat.state == 'X' {
                 continue;
             }
+            if let Some(job) = tagged_job(pid, mark) {
+                jobs.insert(pid, job);
+            }
             children.entry(stat.ppid).or_default().push(pid);
             stats.insert(pid, stat);
         }
     }
-    Table { stats, children }
+    Table { stats, children, jobs }
 }
 
 impl Table {
@@ -137,21 +158,21 @@ impl Table {
     fn same(&self, p: Proc) -> bool {
         self.stats.get(&p.pid).is_some_and(|s| s.start == p.start)
     }
+
+    fn proc_of(&self, pid: i32) -> Option<Proc> {
+        self.stats.get(&pid).map(|s| Proc { pid, start: s.start })
+    }
 }
 
-/// Resident pages minus shared pages of a process, in bytes.
+/// Memory the process holds: anonymous pages and shared (mapped) pages, in bytes. Shared pages count too, since a
+/// program may hold its memory in a shared mapping.
 fn memory_of(pid: i32) -> Option<u64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-    let mut fields = text.split_whitespace().skip(1).map(|f| f.parse::<u64>().ok());
-    let resident = fields.next()??;
-    let shared = fields.next()??;
-    Some(resident.saturating_sub(shared) * page_size())
-}
-
-fn page_size() -> u64 {
-    // SAFETY: sysconf only reads a system setting.
-    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-    if size > 0 { size as u64 } else { 4096 }
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let kb = |key: &str| {
+        text.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
+    };
+    let anon = kb("RssAnon:")?;
+    Some((anon + kb("RssShmem:").unwrap_or(0)) * 1024)
 }
 
 /// Reads the pids the job's commands wrote to their pipes. Called before the look at the process table, so that a
@@ -170,20 +191,22 @@ fn drain_pipes(tracked: &mut Tracked) {
     });
 }
 
-/// The programs of a job without control groups: its root programs, their descendants, and every program of the
-/// job at the last look that still has the same start time (a program whose parent ended keeps belonging).
+/// The programs of a job without control groups: its root programs, their descendants, the programs that carry the
+/// job's tag (also after a double fork), and every program of the job at the last look that still has the same start
+/// time (a program whose parent ended keeps belonging).
 fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
     let mut tracked = job.watch.lock();
     for pid in std::mem::take(&mut tracked.pending) {
-        if let Some(stat) = table.stats.get(&pid) {
-            tracked.roots.push(Proc { pid, start: stat.start });
+        if let Some(p) = table.proc_of(pid) {
+            tracked.roots.push(p);
         }
     }
     tracked.roots.retain(|p| table.same(*p));
     let mut set: Vec<Proc> = Vec::new();
-    for p in tracked.roots.iter().chain(tracked.seen.iter()) {
-        if table.same(*p) && !set.contains(p) {
-            set.push(*p);
+    let tagged = table.jobs.iter().filter(|(_, id)| **id == job.id).filter_map(|(pid, _)| table.proc_of(*pid));
+    for p in tracked.roots.iter().chain(tracked.seen.iter()).copied().chain(tagged) {
+        if table.same(p) && !set.contains(&p) {
+            set.push(p);
         }
     }
     let mut next = 0;
@@ -191,8 +214,8 @@ fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
         let parent = set[next].pid;
         for child in table.children.get(&parent).into_iter().flatten() {
             if set.iter().all(|p| p.pid != *child) {
-                if let Some(stat) = table.stats.get(child) {
-                    set.push(Proc { pid: *child, start: stat.start });
+                if let Some(p) = table.proc_of(*child) {
+                    set.push(p);
                 }
             }
         }
@@ -202,12 +225,9 @@ fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
     set
 }
 
-/// The programs of a job with control groups: the pids its group holds.
+/// The programs of a job with control groups: the pids its group and the groups inside it hold.
 fn group_members(dir: &Path, table: &Table) -> Vec<Proc> {
-    groups::procs(dir)
-        .into_iter()
-        .filter_map(|pid| table.stats.get(&pid).map(|stat| Proc { pid, start: stat.start }))
-        .collect()
+    groups::procs(dir).into_iter().filter_map(|pid| table.proc_of(pid)).collect()
 }
 
 fn with_memory(procs: Vec<Proc>) -> Vec<Program> {
@@ -217,25 +237,49 @@ fn with_memory(procs: Vec<Proc>) -> Vec<Program> {
         .collect()
 }
 
-/// Sends SIGKILL to a program, when it is still the same one and never the factory, pid 0 or pid 1.
-fn kill_if_same(p: Proc) -> bool {
+/// Sends a signal to a program, when it is still the same one and never the factory, pid 0 or pid 1.
+fn signal_if_same(p: Proc, signal: libc::c_int) -> bool {
     if p.pid <= 1 || p.pid == std::process::id() as i32 {
         return false;
     }
     let same = read_stat(p.pid).is_some_and(|s| s.start == p.start);
     // SAFETY: kill only sends a signal to a process that the check above found to be the same one.
-    same && unsafe { libc::kill(p.pid, libc::SIGKILL) } == 0
+    same && unsafe { libc::kill(p.pid, signal) } == 0
 }
 
-/// Stops every program of a job without control groups, at once.
-pub(crate) fn stop_all(rec: &JobRec) {
-    drain_pipes(&mut rec.watch.lock());
-    let table = scan();
-    let procs = members(rec, &table);
-    for p in &procs {
-        kill_if_same(*p);
+/// Stops a job's programs without control groups: they are stopped (SIGSTOP) round by round, until a look finds no new
+/// program, so that none can start another; then all are killed (SIGKILL), and the watch waits until they are gone.
+pub(crate) fn stop_all(rec: &JobRec, mark: &str) {
+    let mut known: Vec<Proc> = Vec::new();
+    for _ in 0..STOP_ROUNDS {
+        drain_pipes(&mut rec.watch.lock());
+        let table = scan(mark);
+        let fresh: Vec<Proc> = members(rec, &table).into_iter().filter(|p| !known.contains(p)).collect();
+        if fresh.is_empty() {
+            break;
+        }
+        for p in &fresh {
+            signal_if_same(*p, libc::SIGSTOP);
+        }
+        known.extend(fresh);
     }
-    wait_gone(&procs, Duration::from_secs(2));
+    for p in &known {
+        signal_if_same(*p, libc::SIGKILL);
+    }
+    wait_gone(&known, Duration::from_secs(2));
+}
+
+/// Kills every process this user runs with the job tag of `mark`. Used for what an earlier factory left behind.
+pub(crate) fn stop_marked(mark: &str) {
+    // SAFETY: geteuid only reads the user number.
+    let me = unsafe { libc::geteuid() };
+    let table = scan(mark);
+    for pid in table.jobs.keys() {
+        let owned = fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == me);
+        if let (true, Some(p)) = (owned, table.proc_of(*pid)) {
+            signal_if_same(p, libc::SIGKILL);
+        }
+    }
 }
 
 /// Waits until the programs have ended (a zombie has ended). True when they are gone within `within`.
@@ -283,52 +327,58 @@ fn largest_job(views: &[View]) -> Option<usize> {
 }
 
 impl Watcher {
-    /// One look: the jobs' memory, the limits of each job, the total, and the computer's free memory.
+    /// One look: the jobs' memory, the limits of the jobs without a group, and the computer's free memory.
     pub(crate) fn tick(&mut self, shared: &Shared) {
         let running: Vec<Arc<JobRec>> = shared.book.lock().running.clone();
         for job in &running {
             drain_pipes(&mut job.watch.lock());
         }
-        let table = if running.is_empty() { None } else { Some(scan()) };
+        let table = if running.is_empty() { None } else { Some(scan(&shared.mark)) };
         let mut views = Vec::new();
         if let Some(table) = &table {
             for job in running {
-                let programs = match (&job.group, shared.groups.is_some()) {
-                    (Some(dir), true) => {
-                        note_kernel_stops(shared, &job);
-                        with_memory(group_members(dir, table))
+                let view = match &job.group {
+                    Some(dir) if shared.groups.is_some() => {
+                        if job.sync_oom() {
+                            shared.note_stop(&job.label);
+                        }
+                        let programs = with_memory(group_members(dir, table));
+                        View { used: programs.iter().map(|p| p.mem).sum(), programs, job }
                     }
-                    (None, false) => {
+                    _ => {
                         let programs = with_memory(members(&job, table));
                         let used: u64 = programs.iter().map(|p| p.mem).sum();
-                        job.used.store(used, std::sync::atomic::Ordering::Relaxed);
-                        job.peak.fetch_max(used, std::sync::atomic::Ordering::Relaxed);
-                        programs
+                        job.used.store(used, Ordering::Relaxed);
+                        job.peak.fetch_max(used, Ordering::Relaxed);
+                        View { job, programs, used }
                     }
-                    _ => continue,
                 };
-                let used: u64 = programs.iter().map(|p| p.mem).sum();
-                views.push(View { job, programs, used });
+                views.push(view);
             }
         }
-        if shared.groups.is_none() {
-            self.enforce_limits(shared, &mut views);
-        }
+        self.enforce_limits(shared, &mut views);
         self.low_memory(shared, &mut views);
     }
 
-    /// Without control groups: stops the largest program of each job over its limit, then the largest program of the
-    /// largest job when all the jobs together are over the total.
+    /// The jobs without a group: stops the largest program of each over its limit, then the largest program of the
+    /// largest such job when all of them together are over the total. The kernel does this for the jobs with a group.
     fn enforce_limits(&mut self, shared: &Shared, views: &mut [View]) {
-        for v in views.iter_mut() {
-            if v.job.limit > 0 && v.used > v.job.limit {
-                stop_one(shared, v);
+        let watched: Vec<usize> = (0..views.len()).filter(|&i| views[i].job.group.is_none()).collect();
+        for &i in &watched {
+            if views[i].job.limit > 0 && views[i].used > views[i].job.limit {
+                stop_one(shared, &mut views[i]);
             }
         }
         let total = shared.book.lock().limits.total;
-        let all: u64 = views.iter().map(|v| v.used).sum();
+        let all: u64 = watched.iter().map(|&i| views[i].used).sum();
         if total > 0 && all > total {
-            if let Some(i) = largest_job(views) {
+            let mut best: Option<usize> = None;
+            for &i in &watched {
+                if best.is_none_or(|b| views[i].used > views[b].used) {
+                    best = Some(i);
+                }
+            }
+            if let Some(i) = best {
                 stop_one(shared, &mut views[i]);
             }
         }
@@ -356,23 +406,20 @@ impl Watcher {
 /// Stops the largest program of a view's job. Its memory leaves the view's total.
 fn stop_one(shared: &Shared, v: &mut View) {
     let Some(p) = largest(&v.programs) else { return };
-    if !kill_if_same(Proc { pid: p.pid, start: p.start }) {
+    if !signal_if_same(Proc { pid: p.pid, start: p.start }, libc::SIGKILL) {
         return;
     }
     v.used = v.used.saturating_sub(p.mem);
     v.programs.retain(|q| q.pid != p.pid);
-    v.job.stops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    v.job.stops.fetch_add(1, Ordering::Relaxed);
     shared.note_stop(&v.job.label);
-}
-
-/// With control groups, the kernel does the stopping: this only keeps the count and the line the dashboard shows.
-fn note_kernel_stops(shared: &Shared, job: &JobRec) {
-    let before = job.kills();
-    if job.read_oom() > before {
-        shared.note_stop(&job.label);
-    }
 }
 
 #[cfg(test)]
 #[path = "watch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn memory_of_pid(pid: i32) -> Option<u64> {
+    memory_of(pid)
+}

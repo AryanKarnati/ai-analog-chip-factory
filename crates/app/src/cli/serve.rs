@@ -24,7 +24,7 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     let address = format!("http://{}:{}/", args.host, args.port);
     // Everything after the lock may fail, and then the lock file would say that all ended well. So what a crash asks for (the
     // pause) comes first.
-    let (lock, last) = RunLock::take(&args.runs.dir(), &address)?;
+    let (lock, last) = RunLock::take(&args.runs.dir(), &address, &place)?;
     let lock = Arc::new(lock);
     let factory = open_with_agents(&args.runs, place, con)?;
     let paused = factory.pause_after_crash(last)?;
@@ -117,7 +117,7 @@ mod tests {
     fn a_second_factory_in_the_same_folder_is_refused_and_says_where_the_first_one_is() {
         let dir = tempfile::tempdir().unwrap();
         let runs = dir.path().join("runs");
-        let (_lock, _) = RunLock::take(&runs, "http://127.0.0.1:9999/").unwrap();
+        let (_lock, _) = RunLock::take(&runs, "http://127.0.0.1:9999/", &Place::Watch).unwrap();
         let mut con_out = Vec::new();
         let mut con_err = Vec::new();
         let mut con = Console { out: &mut con_out, err: &mut con_err, machine: factory_agents::machine::Machine::here() };

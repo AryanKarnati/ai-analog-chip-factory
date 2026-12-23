@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::sync::Mutex as StdMutex;
 use std::thread;
 use std::time::{Duration, Instant};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn plenty() -> Probe {
     Arc::new(|| Some(Meminfo { total: 8 * GB, available: 6 * GB }))
@@ -200,4 +202,41 @@ fn test_a_waiting_job_looks_again_when_the_free_memory_changes() {
     rx.recv_timeout(Duration::from_secs(2)).expect("the job starts once memory is free");
     drop(waiter.join().unwrap());
     drop(first);
+}
+
+#[test]
+fn test_a_listener_that_panics_leaves_no_ticket_in_the_line() {
+    let guard = guard_with_probe(tight(), plenty());
+    let first = guard.start(Kind::Agent, "first", None, None).expect("starts");
+    let waiter_guard = guard.clone();
+    let panicking = thread::spawn(move || {
+        let angry = |_: &str| panic!("the listener fails");
+        let _ = waiter_guard.start(Kind::Agent, "angry", None, Some(&angry));
+    });
+    assert!(panicking.join().is_err());
+    assert_eq!(guard.waiting(), 0, "the ticket of the panicking job must leave the line");
+    drop(first);
+    let next = within(5, {
+        let guard = guard.clone();
+        move || guard.start(Kind::Agent, "next", None, None).is_some()
+    });
+    assert!(next, "the line still works after a panic");
+}
+
+#[test]
+fn test_a_job_whose_group_cannot_be_made_is_watched_and_said_once() {
+    // The jobs folder takes the limits but cannot take a new folder: the job runs without a group.
+    if std::fs::metadata("/proc/self").map(|m| m.uid()).ok() == Some(0) {
+        eprintln!("NOT RUN: root can make folders anywhere, so the failing group cannot be shown here");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("memory.max"), "max").unwrap();
+    fs::write(dir.path().join("memory.swap.max"), "max").unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let shared = Shared::new(tight(), Some(dir.path().to_path_buf()), plenty(), false);
+    let job = shared.acquire(Kind::Agent, "watched", None, None).expect("the job still starts");
+    assert!(job.group.is_none(), "no group could be made");
+    shared.release(&job);
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
 }
