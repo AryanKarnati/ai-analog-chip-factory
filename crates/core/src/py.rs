@@ -245,6 +245,18 @@ pub fn fmt_g(x: f64) -> String {
     format!("{}{body}", if x < 0.0 { "-" } else { "" })
 }
 
+/// Python's `sum(...)` of floats (3.12 and later): what each addition loses is kept and added at the end (Neumaier). Ten times
+/// 0.1 is 1.0 here, not 0.9999999999999999, and limits are compared with such sums.
+pub fn sum(values: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut total, mut lost) = (0.0f64, 0.0f64);
+    for x in values {
+        let next = total + x;
+        lost += if total.abs() >= x.abs() { (total - next) + x } else { (x - next) + total };
+        total = next;
+    }
+    if lost != 0.0 && lost.is_finite() { total + lost } else { total }
+}
+
 /// `round(x, n)`.
 pub fn round_to(x: f64, n: usize) -> f64 {
     format!("{x:.n$}").parse().unwrap_or(x)
@@ -324,6 +336,25 @@ mod tests {
     use serde_json::json;
 
     // Every expected text below was printed by Python 3.12.
+
+    /// Against Python's own sum on 3,000 lists of very unlike numbers.
+    #[test]
+    fn sums_are_pythons() {
+        let mut dice = crate::pyrandom::Random::from_text("sums");
+        let lists: Vec<Vec<f64>> = (0..3000)
+            .map(|_| (0..dice.below(12)).map(|_| dice.uniform(-1.0, 1.0) * 10f64.powi(dice.below(24) as i32 - 6)).collect())
+            .chain([vec![0.1; 10], vec![1e308, 1e308, -1e308], vec![1.0, 1e100, 1.0, -1e100], vec![]])
+            .collect();
+        let code = "import json,sys; print(json.dumps([repr(float(sum(x))) for x in json.load(sys.stdin)]))";
+        let mut child = std::process::Command::new("python3").args(["-I", "-c", code])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), serde_json::to_string(&lists).unwrap().as_bytes()).unwrap();
+        let said: Vec<String> = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        for (list, want) in lists.iter().zip(&said) {
+            assert_eq!(&float_repr(sum(list.iter().copied())), want, "{list:?}");
+        }
+        assert_eq!(said.len(), lists.len());
+    }
 
     #[test]
     fn floats_read_as_python_writes_them() {
