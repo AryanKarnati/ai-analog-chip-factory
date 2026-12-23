@@ -220,6 +220,7 @@ impl TaskLoop {
             if problems.is_empty() {
                 let bench = job.bench(&inp.sealed, CHECK_S);
                 problems = self.tester.check(&bench, &tests.parts(), &inp.folder);
+                job.run.beat(None, None)?;      // a stop during the check is seen before the attempt is closed
             }
             only_landed = false;
         }
@@ -289,6 +290,7 @@ impl TaskLoop {
                 continue;
             };
             let self_test = self.tester.selftest(&job.bench(&Files::new(), RULER_SELFTEST_S), &source).filter(|p| !p.is_empty());
+            job.run.beat(None, None)?;          // a stop during the self-test is seen before it counts as a failure
             if let Some(problem) = self_test {
                 problems.push(format!("The ruler {name} failed its self-test: {problem}"));
                 continue;

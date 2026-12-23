@@ -5,8 +5,8 @@
 
 use super::files;
 use super::testkit::{
-    self, Env, Hook, LOOP, Scripted, answer, answered, claim_and_run, council, env_with, fast_forward, job_for, journal_of, loop_for,
-    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, status, stream, tool_use, try_dir, verdict,
+    self, Env, Hook, LOOP, Scripted, answer, answered, claim_and_run, council, drive, env_with, fast_forward, journal_of, job_for, loop_for,
+    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, sign_waiting, status, stream, tool_use, try_dir, verdict,
     wrong,
 };
 use super::judge::whole;
@@ -1065,4 +1065,80 @@ fn move_number_with(eng: &factory_engine::Engine, oid: &str, tid: &str, value: i
     let mut ans = answer(1);
     ans["numbers"] = json!([{"name": "moved", "value": value, "page": "orders"}]);
     eng.post(oid, tid, LOOP, None, &ans, &st.inputs, None, false).unwrap();
+}
+
+#[test]
+fn test_a_restart_asked_during_the_recheck_starts_the_rerun_over() {
+    let (env, oid, _agents, tl) = rerun_env(1.0, |s| s);
+    let store = env.eng.store.clone();
+    let asked = oid.clone();
+    // the flag is raised while the earlier test runs: a claim clears it, so it cannot be set before the try
+    let raised = Mutex::new(false);
+    let raise = tester(move |_, _| {
+        let mut done = raised.lock();
+        if !*done {
+            *done = true;
+            let mut st = store.get_state(&asked, "fold-weights").unwrap();
+            st.restart = true;
+            store.save_state(&st).unwrap();
+        }
+        None
+    });
+    let tl = tl.with_tester(raise);
+    run_task(&env, &oid, &tl, "fold-weights");
+    assert_eq!(outcomes(&env, &oid, "fold-weights"),
+               seq(&[("checker", "pass"), ("maker", "pass"), ("checker", "pass"), ("recheck", "expired"), ("recheck", "pass")]),
+               "the recheck stops at the flag, and the rerun starts over and posts");
+    assert!(!env.eng.state(&oid, "fold-weights").unwrap().restart, "the rerun clears the flag");
+}
+
+#[test]
+fn test_a_recommendation_that_still_holds_is_not_asked_again_by_the_recheck() {
+    let env = testkit::env();
+    let oid = new_order(&env);
+    fast_forward(&env, &oid, "predict-lock");
+    let mut sim = env.sim();
+    sim["staleKeep"] = json!(1.0);
+    sim["fail"] = json!({});
+    let first = council("recommend tapeout");
+    let tl = loop_with(&env, &Arc::new(Scripted::with_sim(&env, sim.clone())), first.clone());
+    assert!(drive(&env, &oid, &tl, || status(&env, &oid, "predict-lock") == Status::Done, 100));
+    assert_eq!(first.asked.lock().len(), 1, "the closing council sits once");
+
+    move_number(&env, &oid, "fault-sim", 6);
+    let again = council("change something first");
+    let tl = loop_with(&env, &Arc::new(Scripted::with_sim(&env, sim)), again.clone());
+    run_task(&env, &oid, &tl, "predict-lock");
+    assert!(has_outcome(&env, &oid, "predict-lock", "recheck", "pass"), "{:?}", outcomes(&env, &oid, "predict-lock"));
+    assert!(again.asked.lock().is_empty(), "a recommendation that still holds is not sat on again");
+}
+
+#[test]
+fn test_a_recheck_whose_agent_is_unavailable_closes_its_attempt_as_expired() {
+    let (env, oid, _agents, _tl) = rerun_env(1.0, |s| {
+        s.checker(|call| {
+            if call.task_id == "fold-weights" && call.prompt.contains("ended without its last line.") {
+                return Some(AgentResult { ok: false, error: Some("not logged in".into()), unavailable: true,
+                                          ..AgentResult::default() });
+            }
+            None
+        })
+    });
+    let broke = Mutex::new(false);
+    let breaking = tester(move |_, _| {
+        let mut done = broke.lock();
+        if *done {
+            return None;
+        }
+        *done = true;
+        Some(fault("test_open.py ended without its last line."))
+    });
+    let tl = _tl.with_tester(breaking);
+    run_task(&env, &oid, &tl, "fold-weights");
+    let rechecks: Vec<_> = env.store().attempts(&oid, Some("fold-weights")).unwrap().into_iter()
+        .filter(|a| a.role == "recheck").collect();
+    assert_eq!(rechecks.len(), 1);
+    assert_eq!(rechecks[0].outcome, "expired", "as Python does: an agent that is not there closes the recheck as expired");
+    assert!(rechecks[0].ended_at.is_some());
+    assert!(!has_outcome(&env, &oid, "fold-weights", "recheck", "pass"));
 }

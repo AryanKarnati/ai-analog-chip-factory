@@ -352,6 +352,18 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
+/// Text as Python reads it in text mode (universal newlines): `\r\n` and a lone `\r` both become `\n`. Bytes that are not
+/// UTF-8 become the replacement character, as Python's `errors="replace"` does.
+pub fn universal_newlines(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The pieces of one line of bytes, split the way Python's text-mode lines are: a line ends at `\n`, `\r\n` or `\r`. The
+/// piece is what `split(b'\n')` gave (without its newline); a trailing `\r` of it is part of the newline.
+pub fn line_pieces(piece: &[u8]) -> impl Iterator<Item = &[u8]> {
+    piece.strip_suffix(b"\r").unwrap_or(piece).split(|&b| b == b'\r')
+}
+
 /// `text[:n]`: at most n characters (never a part of one).
 pub fn head(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
