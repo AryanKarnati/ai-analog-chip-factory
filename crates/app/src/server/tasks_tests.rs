@@ -257,9 +257,10 @@ fn test_a_foundry_answer_the_engine_refuses_is_409_with_its_sentence() {
     let settings = Settings { foundry: "manual".into(), ..Settings::default() };
     let s = site_with(Some(settings), Machine::here(), &[]);
     let oid = at_the_foundry(&s);
-    let r = s.post(&format!("/api/orders/{oid}/foundry"), json!({"accepted": true, "checksums": "ab12"}));
+    let shown = "ab".repeat(32);
+    let r = s.post(&format!("/api/orders/{oid}/foundry"), json!({"accepted": true, "checksums": shown}));
     assert_eq!(r.status, 409);
-    assert_eq!(r.detail(), "The foundry holds a file that was not signed: ab12…");
+    assert_eq!(r.detail(), "The foundry holds a file that was not signed: abababababab…");
 }
 
 // ───────────────────────── the council and the loops ─────────────────────────
