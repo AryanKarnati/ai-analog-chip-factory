@@ -5,6 +5,7 @@ use crate::Engine;
 use factory_core::blueprint::Blueprint;
 use factory_core::contracts::{Attempt, Entry, FOUNDRY_LEASE, OrderStatus, Status, TaskDef};
 use factory_core::store::{Find, OrderUpdate, Put};
+use factory_core::tools::ToolRegistry;
 use factory_core::{Error, Result, util};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -748,4 +749,284 @@ fn test_a_lab_task_first_post_marks_its_request_done_without_making_anything_sta
     assert_eq!(val(eng, &oid, "requests", "Q-24")["status"], "done");
     let stale: Vec<String> = events(eng, &oid).into_iter().filter(|e| e.kind == "stale").map(|e| e.message).collect();
     assert_eq!(stale, strs(&["lab-q24 moved. trace-ops reruns on the real numbers."]));
+}
+
+/// The ten prompts of the sealing tests.
+fn seal_prompts() -> Vec<String> {
+    (0..10).map(|i| format!("Prompt number {i:02}: tell me something about chips")).collect()
+}
+
+/// Sets the seal's seed to 7 (Python's monkeypatched secrets.randbelow) and splits the prompts: (open, hidden).
+fn pin_seed(kit: &mut Kit) -> (Vec<Value>, Vec<Value>) {
+    kit.eng.draw = Box::new(|_| 7);
+    let items: Vec<Value> = seal_prompts().iter().map(|p| json!(p)).collect();
+    crate::stash::split(&items, 7, 0.5)
+}
+
+/// Claims the sealing task and posts a sealing answer for `file` in `approach`. `extra` replaces or adds parts.
+fn seal_post(eng: &Engine, oid: &str, approach: Option<&Path>, file: &str, extra: Value) -> Result<()> {
+    let mut ans = json!({"summary": "sealed", "numbers": [], "artifacts": [], "library": [], "requests": [], "tools": [],
+                         "journal": [], "decision_needed": null, "seal": [{"file": file, "hidden_share": 0.5}]});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        ans[key.as_str()] = value.clone();
+    }
+    take(eng, oid, "seal-tests");
+    eng.post(oid, "seal-tests", "loop-01", None, &ans, &IndexMap::new(), approach, false)
+}
+
+/// The names of the files a tests artifact keeps.
+fn kept_names(eng: &Engine, oid: &str, key: &str) -> Vec<String> {
+    let files = val(eng, oid, "tests", key)["files"].as_array().cloned().unwrap_or_default();
+    files.iter().filter_map(|f| f["name"].as_str().map(String::from)).collect()
+}
+
+#[test]
+fn test_sealing_splits_items_keeps_the_open_part_as_an_artifact_and_hides_the_rest() {
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let app = kit.dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let nums: Vec<Value> = (0..10).map(|i| json!(i)).collect();
+    std::fs::write(app.join("items.json"), json_dumps(&Value::Array(nums))).unwrap();
+    seal_post(eng, &oid, Some(&app), "items.json", json!({})).unwrap();
+    let sealed = eng.sealed_items(&oid).unwrap();
+    assert_eq!(sealed.len(), 1);
+    assert_eq!((&sealed[0]["task"], &sealed[0]["name"]), (&json!("seal-tests"), &json!("items")));
+    assert_eq!(sealed[0]["items"].as_array().unwrap().len(), 5);
+    assert_eq!(kept_names(eng, &oid, "seal-tests/artifacts"), strs(&["sealed-open-items.json"]));
+    let hidden = kit.store.latest_with_hidden(&oid, "tests", "seal-tests/sealed/items").unwrap().unwrap();
+    assert!(hidden.hidden);
+    assert_eq!(hidden.value["count"], 10);
+    assert!(!has_entry(eng, &oid, "tests", "seal-tests/sealed/items"));
+    assert_eq!(state(eng, &oid, "seal-tests").result_version, 1);
+    // the open part is the items not hidden: 5 of them, all from the list
+    let d = eng.task_def(&oid, "seal-tests").unwrap();
+    let info = eng.seal_items(&oid, &d, "items.json", Some(&json!(0.5)), Some(&app)).unwrap();
+    // the same split is reused, so nothing moves
+    assert_eq!(hidden.value["seed"], info.seed);
+    assert_eq!(info.items.len(), 5);
+    assert!(info.items.iter().all(|x| (0..10).any(|i| *x == json!(i))));
+}
+
+#[test]
+fn test_a_task_that_seals_items_cannot_post_without_sealing_any() {
+    // No list, or one that cannot be split, fails the try. Nothing is posted, and no copy of the list stays behind.
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let app = kit.dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("items.json"), json_dumps(&json!([1]))).unwrap();
+    let text = refused(seal_post(eng, &oid, Some(&app), "items.json", json!({"artifacts": ["items.json"]})));
+    assert!(text.contains("could not be sealed: items.json must be a JSON list of at least 2 items"), "{text}");
+    let plain = answer(eng, &oid, "seal-tests", json!(1), json!({}));
+    let text = refused(eng.post(&oid, "seal-tests", "loop-01", None, &plain, &IndexMap::new(), Some(&app), false));
+    assert!(text.contains("seals no test items"), "{text}");
+    assert!(eng.sealed_items(&oid).unwrap().is_empty());
+    assert_eq!(state(eng, &oid, "seal-tests").result_version, 0);
+    assert!(files_under(&eng.runs_dir.join(&oid)).is_empty());
+}
+
+#[test]
+fn test_sealing_refuses_the_whole_items_file_as_an_artifact() {
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let app = kit.dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let nums: Vec<Value> = (0..4).map(|i| json!(i)).collect();
+    std::fs::write(app.join("items.json"), json_dumps(&Value::Array(nums))).unwrap();
+    seal_post(eng, &oid, Some(&app), "items.json", json!({"artifacts": ["items.json"]})).unwrap();
+    assert!(said(eng, &oid, "seal-tests listed items.json, which holds sealed items. It was not kept."));
+    assert_eq!(kept_names(eng, &oid, "seal-tests/artifacts"), strs(&["sealed-open-items.json"]));
+}
+
+#[test]
+fn test_a_hidden_item_outside_the_items_file_refuses_the_whole_sealing_post() {
+    // A number, a note or a journal finding that holds a hidden item stops the post before anything is stored.
+    for place in ["number", "note", "journal"] {
+        let mut kit = eng();
+        let (_, hidden) = pin_seed(&mut kit);
+        let eng = &kit.eng;
+        let oid = new_order(eng);
+        let app = kit.dir.path().join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("items.json"), json_dumps(&Value::Array(seal_prompts().iter().map(|p| json!(p)).collect())))
+            .unwrap();
+        let hidden: Vec<&str> = hidden.iter().filter_map(Value::as_str).collect();
+        let extra = match place {
+            "number" => json!({"numbers": [{"name": "count", "value": hidden[0]}]}),
+            "note" => json!({"numbers": [{"name": "count", "value": 10, "note": format!("Seen: {}", hidden[1])}]}),
+            _ => json!({"journal": [{"finding": format!("The prompt {} failed.", hidden[2]), "rerun": null}]}),
+        };
+        let text = refused(seal_post(eng, &oid, Some(&app), "items.json", extra));
+        assert!(text.contains("holds a sealed item outside the items file"), "{place}: {text}");
+        assert!(eng.sealed_items(&oid).unwrap().is_empty(), "{place}");
+        assert_eq!(state(eng, &oid, "seal-tests").result_version, 0, "{place}");
+    }
+}
+
+#[test]
+fn test_an_open_item_and_counts_may_appear_in_a_sealing_answer() {
+    // Only the hidden items are kept from the answer; the open ones, which makers see anyway, may be quoted.
+    let mut kit = eng();
+    let (open, _) = pin_seed(&mut kit);
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let app = kit.dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("items.json"), json_dumps(&Value::Array(seal_prompts().iter().map(|p| json!(p)).collect())))
+        .unwrap();
+    let extra = json!({
+        "summary": format!("Shown to makers: {}", open[0].as_str().unwrap()),
+        "numbers": [{"name": "count", "value": 10, "note": "ten in all"}],
+    });
+    seal_post(eng, &oid, Some(&app), "items.json", extra).unwrap();
+    assert_eq!(state(eng, &oid, "seal-tests").result_version, 1);
+    assert_eq!(eng.sealed_items(&oid).unwrap()[0]["items"].as_array().unwrap().len(), 5);
+}
+
+#[test]
+fn test_no_other_file_of_the_post_may_carry_a_sealed_item_out() {
+    // A copy under another name, and a report that quotes a hidden prompt, are both refused and deleted.
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let app = kit.dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let items: Vec<Value> = (0..10)
+        .map(|i| json!(format!("Prompt number {i:02}: tell me \u{201c}something\u{201d} about chips")))
+        .collect();
+    std::fs::write(app.join("items.json"), json_dumps(&Value::Array(items.clone()))).unwrap();
+    std::fs::copy(app.join("items.json"), app.join("copy.json")).unwrap();
+    let all: Vec<String> = items.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    std::fs::write(app.join("report.md"), format!("All prompts:\n{}", all.join("\n"))).unwrap();
+    std::fs::write(app.join("notes.md"), "Ten prompts, none quoted here.").unwrap();
+    let extra = json!({"artifacts": ["copy.json", "report.md", "notes.md"]});
+    seal_post(eng, &oid, Some(&app), "items.json", extra).unwrap();
+    let mut names = kept_names(eng, &oid, "seal-tests/artifacts");
+    names.sort();
+    assert_eq!(names, strs(&["notes.md", "sealed-open-items.json"]));
+    let kept = files_under(&eng.runs_dir.join(&oid).join("pages"));
+    let hidden: Vec<String> = eng.sealed_items(&oid).unwrap()[0]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    for path in &kept {
+        let text = std::fs::read_to_string(path).unwrap();
+        for h in &hidden {
+            let escaped = json_dumps(&json!(h));
+            let inner = &escaped[1..escaped.len() - 1];
+            assert!(!text.contains(h.as_str()) && !text.contains(inner), "{}", path.display());
+        }
+    }
+}
+
+/// A maker's offer of one tool: its file is outputs/fit_tail.py in the folder the test gives.
+fn tail_tool(name: &str) -> Value {
+    json!({"tools": [{"name": name, "description": "Fits a tail.", "file": "outputs/fit_tail.py"}]})
+}
+
+#[test]
+fn test_a_lab_task_adds_the_tool_it_was_asked_for_and_the_asker_gets_it() {
+    // DESIGN §7.2: the blueprint's Tools page grows by requests, and nobody else can take the name or overwrite it.
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let folder = kit.dir.path().join("work");
+    std::fs::create_dir_all(folder.join("outputs")).unwrap();
+    let script = folder.join("outputs/fit_tail.py");
+    std::fs::write(&script, "print('v1')\n").unwrap();
+    eng.open_request(&oid, "trace-ops", "tool", "Need a tail fitter", "Fits the tail of a histogram.", None).unwrap();
+    take(eng, &oid, "lab-q24");
+    try_post(eng, &oid, "lab-q24", "loop-01", json!(1), tail_tool("fit-tail"), Some(&folder)).unwrap();
+    let page = entry(eng, &oid, "tools", "fit-tail");
+    assert_eq!(page.author, "lab-q24");
+    assert!(page.value["ruler"] == false);
+    assert_eq!(page.value["builders"], json!(["lab-q24"]));
+    assert_eq!(page.value["status"], "ready");
+    let defs = eng.task_defs(&oid).unwrap();
+    assert!(defs["lab-q24"].tools.iter().any(|t| t == "fit-tail"));
+    let mut trace_tools = kit.blueprint.tasks["trace-ops"].tools.clone();
+    trace_tools.push("fit-tail".into());
+    assert_eq!(defs["trace-ops"].tools, trace_tools);
+    assert!(!defs["profile-ranges"].tools.iter().any(|t| t == "fit-tail"));
+    let dest = kit.dir.path().join("tools");
+    let mat = ToolRegistry::new(&kit.blueprint, None, &eng.runs_dir)
+        .materialize(&oid, &kit.store, &dest, &defs["trace-ops"].tools)
+        .unwrap();
+    let file = mat.index["fit-tail"]["file"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(dest.join(file)).unwrap(), "print('v1')\n");
+    assert!(mat.index["fit-tail"]["ruler"] == false);
+    assert_eq!(mat.index["fit-tail"]["description"], "Fits a tail.");
+
+    // its own tool: the lab task may change it later
+    std::fs::write(&script, "print('v2')\n").unwrap();
+    eng.apply_council(&oid, "trace-ops", &json!({"choice": "more budget", "reopen": ["lab-q24"]})).unwrap();
+    take(eng, &oid, "lab-q24");
+    try_post(eng, &oid, "lab-q24", "loop-01", json!(2), tail_tool("fit-tail"), Some(&folder)).unwrap();
+    assert_eq!(entry(eng, &oid, "tools", "fit-tail").version, 2);
+
+    eng.open_request(&oid, "set-targets", "tool", "Need another fitter", "The same name again.", None).unwrap();
+    take(eng, &oid, "lab-q25");
+    try_post(eng, &oid, "lab-q25", "loop-01", json!(1), tail_tool("fit-tail"), Some(&folder)).unwrap();
+    assert!(said(eng, &oid, "lab-q25 may not add fit-tail: lab-q24 made a tool with that name."));
+    for name in ["sim-vs-spice", "../up", "search-papers"] {
+        eng.apply_council(&oid, "trace-ops", &json!({"choice": "more budget", "reopen": ["lab-q25"]})).unwrap();
+        take(eng, &oid, "lab-q25");
+        try_post(eng, &oid, "lab-q25", "loop-01", json!(1), tail_tool(name), Some(&folder)).unwrap();
+    }
+    assert!(said(eng, &oid, "lab-q25 tried to change the ruler sim-vs-spice. Rulers change only by council vote."));
+    assert!(said(eng, &oid, "lab-q25 may not change ../up."));
+    assert_eq!(entry(eng, &oid, "tools", "fit-tail").version, 2);
+    assert!(eng.task_defs(&oid).unwrap()["lab-q25"].tools.is_empty());
+}
+
+#[test]
+fn test_only_a_task_that_was_asked_for_a_tool_adds_one() {
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    let folder = kit.dir.path().join("work");
+    std::fs::create_dir_all(folder.join("outputs")).unwrap();
+    std::fs::write(folder.join("outputs/x.py"), "print('x')\n").unwrap();
+    let offer = json!({"tools": [{"name": "fit-tail", "description": "", "file": "outputs/x.py"}]});
+    eng.open_request(&oid, "trace-ops", "answer", "Need a value", "What is it?", None).unwrap();
+    for tid in ["trace-ops", "lab-q24"] {
+        take(eng, &oid, tid);
+        try_post(eng, &oid, tid, "loop-01", json!(1), offer.clone(), Some(&folder)).unwrap();
+        assert!(said(eng, &oid, &format!("{tid} may not change fit-tail.")));
+    }
+    assert!(!has_entry(eng, &oid, "tools", "fit-tail"));
+}
+
+#[test]
+fn test_a_block_lab_may_change_its_maker_tool_like_the_blueprints_lab_tasks() {
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    eng.open_request(&oid, "set-targets", "block", "Need a block", "A block.", None).unwrap();
+    eng.open_request(&oid, "set-targets", "answer", "Need an answer", "An answer.", None).unwrap();
+    let defs = eng.task_defs(&oid).unwrap();
+    let lab_kv = &kit.blueprint.tasks["lab-kv"];
+    assert_eq!(defs["lab-q24"].writes, strs(&["library", "journal", "tools"]));
+    assert_eq!(defs["lab-q24"].writes, lab_kv.writes);
+    assert_eq!(defs["lab-q24"].tools, lab_kv.tools);
+    assert_eq!(defs["lab-q25"].writes, strs(&["library", "journal"]));
+}
+
+#[test]
+fn test_the_blueprints_lab_tasks_answer_their_requests_too() {
+    let kit = eng();
+    let eng = &kit.eng;
+    let oid = new_order(eng);
+    drive_until(eng, &oid, &["sign-access"], &["lab-kv"]);
+    assert_eq!(val(eng, &oid, "requests", "Q-22")["status"], "planned");
+    for q in ["Q-16", "Q-18", "Q-19", "Q-21"] {
+        assert_eq!(val(eng, &oid, "requests", q)["status"], "done", "{q}");
+    }
+    assert!(val(eng, &oid, "requests", "Q-18")["tasks"].as_array().is_some_and(|t| !t.is_empty()));
 }
