@@ -166,7 +166,7 @@ impl Engine {
 
     /// Writes numbers, summary, artifacts, library, requests, tools and journal. True if a changing entry moved.
     /// The summary, the notes and the rung gaps are stored but never count as a move (DESIGN 5.5 C and G).
-    fn write_answer(&self, order_id: &str, d: &TaskDef, answer: &Value, attempt_id: Option<i64>, prov: &[Value],
+    pub(crate) fn write_answer(&self, order_id: &str, d: &TaskDef, answer: &Value, attempt_id: Option<i64>, prov: &[Value],
                     stash: &Stash) -> Result<bool> {
         let tid = d.id.as_str();
         let p = Posting {
