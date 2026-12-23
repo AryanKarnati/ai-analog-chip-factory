@@ -166,7 +166,7 @@ impl Engine {
 
     /// Writes numbers, summary, artifacts, library, requests, tools and journal. True if a changing entry moved.
     /// The summary, the notes and the rung gaps are stored but never count as a move (DESIGN 5.5 C and G).
-    fn write_answer(&self, order_id: &str, d: &TaskDef, answer: &Value, attempt_id: Option<i64>, prov: &[Value],
+    pub(crate) fn write_answer(&self, order_id: &str, d: &TaskDef, answer: &Value, attempt_id: Option<i64>, prov: &[Value],
                     stash: &Stash) -> Result<bool> {
         let tid = d.id.as_str();
         let p = Posting {
@@ -464,7 +464,7 @@ impl Engine {
 
     /// A number that measures an estimate again, outside the band its task assumed, reopens that task. At most
     /// BAND_CHECK_LIMIT times per estimate and order; after that only a finding goes to the journal (DESIGN 5.5 band).
-    fn band_check(&self, order_id: &str, tid: &str, est: &str, value: &Value, unit: Option<&str>) -> Result<()> {
+    pub(crate) fn band_check(&self, order_id: &str, tid: &str, est: &str, value: &Value, unit: Option<&str>) -> Result<()> {
         let Some((est_task, est_name)) = est.split_once('/') else { return Ok(()) };
         if est_task == tid || est_name.is_empty() || !is_num(value) || !self.graph(order_id)?.tasks.contains_key(est_task) {
             return Ok(());
@@ -557,7 +557,7 @@ impl Engine {
     }
 
     /// A request of the blueprint is done once every task it names has posted (DESIGN 4.8). One that names no task is left.
-    fn finish_planned(&self, order_id: &str) -> Result<()> {
+    pub(crate) fn finish_planned(&self, order_id: &str) -> Result<()> {
         let graph = self.graph(order_id)?;
         let states = self.states(order_id)?;
         for e in self.store.entries(order_id, "requests", Find::default())? {
@@ -646,7 +646,7 @@ fn rung_index(rung: &str) -> Option<usize> {
 }
 
 /// The rung a number is kept at (DESIGN 5.5 Library): its own rung or a lower one, and ref only for a ref task.
-fn rung_for(d: &TaskDef, claimed: Option<&str>) -> Option<String> {
+pub(crate) fn rung_for(d: &TaskDef, claimed: Option<&str>) -> Option<String> {
     let Some(own) = d.rung.as_deref() else { return claimed.map(String::from) };
     let Some(claimed) = claimed else { return Some(own.to_string()) };
     let allowed: &[&str] = if own == "ref" {

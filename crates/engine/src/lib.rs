@@ -25,6 +25,8 @@ mod testkit;
 #[cfg(test)]
 mod tests1;
 #[cfg(test)]
+mod tests2;
+#[cfg(test)]
 mod tests3;
 
 pub use crate::core::{byte_forms, holds_sealed, sealed_texts};
@@ -108,3 +110,6 @@ impl Engine {
         self.settings.lock().clone()
     }
 }
+
+#[cfg(test)]
+mod tests4;
