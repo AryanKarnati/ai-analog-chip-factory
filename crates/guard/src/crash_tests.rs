@@ -1,6 +1,7 @@
 use super::*;
 use crate::Place;
 use factory_core::Error;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -191,4 +192,21 @@ fn test_process_ended_without_drop_is_cut_off() {
         LastEnd::CutOff { last_seen } => assert!(last_seen > 0.0),
         LastEnd::Clean | LastEnd::NoNote => panic!("the child never said it stopped"),
     }
+}
+
+#[test]
+fn test_a_folder_that_cannot_be_written_is_named_in_the_error() {
+    // SAFETY: geteuid only reads the process's user id.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // as root every folder can be written: nothing to check
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("runs");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = RunLock::take(&folder, "http://127.0.0.1:1", &Place::Watch).err();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = refused.map(|e| e.to_string()).unwrap_or_default();
+    assert!(text.starts_with(&format!("The factory can't write in {}: ", folder.display())), "{text}");
+    assert!(text.ends_with('.'), "{text}");
 }

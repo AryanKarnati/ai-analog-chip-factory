@@ -43,7 +43,7 @@ impl RunLock {
     /// Error::Invalid when another factory works in this folder: the text says where its website is. When the note of an
     /// earlier factory says it was cut off, what that factory left running is stopped first, while the lock is held.
     pub fn take(runs_dir: &Path, address: &str, place: &Place) -> Result<(RunLock, LastEnd)> {
-        fs::create_dir_all(runs_dir).map_err(io_error)?;
+        fs::create_dir_all(runs_dir).map_err(|e| folder_error(runs_dir, e))?;
         let path = runs_dir.join(LOCK_FILE);
         let had_note = fs::metadata(&path).is_ok();
         let file = OpenOptions::new()
@@ -52,7 +52,7 @@ impl RunLock {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(io_error)?;
+            .map_err(|e| folder_error(runs_dir, e))?;
         if !lock_exclusive(&file) {
             return Err(Error::invalid(busy_text(&path)));
         }
@@ -114,6 +114,11 @@ impl Drop for RunLock {
 
 fn io_error(err: std::io::Error) -> Error {
     Error::other(err.to_string())
+}
+
+/// The runs folder cannot be written: the sentence names it, so a person knows where to look.
+fn folder_error(folder: &Path, err: std::io::Error) -> Error {
+    Error::other(format!("The factory can't write in {}: {err}.", folder.display()))
 }
 
 /// Tries to lock the file without waiting. False when another process holds it.
