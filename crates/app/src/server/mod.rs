@@ -9,6 +9,7 @@ mod orders;
 mod pages;
 mod settings;
 mod tasks;
+mod transcripts;
 
 #[cfg(test)]
 pub(crate) mod testkit;
