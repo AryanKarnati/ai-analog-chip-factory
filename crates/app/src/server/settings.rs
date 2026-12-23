@@ -1,6 +1,6 @@
 //! The settings, this computer's health, the memory and the blueprint.
 
-use super::{App, Body, Refusal, Reply, answer};
+use super::{App, PlainBody, Refusal, Reply, answer};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::routing::{get, post};
@@ -64,7 +64,7 @@ async fn get_settings(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
     answer(app, |app| Ok(settings_view(&app.factory.engine.settings()))).await
 }
 
-async fn put_settings(State(app): State<Arc<App>>, Body(body): Body<false>) -> Reply<Json<Value>> {
+async fn put_settings(State(app): State<Arc<App>>, PlainBody(body): PlainBody) -> Reply<Json<Value>> {
     answer(app, move |app| {
         let new = merged_settings(&app.factory.engine.settings(), &body)?;
         app.factory.engine.update_settings(&new)?;

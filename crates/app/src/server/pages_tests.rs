@@ -9,23 +9,27 @@ use std::net::TcpStream;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-/// What Python 3.12's `mimetypes.guess_type` answers for each name (None is text, as Starlette sends it), recorded on the
-/// machine that runs these tests. The charset is added to the text types, as Starlette does.
+/// What Python 3.12's `mimetypes.guess_type` answers for each name, recorded on the machine that runs these tests. A name it
+/// does not know is `application/octet-stream` here (a binary GDS is saved, not shown). The charset is added to the text
+/// types, as Starlette does.
 const RECORDED: &[(&str, &str)] = &[
     ("a.txt", "text/plain"), ("a.log", "text/plain"), ("a.md", "text/markdown"), ("a.csv", "text/csv"),
     ("a.tsv", "text/tab-separated-values"), ("a.json", "application/json"), ("a.yaml", "application/yaml"),
     ("a.py", "text/x-python"), ("a.c", "text/x-csrc"), ("a.h", "text/x-chdr"), ("a.v", "text/plain"),
     ("a.sp", "text/plain"), ("a.cir", "text/plain"), ("a.spice", "text/plain"), ("a.lib", "text/plain"),
     ("a.svg", "image/svg+xml"), ("a.png", "image/png"), ("a.jpg", "image/jpeg"), ("a.jpeg", "image/jpeg"),
-    ("a.gif", "image/gif"), ("a.webp", "image/webp"), ("a.pdf", "application/pdf"), ("a.gds", "text/plain"),
+    ("a.gif", "image/gif"), ("a.webp", "image/webp"), ("a.pdf", "application/pdf"), ("a.gds", "application/octet-stream"),
     ("a.oas", "application/vnd.fujitsu.oasys"), ("a.lef", "text/plain"), ("a.def", "text/plain"),
-    ("a.gz", "text/plain"), ("a.zip", "application/zip"), ("a.tar", "application/x-tar"), ("a.npz", "text/plain"),
-    ("a.npy", "text/plain"), ("a.pt", "application/vnd.snesdev-page-table"), ("a.bin", "application/octet-stream"),
+    ("a.gz", "application/octet-stream"),
+    ("a.zip", "application/zip"), ("a.tar", "application/x-tar"), ("a.npz", "application/octet-stream"),
+    ("a.npy", "application/octet-stream"), ("a.pt", "application/vnd.snesdev-page-table"), ("a.bin", "application/octet-stream"),
     ("a.html", "text/html"), ("a.htm", "text/html"), ("a.xhtml", "application/xhtml+xml"), ("a.xml", "application/xml"),
     ("a.js", "text/javascript"), ("a.mjs", "text/javascript"), ("a.css", "text/css"), ("a.wasm", "application/wasm"),
     ("a.mp4", "video/mp4"), ("a.woff2", "font/woff2"), ("a.ico", "image/vnd.microsoft.icon"),
-    ("README", "text/plain"), ("a.tar.gz", "application/x-tar"), ("a.html.gz", "text/html"), ("A.HTML", "text/html"),
-    ("A.GDS", "text/plain"),
+    ("README", "application/octet-stream"), ("a.tar.gz", "application/x-tar"), ("a.html.gz", "text/html"),
+    ("A.HTML", "text/html"),
+    ("A.GDS", "application/octet-stream"), ("a.sh", "text/x-sh"), ("a.tex", "text/x-tex"),
+    ("a.rst", "text/prs.fallenstein.rst"), ("a.jsonld", "application/ld+json"),
 ];
 
 #[test]
@@ -226,9 +230,9 @@ fn test_file_answers_carry_the_content_type_and_the_download_name() {
     assert_eq!(type_of(&write("a.json"), None), "application/json");
     assert_eq!(type_of(&write("a.svg"), None), "image/svg+xml");
     assert_eq!(type_of(&write("a.zip"), None), "application/zip");
-    assert_eq!(type_of(&write("chip.gds"), None), "text/plain; charset=utf-8");
+    assert_eq!(type_of(&write("chip.gds"), None), "application/octet-stream");
     assert_eq!(type_of(&write("run.log"), None), "text/plain; charset=utf-8");
-    assert_eq!(type_of(&write("README"), None), "text/plain; charset=utf-8");
+    assert_eq!(type_of(&write("README"), None), "application/octet-stream");
 
     let plain = file_answer(&write("report.txt"), Some("report.txt")).unwrap();
     assert_eq!(plain.headers()["content-disposition"], "attachment; filename=\"report.txt\"");

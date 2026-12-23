@@ -2,7 +2,7 @@
 
 use super::pages::file_answer;
 use super::settings::{merged_settings, settings_view, with_note};
-use super::{App, Body, Refusal, Reply, answer, work};
+use super::{App, PlainBody, Refusal, Reply, answer, work};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Path, Query, State};
@@ -13,11 +13,16 @@ use factory_core::presets::{order_form, settings_preset};
 use factory_core::{Error, py};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use chrono::{DateTime, Datelike, Local, Timelike};
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 const NO_BUNDLE: &str = "There is no bundle yet. It is made after the tapeout signature.";
+/// A file this big or bigger is written in the zip64 format (the zip's own limit is 4 GB).
+const ZIP64_FROM: u64 = 4 << 30;
 const ORDER_SETTINGS_NOTE: &str = "These settings apply to this order from its next runs on. Its caps change now.";
 
 /// GET and POST /api/orders; GET /api/orders/{oid}; PUT …/form, …/settings; POST …/retry, …/start, …/resume, …/pause;
@@ -54,7 +59,7 @@ async fn list_orders(State(app): State<Arc<App>>) -> Reply<Json<Value>> {
     .await
 }
 
-async fn create_order(State(app): State<Arc<App>>, Body(body): Body<false>) -> Reply<Json<Value>> {
+async fn create_order(State(app): State<Arc<App>>, PlainBody(body): PlainBody) -> Reply<Json<Value>> {
     answer(app, move |app| {
         let form = order_form(&Value::Object(body)).map_err(bad_request)?;
         let id = app.factory.engine.place_order(&form).map_err(bad_request)?;
@@ -67,7 +72,7 @@ async fn get_order(State(app): State<Arc<App>>, Path(oid): Path<String>) -> Repl
     answer(app, move |app| order_view(app, &oid)).await
 }
 
-async fn change_form(State(app): State<Arc<App>>, Path(oid): Path<String>, Body(body): Body<false>) -> Reply<Json<Value>> {
+async fn change_form(State(app): State<Arc<App>>, Path(oid): Path<String>, PlainBody(body): PlainBody) -> Reply<Json<Value>> {
     answer(app, move |app| {
         app.need_order(&oid)?;
         let form = order_form(&Value::Object(body)).map_err(bad_request)?;
@@ -77,7 +82,11 @@ async fn change_form(State(app): State<Arc<App>>, Path(oid): Path<String>, Body(
     .await
 }
 
-async fn put_order_settings(State(app): State<Arc<App>>, Path(oid): Path<String>, Body(body): Body<false>) -> Reply<Json<Value>> {
+async fn put_order_settings(
+    State(app): State<Arc<App>>,
+    Path(oid): Path<String>,
+    PlainBody(body): PlainBody,
+) -> Reply<Json<Value>> {
     answer(app, move |app| {
         app.need_order(&oid)?;
         let current = app.factory.engine.order_settings(&oid)?;
@@ -282,22 +291,49 @@ fn is_real_dir(path: &FsPath) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
-/// Zips every regular file under `folder`. Symlinks, inside or pointing out, are left out.
+/// Zips every regular file under `folder`. Symlinks, inside or pointing out, are left out. Each file keeps its time and its
+/// permission bits, as Python's zipfile writes them.
 fn zip_folder(folder: &FsPath, dest: &FsPath) -> io::Result<()> {
     let mut files = Vec::new();
     collect_files(folder, folder, &mut files)?;
     let mut zip = zip::ZipWriter::new(std::fs::File::create(dest)?);
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for (name, path) in files {
-        zip.start_file(name, options).map_err(io::Error::other)?;
+    for (name, path, meta) in files {
+        zip.start_file(name, file_options(&meta)).map_err(io::Error::other)?;
         io::copy(&mut std::fs::File::open(path)?, &mut zip)?;
     }
     zip.finish().map_err(io::Error::other)?;
     Ok(())
 }
 
-/// The regular files under `dir`, with their names inside the zip (always "/"-separated).
-fn collect_files(root: &FsPath, dir: &FsPath, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+/// The options of one file in the zip: deflated, with its local time and permission bits. Only a file of 4 GB or more is
+/// written in the zip64 format.
+fn file_options(meta: &std::fs::Metadata) -> zip::write::SimpleFileOptions {
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(meta.len() >= ZIP64_FROM)
+        .unix_permissions(meta.permissions().mode());
+    if let Some(time) = meta.modified().ok().and_then(dos_time) {
+        options = options.last_modified_time(time);
+    }
+    options
+}
+
+/// A time as the zip stores it: local time, to the second. None when the zip cannot hold it (it holds 1980 to 2107).
+fn dos_time(time: SystemTime) -> Option<zip::DateTime> {
+    let local: DateTime<Local> = time.into();
+    zip::DateTime::from_date_and_time(
+        u16::try_from(local.year()).ok()?,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    )
+    .ok()
+}
+
+/// The regular files under `dir`, with their names inside the zip (always "/"-separated) and their metadata.
+fn collect_files(root: &FsPath, dir: &FsPath, out: &mut Vec<(String, PathBuf, std::fs::Metadata)>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let meta = std::fs::symlink_metadata(&path)?;
@@ -306,7 +342,7 @@ fn collect_files(root: &FsPath, dir: &FsPath, out: &mut Vec<(String, PathBuf)>) 
         } else if meta.is_file() {
             if let Ok(rel) = path.strip_prefix(root) {
                 let name = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>();
-                out.push((name.join("/"), path));
+                out.push((name.join("/"), path, meta));
             }
         }
     }

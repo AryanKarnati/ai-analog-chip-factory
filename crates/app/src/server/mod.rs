@@ -17,7 +17,7 @@ pub(crate) mod testkit;
 use crate::factory::Factory;
 use crate::loops::{LoopPool, SUPERVISE, Supervisor};
 use axum::body::Bytes;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{DefaultBodyLimit, FromRequest, Request};
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
@@ -35,6 +35,8 @@ use tokio::signal::unix::{SignalKind, signal};
 const STOP_WITHIN: Duration = Duration::from_secs(10);
 /// How long requests that are being answered may take when the factory stops.
 const FINISH_WITHIN: Duration = Duration::from_secs(3);
+/// The most bytes a request may hold. A larger one is refused with 413.
+const BODY_LIMIT: usize = 32 << 20;
 
 pub struct App {
     pub factory: Factory,
@@ -82,6 +84,7 @@ impl App {
             .fallback(|| async { Refusal::new(404, "There is nothing at this address.") })
             .method_not_allowed_fallback(|| async { Refusal::new(405, "Method Not Allowed") })
             .layer(middleware::from_fn_with_state(self.clone(), gate::guard))
+            .layer(DefaultBodyLimit::max(BODY_LIMIT))
             .with_state(self.clone())
     }
 
@@ -208,21 +211,82 @@ fn media_type(value: &axum::http::HeaderValue) -> String {
 /// The JSON object a request holds. An empty request counts as `{}` for `Body<true>`, and is refused for `Body<false>`.
 pub(crate) struct Body<const MAY_BE_EMPTY: bool>(pub Map<String, Value>);
 
+/// A JSON object whose numbers are plain: NaN, Infinity and a number too big for a float are refused. (`py::loads` reads them
+/// as null, which would be stored.)
+pub(crate) struct PlainBody(pub Map<String, Value>);
+
 impl<S: Send + Sync, const MAY_BE_EMPTY: bool> FromRequest<S> for Body<MAY_BE_EMPTY> {
     type Rejection = Refusal;
     async fn from_request(request: Request, state: &S) -> Result<Self, Refusal> {
-        let not_json = request.headers().get(CONTENT_TYPE).is_some_and(|v| media_type(v) != "application/json");
-        let bytes = Bytes::from_request(request, state).await.map_err(|e| Refusal::new(e.status().as_u16(), e.body_text()))?;
-        let has_body = !bytes.iter().all(u8::is_ascii_whitespace);
-        if has_body && not_json {
-            // a second fence against other websites: a form posted from elsewhere is never JSON
-            return Err(Refusal::new(415, "Send JSON (Content-Type: application/json)."));
-        }
-        match py::loads(&String::from_utf8_lossy(&bytes)) {
-            Ok(Value::Object(map)) => Ok(Body(map)),
-            Ok(Value::Null) if MAY_BE_EMPTY => Ok(Body(Map::new())),
-            Err(_) if MAY_BE_EMPTY && bytes.iter().all(u8::is_ascii_whitespace) => Ok(Body(Map::new())),
-            _ => Err(Refusal::new(422, "The request must hold one JSON object.")),
-        }
+        read_object(request, state, MAY_BE_EMPTY, false).await.map(Body)
     }
+}
+
+impl<S: Send + Sync> FromRequest<S> for PlainBody {
+    type Rejection = Refusal;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Refusal> {
+        read_object(request, state, false, true).await.map(PlainBody)
+    }
+}
+
+async fn read_object<S: Send + Sync>(
+    request: Request,
+    state: &S,
+    may_be_empty: bool,
+    plain: bool,
+) -> Result<Map<String, Value>, Refusal> {
+    let not_json = request.headers().get(CONTENT_TYPE).is_some_and(|v| media_type(v) != "application/json");
+    let bytes = Bytes::from_request(request, state).await.map_err(|e| match e.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => Refusal::new(413, "The request is larger than 32 MB."),
+        status => Refusal::new(status.as_u16(), e.body_text()),
+    })?;
+    let has_body = !bytes.iter().all(u8::is_ascii_whitespace);
+    if has_body && not_json {
+        // a second fence against other websites: a form posted from elsewhere is never JSON
+        return Err(Refusal::new(415, "Send JSON (Content-Type: application/json)."));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match py::loads(&text) {
+        Ok(Value::Object(_)) if plain && holds_non_number(&text) => {
+            Err(Refusal::new(400, "A number in the request is NaN or Infinity, which is not allowed."))
+        }
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(Value::Null) if may_be_empty => Ok(Map::new()),
+        Err(_) if may_be_empty && bytes.iter().all(u8::is_ascii_whitespace) => Ok(Map::new()),
+        _ => Err(Refusal::new(422, "The request must hold one JSON object.")),
+    }
+}
+
+/// True when a JSON text holds NaN, Infinity or -Infinity outside a string, or a number too big for a float.
+fn holds_non_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_text = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_text {
+            match b {
+                b'\\' => i += 1,
+                b'"' => in_text = false,
+                _ => {}
+            }
+        } else if b == b'"' {
+            in_text = true;
+        } else if ["NaN", "Infinity", "-Infinity"].iter().any(|word| bytes[i..].starts_with(word.as_bytes())) {
+            return true;
+        } else if b == b'-' || b.is_ascii_digit() {
+            let rest = &bytes[i..];
+            let len = rest
+                .iter()
+                .position(|c| !matches!(c, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+                .unwrap_or(rest.len());
+            if text.get(i..i + len).and_then(|number| number.parse::<f64>().ok()).is_some_and(f64::is_infinite) {
+                return true;
+            }
+            i += len;
+            continue;
+        }
+        i += 1;
+    }
+    false
 }
