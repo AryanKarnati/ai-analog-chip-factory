@@ -85,6 +85,11 @@ body { background: var(--paper); color: var(--ink); font: 14px/1.45 var(--f-ui);
 .d-loops { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 13px; }
 .d-loops li { display: grid; grid-template-columns: 86px minmax(0, 1fr) 90px; gap: 10px; align-items: center; min-width: 0; }
 .d-loops li.d-loop-run { display: block; }
+/* the memory card: a program's name on the left, what it uses on the right */
+#ov-memory { display: grid; gap: 8px; }
+#ov-memory > p { margin: 0; }
+.d-mem { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+.d-mem li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 14px; min-width: 0; }
 .d-loop-id { font: 500 12px var(--f-mono); color: var(--ink2); }
 .d-loop-task { min-width: 0; overflow-wrap: anywhere; }
 .d-loop-task button { font: 600 12.5px var(--f-mono); background: none; border: 0; padding: 0; color: var(--ink); cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }

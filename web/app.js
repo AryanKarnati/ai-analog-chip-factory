@@ -571,6 +571,8 @@
 
   /* ---------- memory (GET /api/memory) ---------- */
   const gb = x => Number(x || 0).toFixed(1);
+  // What a running program uses is never nothing, so "0.0" would look wrong.
+  const gbUsed = x => (gb(x) === '0.0' ? 'under 0.1' : gb(x));
   // A task's name when the label is a task id; any other label (a loop, a test) is shown as it is.
   function taskLabel(label) {
     const t = ST.spec ? (ST.spec.tasks || []).find(x => x.id === label) : null;
@@ -581,18 +583,19 @@
     if (!m || m.mode === 'off' || !live) return '';
     const parts = [];
     const share = m.total_gb > 0 ? Math.min(100, Math.round(100 * m.used_gb / m.total_gb)) : 0;
-    parts.push(`<p>${esc(`Agents use ${gb(m.used_gb)} of ${gb(m.total_gb)} GB. Each agent may use up to ${gb(m.per_agent_gb)} GB.`)}</p>
+    parts.push(`<p>${esc(`Agents use ${(m.running || []).length ? gbUsed(m.used_gb) : gb(m.used_gb)} of ${gb(m.total_gb)} GB. Each agent may use up to ${gb(m.per_agent_gb)} GB.`)}</p>
         <div class="d-bar" role="img" aria-label="${share}% of the memory for agents in use"><i style="width:${share}%"></i></div>`);
     if (m.mode === 'watching') {
       parts.push('<p class="d-muted">This computer cannot limit a program\'s memory by itself, so the factory watches the programs and stops one that takes too much.</p>');
     }
     const running = m.running || [];
     parts.push(running.length
-      ? `<ul class="d-loops">${running.map(r => `<li><span class="d-loop-id">${esc(taskLabel(r.label))}</span>
-          <span class="d-muted">${esc(`${gb(r.used_gb)} GB now, ${gb(r.peak_gb)} GB at most so far`)}</span></li>`).join('')}</ul>`
+      ? `<ul class="d-mem">${running.map(r => `<li><span>${esc(taskLabel(r.label))}</span>
+          <span class="d-muted">${esc(`${gbUsed(r.used_gb)} GB now, ${gbUsed(r.peak_gb)} GB at most so far`)}</span></li>`).join('')}</ul>`
       : '<p class="d-empty">No agent is running.</p>');
     if ((m.waiting || []).length) {
-      parts.push(`<p>${esc(`Waiting for free memory: ${m.waiting.map(taskLabel).join(', ')}. They start by themselves.`)}</p>`);
+      const names = [...new Set(m.waiting.map(taskLabel))];   // the seats of one council wait under one name
+      parts.push(`<p>${esc(`Waiting for free memory: ${names.join(', ')}. ${names.length === 1 ? 'It starts by itself.' : 'They start by themselves.'}`)}</p>`);
     }
     const n = m.stopped || 0;
     if (n > 0) {

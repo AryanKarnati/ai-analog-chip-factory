@@ -519,10 +519,18 @@ fn test_the_memory_card_says_what_the_agents_use_and_what_waits() {
     let text = words(&page_str("memoryHTML(ST.memory, true)", memory_state(m.clone())));
     assert!(text.contains("Agents use 1.2 of 6.1 GB. Each agent may use up to 3.0 GB."), "{text}");
     assert!(text.contains("Trace operations 1.1 GB now, 2.0 GB at most so far"), "{text}");
-    assert!(text.contains("Waiting for free memory: Survey. They start by themselves."), "{text}");
+    assert!(text.contains("Waiting for free memory: Survey. It starts by itself."), "{text}");
     assert!(!text.contains("No agent is running") && !text.contains("stopped"), "{text}");
     let html = page_str("memoryHTML(ST.memory, true)", memory_state(m));
     assert!(html.contains(r#"style="width:20%""#), "the bar: 1.2 of 6.1 GB is about 20%");
+    // The seats of one council wait under one name, and a program that uses little does not read as nothing.
+    let small = json!([{"label": "trace-ops", "kind": "test", "used_gb": 0.0, "peak_gb": 0.0, "since": 1797986852.3}]);
+    let mut m = limits(small, json!(["survey-prior", "survey-prior", "trace-ops", "survey-prior"]), 0, Value::Null);
+    m["used_gb"] = json!(0.0);
+    let text = words(&page_str("memoryHTML(ST.memory, true)", memory_state(m)));
+    assert!(text.contains("Agents use under 0.1 of 6.1 GB."), "{text}");
+    assert!(text.contains("Trace operations under 0.1 GB now, under 0.1 GB at most so far"), "{text}");
+    assert!(text.contains("Waiting for free memory: Survey, Trace operations. They start by themselves."), "{text}");
     // The same card with nothing in it, and with a program stopped for memory.
     let idle = limits(json!([]), json!([]), 0, Value::Null);
     assert!(words(&page_str("memoryHTML(ST.memory, true)", memory_state(idle))).contains("No agent is running."));
