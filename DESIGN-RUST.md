@@ -1,0 +1,133 @@
+# The factory in Rust
+
+The factory was first written in Python. This is the same factory in Rust: the same work graph, the same rules, the same
+website and the same database. `DESIGN.md` still says what the factory does and why. This file says what is different:
+how the program is put together, and how it keeps a small computer alive while agents work.
+
+## 1. Why
+
+On 2026-12-22 a live order stopped the computer's Linux part twice. The second time, one Python program that an agent had
+written took 7 GB of the 7.6 GB there are. Linux stopped that program, and then systemd closed *everything* that had been
+started from the same terminal: the website, the other agents, the terminal itself. That is systemd's rule for the group
+all terminal programs share (`init.scope` has `OOMPolicy=stop`).
+
+Rust alone does not fix that, because the memory was not the factory's own. What fixes it is the guard (section 3). Rust
+makes the factory itself small (megabytes instead of hundreds), and makes the guard possible to write well.
+
+## 2. How it is put together
+
+| Crate | What is in it |
+|---|---|
+| `crates/core` | the shared types, the database, the blueprint and its graph, the tool registry, presets, helpers |
+| `crates/guard` | the guard: a place of its own, a limit per job, the queue, the watch, the crash note |
+| `crates/agents` | this computer (`machine`), the backends, the prompts, the council, the foundry, the test runner |
+| `crates/engine` | the work graph engine: statuses, leases, posts, staleness, signatures, requests |
+| `crates/app` | the task loop, the loops, the web server, the command line: the program `factory` |
+| `assets/` | Python files that agents and tests run: `made.py`, `check_text.py`, the built-in tools, the launchers |
+| `web/` | the website |
+
+Small crates on purpose: each is compiled on its own, so building needs less memory at once.
+
+The database is the one the Python factory made. JSON is written exactly as Python wrote it (`core::py`), because the
+store compares values as text: a number that is written another way would look like a new number and make finished tasks
+run again. Random draws that anyone may repeat follow Python's `random` (`core::pyrandom`).
+
+One lock: the engine uses the store's lock as its own, so the two can never wait for each other.
+
+## 3. The guard
+
+### 3.1 A place of its own (`place`)
+
+`factory serve`, and `factory run` for a live order, first call `place::settle`:
+
+1. When `FACTORY_OWN_PLACE` is set, this process already runs in a control group that systemd handed over
+   (`Delegate=yes`). It sets the groups up (3.2) and goes on.
+2. Otherwise, when `systemd-run --user --scope` works here, it replaces itself (`exec`) with the same program in a scope of
+   its own: `systemd-run --user --scope --quiet --collect --unit=analog-chip-factory-<pid> -p Delegate=yes
+   -p OOMPolicy=continue -- <this program> <the same arguments>`, with `FACTORY_OWN_PLACE=1` in the environment. It stays in
+   the foreground of the same terminal: Ctrl+C works as before.
+3. Otherwise the answer is `Place::Watch` (3.4), with one plain sentence that says why.
+
+`FACTORY_OWN_PLACE` never reaches an agent or a test.
+
+### 3.2 The groups (`groups`)
+
+```
+<the factory's scope>/            memory, pids and cpu are handed on to the groups below
+├── server/                       the factory itself; cpu.weight 200, so the website stays quick
+└── jobs/                         memory.max = Limits::total, memory.swap.max = 0
+    ├── job-1/                    memory.max = Limits::per_job, memory.swap.max = 0, pids.max = 1024
+    └── job-2/ …
+```
+
+- A process may not sit in a group that hands controllers on, so the factory first moves itself to `server/`.
+- No swap for jobs: a program that goes over its limit is stopped at once, instead of slowing the whole computer down.
+- `memory.oom.group` stays 0: only the largest *program* is stopped, not the job. The agent sees "Killed" (exit code 137) and
+  can try a lighter way.
+- `Job::enter` makes a command join the group between fork and exec (it writes `0` to an already opened `cgroup.procs`) and
+  raises its `oom_score_adj` to 500, so that if the whole computer runs out, Linux stops an agent's program before the
+  website or anything of the person's.
+- Dropping a `Job` stops everything still in the group (`cgroup.kill`), waits until it is empty and removes the group. So
+  nothing an agent or a test started can stay behind.
+
+### 3.3 The limits and the queue (`Limits`, `queue`)
+
+- `total`: the setting `memory_limit_gb`, never more than the computer's memory minus 1 GB. When 0: the computer's memory
+  minus the larger of 1.5 GB and a fifth of it. (7.6 GB gives 6.1 GB.)
+- `per_job`: the setting `agent_memory_gb`, never more than `total`. When 0: half of `total`, but at least 1 GB and at most
+  8 GB, and never more than `total`. (6.1 GB gives 3.0 GB.)
+- A job is started only when memory can be set aside for it: `Agent` and `Test` half of `per_job` (at least 512 MB), `Seat`
+  512 MB. Most jobs use far less than their limit, so half is set aside; the limit on all jobs together covers the rest.
+- A job may start when nothing runs, or when what is set aside plus its own share fits in `total` **and** the computer
+  really has half of its share free on top of the floor (3.4).
+- First come, first served. A job that waits says so once: `<label> waits for free memory. It starts by itself.`
+- A cancelled wait ends at once and leaves the line.
+
+The number of loops and approaches can therefore be anything: what does not fit waits.
+
+### 3.4 The watch (`watch`)
+
+One thread looks every half second.
+
+- **Always:** when the computer's available memory (`MemAvailable`) is below the floor, the larger of 300 MB and 4 % of the
+  memory, twice in a row, it stops the largest program of the largest job. This also covers memory that other programs use.
+- **Without control groups:** it also measures each job (every program started by it, found through `/proc`), and stops the
+  largest program of a job over `per_job`, or of the largest job when all together are over `total`.
+
+### 3.5 What is shown
+
+`Guard::status()` and `GET /api/memory`:
+
+```json
+{"mode": "limits", "total_gb": 6.1, "per_agent_gb": 3.0, "used_gb": 1.2, "computer_gb": 7.6, "free_gb": 4.3,
+ "running": [{"label": "trace-ops", "kind": "agent", "used_gb": 0.6, "peak_gb": 1.1, "since": 1797986852.3}],
+ "waiting": ["survey-prior"], "stopped": 2, "last_stopped": {"label": "trace-ops", "at": 1797986852.3}}
+```
+
+`mode` is `limits` (control groups), `watching` (no control groups) or `off`. `stopped` counts programs stopped for memory
+since the factory started. Sizes are GB (1024³ bytes) with one decimal.
+
+### 3.6 After a crash (`crash`)
+
+`runs/factory.lock` is locked while a factory works in the folder, so two can never work on the same orders. It holds
+`{"pid", "address", "started_at", "seen_at", "clean"}`; `seen_at` is renewed once a minute, `clean` becomes true when the
+factory stops as it should. When the factory starts and finds `clean` false, the last one was cut off. Then every **live**
+order that was running is paused, with a note that says so, and waits for a person to press Start. A dry run goes on by
+itself. After a normal stop, all orders go on by themselves, as before.
+
+## 4. Other rules that keep memory and the plan's allowance low
+
+- **One approach after another** (`approaches_in_turn`, on in the live preset): each try makes its unlike approaches one by
+  one and stops at the first that passes its test. Before, all were made at once and all but one were thrown away.
+- **No new task while a job waits for memory:** a loop claims nothing while `Guard::waiting() > 0`.
+- **Agents know the limit:** the prompts say how much memory an agent has, what happens when a program goes over it, and how
+  to stay under it. After it happened, the order's log and the next try say so.
+- **Few threads:** `OMP_NUM_THREADS` and its relatives are set for agents and tests (cores divided by the jobs that fit at
+  once, at least 1), and `MALLOC_ARENA_MAX=2`. Each thread of a maths library takes memory of its own.
+- **The dry run is not limited:** its programs are the factory's own and tiny, so its guard is `Guard::off()`.
+
+## 5. What stays Python
+
+Agents write circuits, models and tests in Python, because the tools of the trade are there (numpy, torch, KLayout).
+`assets/made.py` runs inside their tests, `assets/check_text.py` reads the text of a test before it runs, and the built-in
+tools are small Python programs. The factory itself needs no Python; a run does.

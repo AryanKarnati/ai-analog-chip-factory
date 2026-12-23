@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/guard", "crates/agents", "crates/engine", "crates/app"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[workspace.dependencies]
+factory-core = { path = "crates/core" }
+factory-guard = { path = "crates/guard" }
+factory-agents = { path = "crates/agents" }
+factory-engine = { path = "crates/engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+indexmap = { version = "2", features = ["serde"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+parking_lot = "0.13"
+sha2 = "0.11"
+regex = "1"
+libc = "0.2"
+getrandom = "0.4"
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+clap = { version = "4", features = ["derive"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+# Small debug information: building then needs far less memory, which matters on a small computer.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 2
+strip = "symbols"

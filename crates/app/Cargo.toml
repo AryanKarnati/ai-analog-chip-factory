@@ -1,0 +1,34 @@
+[package]
+name = "factory"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "factory_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "factory"
+path = "src/main.rs"
+
+[dependencies]
+factory-core.workspace = true
+factory-guard.workspace = true
+factory-agents.workspace = true
+factory-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+chrono.workspace = true
+axum.workspace = true
+tokio.workspace = true
+clap.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+tower.workspace = true
+http-body-util.workspace = true

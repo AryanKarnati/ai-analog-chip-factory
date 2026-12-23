@@ -1,0 +1,3 @@
+# Four compilers at once, not one per core: building must never use up the memory of a small computer.
+[build]
+jobs = 4

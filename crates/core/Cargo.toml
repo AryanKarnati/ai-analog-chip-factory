@@ -1,0 +1,19 @@
+[package]
+name = "factory-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+indexmap.workspace = true
+rusqlite.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+regex.workspace = true
+getrandom.workspace = true
+chrono.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
