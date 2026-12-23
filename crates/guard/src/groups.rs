@@ -66,9 +66,25 @@ pub fn join_file(dir: &Path) -> io::Result<File> {
     OpenOptions::new().write(true).open(dir.join("cgroup.procs"))
 }
 
-/// Stops every program in the group and in the groups inside it (cgroup.kill works on the whole subtree).
+/// Stops every program in the group and in the groups inside it. cgroup.kill goes first; on this kernel it can leave a
+/// program whose main thread has ended, so every pid still listed is then killed too, until the group is empty (2 s at
+/// most).
 pub fn kill_all(dir: &Path) {
     let _ = fs::write(dir.join("cgroup.kill"), "1");
+    // SAFETY: getpid only reads the number of this process.
+    let me = unsafe { libc::getpid() };
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        let live: Vec<i32> = procs(dir).into_iter().filter(|pid| *pid > 1 && *pid != me).collect();
+        if live.is_empty() || Instant::now() >= until {
+            return;
+        }
+        for pid in live {
+            // SAFETY: kill only sends a signal; pid 0 and 1 and this process were left out above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Waits until the group holds no program. True when it is empty (or gone) within `within`.

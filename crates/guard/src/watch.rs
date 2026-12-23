@@ -157,6 +157,11 @@ thread_local! {
     pub(crate) static ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// True when a process has threads besides its main one (a zombie main thread keeps its entry in /proc/<pid>/task).
+fn has_threads(pid: i32) -> bool {
+    fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|entries| entries.count() > 1)
+}
+
 /// Every process that is alive, with its children and its job tags.
 fn scan(mark: &str) -> Table {
     #[cfg(test)]
@@ -168,7 +173,8 @@ fn scan(mark: &str) -> Table {
         for entry in entries.flatten() {
             let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
             let Some(stat) = read_stat(pid) else { continue };
-            if stat.state == 'Z' || stat.state == 'X' {
+            // A program whose main thread has ended is a zombie while its other threads run: it still counts.
+            if stat.state == 'X' || (stat.state == 'Z' && !has_threads(pid)) {
                 continue;
             }
             if let Some(job) = tagged_job(pid, mark) {
@@ -192,52 +198,131 @@ impl Table {
     }
 }
 
-/// Memory the process holds in anonymous and shared (mapped) pages, in bytes. Shared pages count too, since a program may
-/// hold its memory in a shared mapping.
-fn memory_of(pid: i32) -> Option<u64> {
-    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let kb = |key: &str| {
-        text.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
-    };
-    let anon = kb("RssAnon:")?;
-    Some((anon + kb("RssShmem:").unwrap_or(0)) * 1024)
+/// One `Name: N kB` field of a /proc text, in bytes.
+fn kb_field(text: &str, key: &str) -> Option<u64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<u64>().ok())
+        .map(|kb| kb * 1024)
+}
+
+/// The text of a /proc file that holds `key`: the program's own, or else one of its threads' (a program whose main thread
+/// has ended has no memory of its own, but its threads share the memory).
+fn proc_text(pid: i32, file: &str, key: &str) -> Option<String> {
+    if let Some(text) = fs::read_to_string(format!("/proc/{pid}/{file}")).ok().filter(|t| t.contains(key)) {
+        return Some(text);
+    }
+    let tasks = fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+    tasks.flatten().find_map(|task| fs::read_to_string(task.path().join(file)).ok().filter(|t| t.contains(key)))
+}
+
+/// The cheap memory of a program from its status, in bytes: anonymous pages, shared pages and swap. A shared page counts
+/// for each program that maps it, so this is an upper estimate.
+fn cheap_memory(text: &str) -> Option<u64> {
+    Some(kb_field(text, "RssAnon:")? + kb_field(text, "RssShmem:").unwrap_or(0) + kb_field(text, "VmSwap:").unwrap_or(0))
+}
+
+/// The precise memory of a program from its smaps_rollup, in bytes: its share (PSS) of anonymous and shared pages and of
+/// its swap. None when a field of it is missing.
+fn precise_memory(text: &str) -> Option<u64> {
+    Some(kb_field(text, "Pss_Anon:")? + kb_field(text, "Pss_Shmem:")? + kb_field(text, "SwapPss:").unwrap_or(0))
+}
+
+/// The cheap memory of a program, read from its status (see `cheap_memory`).
+fn status_memory(pid: i32) -> Option<u64> {
+    cheap_memory(&proc_text(pid, "status", "RssAnon:")?)
+}
+
+/// A program's memory: the cheap estimate, or the precise one when `precise` is set. Falls back to the estimate when the
+/// precise one cannot be read.
+fn pick(pid: i32, cheap: u64, precise: bool) -> u64 {
+    if !precise {
+        return cheap;
+    }
+    proc_text(pid, "smaps_rollup", "Pss_Anon:").and_then(|t| precise_memory(&t)).unwrap_or(cheap)
+}
+
+/// True when a job's cheap sum is over 80 % of its limit or of the total. Only then the precise memory is read: below
+/// that, the cheap sum is an upper estimate that stays under the limit anyway.
+fn near_limit(sum: u64, limit: u64, total: u64) -> bool {
+    let over = |cap: u64| cap > 0 && u128::from(sum) * 10 > u128::from(cap) * 8;
+    over(limit) || over(total)
 }
 
 /// A file, by its device and its number on that device.
 type FileId = (u64, u64);
 
-/// The files that a process maps into its memory (from /proc/<pid>/maps: "from-to rwxp offset major:minor inode name").
-fn mapped_files(pid: i32) -> HashSet<FileId> {
-    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/maps")) else { return HashSet::new() };
-    let file = |line: &str| {
-        let mut fields = line.split_whitespace().skip(3);
-        let (major, minor) = fields.next()?.split_once(':')?;
-        let device = libc::makedev(u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
-        Some((device, fields.next()?.parse::<u64>().ok()?))
-    };
-    text.lines().filter_map(file).filter(|(_, inode)| *inode != 0).collect()
+/// The file of a /proc/<pid>/maps or smaps header line ("from-to perms offset major:minor inode name"); None for a mapping
+/// that is not a file.
+fn map_file(line: &str) -> Option<FileId> {
+    let mut fields = line.split_whitespace().skip(3);
+    let (major, minor) = fields.next()?.split_once(':')?;
+    let device = libc::makedev(u32::from_str_radix(major, 16).ok()?, u32::from_str_radix(minor, 16).ok()?);
+    let inode = fields.next()?.parse::<u64>().ok()?;
+    (inode != 0).then_some((device, inode))
 }
 
-/// The memory of the files a process holds in /memfd: and /dev/shm, in bytes: the blocks they take. A file that some
-/// member maps is not counted here (its pages are in the resident memory already), and a file is counted once per job
-/// (`counted` keeps the files already counted).
-fn file_memory(pid: i32, mapped: &HashSet<FileId>, counted: &mut HashSet<FileId>) -> u64 {
-    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else { return 0 };
-    let mut total = 0;
-    for entry in entries.flatten() {
-        let Ok(target) = fs::read_link(entry.path()) else { continue };
-        let target = target.to_string_lossy();
-        if !(target.starts_with("/memfd:") || target.starts_with("/dev/shm/")) {
-            continue;
+/// The resident pages of each file in the mappings of a smaps text, in bytes: the mapping's Rss less its Anonymous part,
+/// that is the file's own pages.
+fn file_pages(text: &str) -> Vec<(FileId, u64)> {
+    let mut out = Vec::new();
+    let mut file: Option<FileId> = None;
+    let (mut rss, mut anon): (u64, u64) = (0, 0);
+    for line in text.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if first.contains('-') && !first.contains(':') {
+            out.extend(file.map(|id| (id, rss.saturating_sub(anon) * 1024)));
+            file = map_file(line);
+            (rss, anon) = (0, 0);
+        } else if let Some(kb) = line.strip_prefix("Rss:") {
+            rss = kb.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        } else if let Some(kb) = line.strip_prefix("Anonymous:") {
+            anon = kb.split_whitespace().next().and_then(|v| v.parse().ok()).unwrap_or(0);
         }
-        let Ok(meta) = fs::metadata(entry.path()) else { continue };
-        let id = (meta.dev(), meta.ino());
-        if mapped.contains(&id) || !counted.insert(id) {
-            continue;
-        }
-        total += meta.blocks() * 512;
     }
-    total
+    out.extend(file.map(|id| (id, rss.saturating_sub(anon) * 1024)));
+    out
+}
+
+/// The resident pages of each file in the members' mappings, in bytes (from smaps). Members hold the same pages, so per
+/// file the largest value counts.
+fn resident_files(members: &[Proc]) -> HashMap<FileId, u64> {
+    let mut out: HashMap<FileId, u64> = HashMap::new();
+    for p in members {
+        let Ok(text) = fs::read_to_string(format!("/proc/{}/smaps", p.pid)) else { continue };
+        for (id, bytes) in file_pages(&text) {
+            let best = out.entry(id).or_insert(0);
+            *best = (*best).max(bytes);
+        }
+    }
+    out
+}
+
+/// The memfd and /dev/shm files a process holds open, with their blocks (their size on disk) in bytes.
+fn held_files(pid: i32) -> Vec<(FileId, u64)> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let target = fs::read_link(entry.path()).ok()?;
+            let target = target.to_string_lossy();
+            if !(target.starts_with("/memfd:") || target.starts_with("/dev/shm/")) {
+                return None;
+            }
+            let meta = fs::metadata(entry.path()).ok()?;
+            Some(((meta.dev(), meta.ino()), meta.blocks() * 512))
+        })
+        .collect()
+}
+
+/// The memory of a process's memfd and /dev/shm files, in bytes: each file once per job (`counted` keeps the files already
+/// counted), its blocks less the pages of it that the job's mappings hold resident (those are in the programs' memory
+/// already). Never under 0.
+fn files_memory(files: &[(FileId, u64)], resident: &HashMap<FileId, u64>, counted: &mut HashSet<FileId>) -> u64 {
+    files
+        .iter()
+        .filter(|(id, _)| counted.insert(*id))
+        .map(|(id, blocks)| blocks.saturating_sub(resident.get(id).copied().unwrap_or(0)))
+        .sum()
 }
 
 /// Reads the pids the job's commands wrote to their pipes. Called before the look at the process table, so that a
@@ -289,29 +374,35 @@ fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
     set
 }
 
-/// The memory of each program of a job without control groups: its anonymous and shared pages, and its files in /memfd:
-/// and /dev/shm (each file once, with the first program that holds it).
-fn watched_programs(members: Vec<Proc>) -> Vec<Program> {
-    let mapped: HashSet<FileId> = members.iter().flat_map(|p| mapped_files(p.pid)).collect();
+/// The memory of each program of a job without control groups: its pages, and its files in /memfd: and /dev/shm (each file
+/// once, with the first program that holds it). `limit` and `total` (the job's part of it) decide whether the precise memory is read.
+fn watched_programs(members: Vec<Proc>, limit: u64, total: u64) -> Vec<Program> {
+    let held: Vec<Vec<(FileId, u64)>> = members.iter().map(|p| held_files(p.pid)).collect();
+    let resident = if held.iter().any(|files| !files.is_empty()) { resident_files(&members) } else { HashMap::new() };
     let mut counted = HashSet::new();
-    members
-        .into_iter()
-        .filter_map(|p| {
-            let mem = memory_of(p.pid)? + file_memory(p.pid, &mapped, &mut counted);
-            Some(Program { pid: p.pid, start: p.start, mem })
-        })
+    let rows: Vec<(Proc, u64, u64)> = members
+        .iter()
+        .zip(&held)
+        .filter_map(|(p, files)| Some((*p, status_memory(p.pid)?, files_memory(files, &resident, &mut counted))))
+        .collect();
+    let sum: u64 = rows.iter().map(|(_, cheap, files)| cheap + files).sum();
+    let precise = near_limit(sum, limit, total);
+    rows.into_iter()
+        .map(|(p, cheap, files)| Program { pid: p.pid, start: p.start, mem: pick(p.pid, cheap, precise) + files })
         .collect()
 }
 
 /// The programs of a job with control groups: the pids its group and the groups inside it hold. Their memory is what the
 /// kernel counts for the group; here only their pages are read, so no look over the whole computer is needed.
-fn group_programs(dir: &Path) -> Vec<Program> {
-    groups::procs(dir)
+fn group_programs(dir: &Path, limit: u64, total: u64) -> Vec<Program> {
+    let procs: Vec<(Proc, u64)> = groups::procs(dir)
         .into_iter()
-        .filter_map(|pid| {
-            let p = proc_now(pid)?;
-            Some(Program { pid: p.pid, start: p.start, mem: memory_of(pid).unwrap_or(0) })
-        })
+        .filter_map(|pid| Some((proc_now(pid)?, status_memory(pid).unwrap_or(0))))
+        .collect();
+    let precise = near_limit(procs.iter().map(|(_, cheap)| cheap).sum(), limit, total);
+    procs
+        .into_iter()
+        .map(|(p, cheap)| Program { pid: p.pid, start: p.start, mem: pick(p.pid, cheap, precise) })
         .collect()
 }
 
@@ -485,6 +576,8 @@ impl Watcher {
         let watched = |job: &JobRec| job.group.is_none() || shared.groups.is_none();
         // The process table is read only when a job has no control group: the groups know their own members.
         let table = if running.iter().any(|j| watched(j)) { Some(scan(&shared.mark)) } else { None };
+        // Each job's part of the total: many jobs together can reach it while each is far below its own limit.
+        let total = shared.book.lock().limits.total / running.len().max(1) as u64;
         let mut views = Vec::new();
         for job in running {
             let view = match (&job.group, shared.groups.is_some()) {
@@ -492,12 +585,12 @@ impl Watcher {
                     if job.sync_oom() {
                         shared.note_stop(&job.label);
                     }
-                    let programs = group_programs(dir);
+                    let programs = group_programs(dir, job.limit, total);
                     View { used: programs.iter().map(|p| p.mem).sum(), programs, job, grouped: true }
                 }
                 _ => {
                     let Some(table) = &table else { continue };
-                    let programs = watched_programs(members(&job, table));
+                    let programs = watched_programs(members(&job, table), job.limit, total);
                     let used: u64 = programs.iter().map(|p| p.mem).sum();
                     job.used.store(used, Ordering::Relaxed);
                     job.peak.fetch_max(used, Ordering::Relaxed);

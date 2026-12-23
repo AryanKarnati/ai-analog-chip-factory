@@ -52,3 +52,14 @@ fn test_a_job_group_is_limited_to_1024_processes() {
     }
     assert!(remove(&job));
 }
+
+#[test]
+fn test_kill_all_kills_a_program_that_cgroup_kill_leaves_behind() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("sleep").arg("6").spawn().unwrap();
+    fs::write(dir.path().join("cgroup.procs"), child.id().to_string()).unwrap();
+    kill_all(dir.path());
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "the listed program is killed as well");
+}
