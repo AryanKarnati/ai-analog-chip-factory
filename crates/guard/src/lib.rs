@@ -64,41 +64,43 @@ pub enum Place {
 
 /// The factory's one guard. Every program an agent or a test starts goes through a `Job` of it.
 pub struct Guard {
-    // the builder of this crate decides what is in here
+    // SKELETON: only `off()` works so far. The builder of this crate decides what is in here.
+    off: bool,
 }
 
 /// A running job. Dropping it stops everything it still runs and gives its memory back.
 pub struct Job {
-    // the builder of this crate decides what is in here
+    // SKELETON: a job of `Guard::off()`. The builder of this crate decides what is in here.
+    off: bool,
 }
 
 impl Guard {
     /// No limits and no queue: for the dry run, whose programs are the factory's own.
-    pub fn off() -> Arc<Guard> { todo!() }
+    pub fn off() -> Arc<Guard> { Arc::new(Guard { off: true }) }
     pub fn new(limits: Limits, place: Place) -> Arc<Guard> { todo!() }
 
     /// Waits until there is memory for the job, then starts its account. None when `cancel` was set while it waited.
     /// `on_wait` gets one plain sentence, once, when the job has to wait.
-    pub fn start(self: &Arc<Self>, kind: Kind, label: &str, cancel: Option<&Signal>, on_wait: Option<&dyn Fn(&str)>) -> Option<Job> { todo!() }
+    pub fn start(self: &Arc<Self>, kind: Kind, label: &str, cancel: Option<&Signal>, on_wait: Option<&dyn Fn(&str)>) -> Option<Job> { if self.off { Some(Job { off: true }) } else { todo!() } }
 
     pub fn limits(&self) -> Limits { todo!() }
     /// For the jobs that start from now on, and at once for all jobs together.
     pub fn set_limits(&self, limits: Limits) { todo!() }
     /// How many jobs wait for memory.
-    pub fn waiting(&self) -> usize { todo!() }
+    pub fn waiting(&self) -> usize { 0 }
     /// What the dashboard shows (see DESIGN-RUST.md, "The guard", for the exact keys).
     pub fn status(&self) -> Value { todo!() }
 }
 
 impl Job {
     /// Makes the command start inside this job. Call it on every command the job starts, right before spawn().
-    pub fn enter(&self, command: &mut Command) { todo!() }
+    pub fn enter(&self, command: &mut Command) { if !self.off { todo!() } }
     /// How many programs of this job were stopped for using too much memory.
-    pub fn memory_kills(&self) -> u64 { todo!() }
+    pub fn memory_kills(&self) -> u64 { 0 }
     /// The most memory the job used at once, in bytes (0: not measured).
-    pub fn peak(&self) -> u64 { todo!() }
+    pub fn peak(&self) -> u64 { 0 }
     /// The most memory it may use, in bytes (0: no limit).
-    pub fn limit(&self) -> u64 { todo!() }
+    pub fn limit(&self) -> u64 { 0 }
     /// Stops every program of the job at once.
-    pub fn stop(&self) { todo!() }
+    pub fn stop(&self) { if !self.off { todo!() } }
 }
