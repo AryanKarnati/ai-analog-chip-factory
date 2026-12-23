@@ -124,7 +124,8 @@ since the factory started. Sizes are GB (1024³ bytes) with one decimal.
 `{"pid", "address", "started_at", "seen_at", "clean"}`; `seen_at` is renewed once a minute, `clean` becomes true when the
 factory stops as it should. When the factory starts and finds `clean` false, the last one was cut off. Then every **live**
 order that was running is paused, with a note that says so, and waits for a person to press Start. A dry run goes on by
-itself. After a normal stop, all orders go on by themselves, as before.
+itself. After a normal stop, all orders go on by themselves, as before. A folder without the file (its last factory was
+the one in Python) is treated like one that was cut off.
 
 The note also holds `jobs` (the jobs' folder, or null without control groups) and `mark` (the tag of the factory's
 programs). When the note of a cut off factory is found, the lock is held and first the programs it left are stopped: the

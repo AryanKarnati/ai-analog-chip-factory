@@ -22,7 +22,7 @@ fn test_second_take_fails_while_the_first_is_held() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (first, last) = RunLock::take(dir.path(), "http://127.0.0.1:1", &Place::Watch).unwrap();
-    assert_eq!(last, LastEnd::Clean);
+    assert_eq!(last, LastEnd::NoNote);
     match RunLock::take(dir.path(), "http://127.0.0.1:2", &Place::Watch) {
         Err(Error::Invalid(text)) => assert_eq!(
             text,
@@ -82,12 +82,12 @@ fn test_note_that_is_not_json_is_cut_off_at_its_modification_time() {
     let now = now();
     match last {
         LastEnd::CutOff { last_seen } => assert!(last_seen > now - 60.0 && last_seen <= now + 1.0, "{last_seen}"),
-        LastEnd::Clean => panic!("an unreadable note is a cut off factory"),
+        LastEnd::Clean | LastEnd::NoNote => panic!("an unreadable note is a cut off factory"),
     }
 }
 
 #[test]
-fn test_empty_note_is_cut_off_and_a_missing_note_is_clean() {
+fn test_an_empty_note_is_cut_off_and_a_missing_one_is_no_note() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join(LOCK_FILE), "").unwrap();
@@ -96,7 +96,7 @@ fn test_empty_note_is_cut_off_and_a_missing_note_is_clean() {
     drop(lock);
     let empty = tempfile::tempdir().unwrap();
     let (_lock, last) = RunLock::take(empty.path(), "http://new", &Place::Watch).unwrap();
-    assert_eq!(last, LastEnd::Clean);
+    assert_eq!(last, LastEnd::NoNote);
 }
 
 #[test]
@@ -189,6 +189,6 @@ fn test_process_ended_without_drop_is_cut_off() {
     let (_lock, last) = RunLock::take(dir.path(), "http://parent", &Place::Watch).unwrap();
     match last {
         LastEnd::CutOff { last_seen } => assert!(last_seen > 0.0),
-        LastEnd::Clean => panic!("the child never said it stopped"),
+        LastEnd::Clean | LastEnd::NoNote => panic!("the child never said it stopped"),
     }
 }

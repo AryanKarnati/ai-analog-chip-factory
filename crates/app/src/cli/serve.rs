@@ -41,7 +41,7 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     con.say(format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped \
                      alone.", gb(limits.total), gb(limits.per_job)));
     for id in paused {
-        con.say(format!("{id} waits for you: the factory was cut off while it ran. Press Start on its page to go on."));
+        con.say(format!("{id} waits for you. Its page says why; press Start there to go on."));
     }
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");

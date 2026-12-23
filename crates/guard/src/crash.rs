@@ -31,8 +31,10 @@ pub struct RunLock {
 /// How the factory before this one ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LastEnd {
-    /// it stopped as it should, or there was none
+    /// it stopped as it should
     Clean,
+    /// no factory that writes a note has worked in this folder: this is the first one, or the one before was in Python
+    NoNote,
     /// it was cut off; `last_seen` is the last time it is known to have run (unix time)
     CutOff { last_seen: f64 },
 }
@@ -125,11 +127,10 @@ fn busy_text(path: &Path) -> String {
     format!("The factory already works in this folder: {address} (process {pid}). Use its website, or stop it first.")
 }
 
-/// How the factory that wrote the note ended. A missing note means there was none; an empty or unreadable one is a
-/// factory that was cut off.
+/// How the factory that wrote the note ended. An empty or unreadable note is a factory that was cut off.
 fn last_end(path: &Path, had_note: bool) -> LastEnd {
     if !had_note {
-        return LastEnd::Clean;
+        return LastEnd::NoNote;
     }
     let Ok(bytes) = fs::read(path) else { return LastEnd::CutOff { last_seen: modified(path) } };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {

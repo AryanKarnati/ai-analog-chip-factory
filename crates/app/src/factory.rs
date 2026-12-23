@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 /// How the note begins of an order that was paused because the factory was cut off while it ran.
 pub const CUT_OFF: &str = "The factory was cut off";
+/// How such a note ends. `Factory::start_order` takes a note with this end away.
+const PRESS_START: &str = "Press Start to go on.";
 
 pub struct Factory {
     pub runs_dir: PathBuf,
@@ -59,7 +61,7 @@ impl Factory {
     /// Sets an order running. A note that only said why it had been paused goes away.
     pub fn start_order(&self, id: &str) -> Result<()> {
         self.engine.set_order_status(id, OrderStatus::Running, "")?;
-        if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.starts_with(CUT_OFF))) {
+        if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.ends_with(PRESS_START))) {
             self.store.update_order(id, OrderUpdate { note: Some(String::new()), ..OrderUpdate::default() })?;
         }
         Ok(())
@@ -78,12 +80,16 @@ impl Factory {
         });
     }
 
-    /// The last factory in this folder was cut off (a crash, a power cut): every live order that was running waits for a person
-    /// now, because it uses their plan and may have been the reason. Dry runs go on by themselves. Returns the paused orders.
+    /// When the last factory in this folder was cut off (a crash, a power cut), or left no note of how it ended (the Python
+    /// factory never did), every live order that was running waits for a person now: it uses their plan, and it may have been
+    /// the reason. Dry runs go on by themselves. Returns the paused orders.
     pub fn pause_after_crash(&self, last: LastEnd) -> Result<Vec<String>> {
-        let LastEnd::CutOff { last_seen } = last else { return Ok(Vec::new()) };
-        let note = format!("{CUT_OFF} around {} while this order ran, so it waits for you. Every finished task is kept. Press \
-                            Start to go on.", clock(last_seen));
+        let what = match last {
+            LastEnd::Clean => return Ok(Vec::new()),
+            LastEnd::CutOff { last_seen } => format!("{CUT_OFF} around {} while this order ran", clock(last_seen)),
+            LastEnd::NoNote => "This order was running when the factory before this one ended".to_string(),
+        };
+        let note = format!("{what}, so it waits for you. Every finished task is kept. {PRESS_START}");
         let mut paused = Vec::new();
         for id in self.engine.running_orders()? {
             if self.engine.order_settings(&id)?.live() {
@@ -143,6 +149,13 @@ mod tests {
 
         f.start_order(&live).unwrap();
         assert_eq!((status(&live).status, note(&live).as_str()), (OrderStatus::Running, ""));
+
+        // the Python factory left no note at all
+        assert_eq!(f.pause_after_crash(LastEnd::NoNote).unwrap(), [live.clone()]);
+        assert_eq!(note(&live), "This order was running when the factory before this one ended, so it waits for you. Every \
+                                 finished task is kept. Press Start to go on.");
+        f.start_order(&live).unwrap();
+        assert_eq!(note(&live), "");
     }
 
     #[test]
