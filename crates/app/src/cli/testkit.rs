@@ -20,7 +20,7 @@ pub fn args(line: &[&str]) -> Command {
     parse(line).expect("a valid command line").command.expect("a command")
 }
 /// The same for a line that may be refused.
-pub fn parse(line: &[&str]) -> Result<Line, clap::Error> {
+pub(super) fn parse(line: &[&str]) -> Result<Line, clap::Error> {
     Line::try_parse_from(std::iter::once("factory").chain(line.iter().copied()))
 }
 
