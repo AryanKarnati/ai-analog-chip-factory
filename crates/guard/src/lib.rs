@@ -51,14 +51,19 @@ impl Limits {
         } else {
             computer.saturating_sub((computer / 5).max(GB + GB / 2))
         };
+        // Never under 512 MB for all jobs (but never more than the computer has), never under 256 MB for one job.
+        let total = total.max(MIN_TOTAL).min(computer);
         let per_job = if agent_memory_gb > 0.0 {
             gb_bytes(agent_memory_gb).min(total)
         } else {
             (total / 2).max(GB).min(8 * GB).min(total)
         };
-        Limits { total, per_job }
+        Limits { total, per_job: per_job.max(MIN_PER_JOB).min(total) }
     }
 }
+
+const MIN_TOTAL: u64 = 512 * MB;
+const MIN_PER_JOB: u64 = 256 * MB;
 
 fn gb_bytes(gb: f64) -> u64 {
     (gb * GB as f64) as u64
@@ -128,7 +133,7 @@ impl Guard {
         on_wait: Option<&dyn Fn(&str)>,
     ) -> Option<Job> {
         if self.shared.off {
-            let rec = Arc::new(JobRec::new(label, kind, 0, 0, None));
+            let rec = Arc::new(JobRec::new(0, label, kind, 0, 0, None));
             return Some(Job { rec, shared: self.shared.clone() });
         }
         let rec = self.shared.acquire(kind, label, cancel, on_wait)?;
@@ -147,6 +152,28 @@ impl Guard {
             let _ = groups::set_total(jobs, limits.total);
         }
         self.shared.changed.notify_all();
+    }
+
+    /// Stops every program of every running job at once (a second Ctrl+C).
+    pub fn stop_all(&self) {
+        if self.shared.off {
+            return;
+        }
+        let running: Vec<Arc<JobRec>> = self.shared.book.lock().running.clone();
+        for rec in &running {
+            self.shared.stop_job(rec);
+        }
+        for rec in &running {
+            if let Some(dir) = &rec.group {
+                groups::wait_empty(dir, Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// The tag of this guard's programs (for tests and for what an earlier factory left behind).
+    #[doc(hidden)]
+    pub fn mark(&self) -> String {
+        self.shared.mark.clone()
     }
 
     /// How many jobs wait for memory.
@@ -211,19 +238,23 @@ fn gb(bytes: u64) -> f64 {
 
 impl Job {
     /// Makes the command start inside this job. Call it on every command the job starts, right before spawn().
+    ///
+    /// The command is put in the job's control group (or, without one, its pid is learned for the watch), its oom score
+    /// rises, and it is tagged with the job's number. Its environment loses FACTORY_OWN_PLACE, the runtime directory and
+    /// the session bus, so that an accidental `systemd-run --user` fails. Open: a program that wants to can still write to
+    /// the control groups as the same user. The sandbox (a read-only /sys) and the task loop's scan of the processes cover
+    /// that; Landlock is not possible, since bubblewrap must be able to mount.
     pub fn enter(&self, command: &mut Command) {
         // Only the command's environment changes: this process keeps its own.
         command.env_remove(place::MARK);
         if self.shared.off {
             return;
         }
-        let join = if self.shared.groups.is_some() {
-            match &self.rec.group {
-                Some(dir) => groups::join_file(dir).map(Join::Cgroup).map_err(errno),
-                None => Err(libc::ENOENT),
-            }
-        } else {
-            watch::child_pipe(&self.rec).map(Join::Pipe).map_err(errno)
+        command.env_remove("XDG_RUNTIME_DIR").env_remove("DBUS_SESSION_BUS_ADDRESS");
+        command.env(watch::TAG, format!("{}-{}", self.shared.mark, self.rec.id));
+        let join = match &self.rec.group {
+            Some(dir) => groups::join_file(dir).map(Join::Cgroup).map_err(errno),
+            None => watch::child_pipe(&self.rec).map(Join::Pipe).map_err(errno),
         };
         // SAFETY: the closure runs between fork and exec in the child. It calls only write, open, close and getpid,
         // which are async-signal-safe, and it allocates nothing and takes no lock.
@@ -237,7 +268,15 @@ impl Job {
         if self.shared.off {
             return 0;
         }
-        self.rec.read_oom()
+        self.note_kernel_stop();
+        self.rec.kills()
+    }
+
+    /// Notes a stop the kernel made since the last look (the dashboard's last stop).
+    fn note_kernel_stop(&self) {
+        if self.rec.sync_oom() {
+            self.shared.note_stop(&self.rec.label);
+        }
     }
 
     /// The most memory the job used at once, in bytes (0: not measured).
@@ -258,10 +297,7 @@ impl Job {
         if self.shared.off {
             return;
         }
-        match &self.rec.group {
-            Some(dir) => groups::kill_all(dir),
-            None => watch::stop_all(&self.rec),
-        }
+        self.shared.stop_job(&self.rec);
     }
 
     /// The job's control group, while it lives (for tests).
@@ -280,7 +316,7 @@ impl Drop for Job {
         if let Some(dir) = &self.rec.group {
             groups::wait_empty(dir, Duration::from_secs(2));
         }
-        self.rec.read_oom();
+        self.note_kernel_stop();
         self.shared.release(&self.rec);
     }
 }
