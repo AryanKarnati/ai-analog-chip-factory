@@ -106,6 +106,9 @@ impl Drop for RunLock {
     fn drop(&mut self) {
         // A panic is no clean end: the factory was cut off.
         let _ = self.write(!std::thread::panicking());
+        // Said aloud, because closing the file is not enough: a program that is just being started holds a copy of it.
+        // SAFETY: flock only gives back the lock on this open file.
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
