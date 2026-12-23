@@ -26,6 +26,7 @@ tempfile.workspace = true
 chrono.workspace = true
 axum.workspace = true
 tokio.workspace = true
+futures-core.workspace = true
 clap.workspace = true
 zip.workspace = true
 

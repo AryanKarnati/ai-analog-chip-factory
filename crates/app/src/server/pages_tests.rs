@@ -91,3 +91,17 @@ fn test_file_answers_carry_the_content_type_and_the_download_name() {
     let odd = file_answer(&write("a.html"), Some("café report.html")).unwrap();
     assert_eq!(odd.headers()["content-disposition"], "attachment; filename*=utf-8''caf%C3%A9%20report.html");
 }
+
+#[test]
+fn test_a_large_file_is_sent_in_pieces_and_whole() {
+    let s = site();
+    let oid = s.order();
+    let folder = s.runs.join(&oid).join("pages/trace-ops/abc");
+    std::fs::create_dir_all(&folder).unwrap();
+    let bytes: Vec<u8> = (0..(8usize << 20) + 12_345).map(|i| b'a' + (i % 23) as u8).collect();
+    std::fs::write(folder.join("chip.gds"), &bytes).unwrap();
+    let r = s.get(&format!("/api/orders/{oid}/files/trace-ops/abc/chip.gds"));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("content-length"), bytes.len().to_string());
+    assert!(r.body == bytes, "{} of {} bytes came", r.body.len(), bytes.len());
+}

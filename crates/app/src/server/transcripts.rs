@@ -91,9 +91,7 @@ pub(crate) fn jsonl_text(lines: Backward, tail: usize) -> Reply<String> {
             break;
         }
         let text = String::from_utf8_lossy(&line?).into_owned();
-        let mut items = render_line(py_strip(&text))?;
-        items.reverse();
-        newest_first.extend(items);
+        newest_first.extend(render_line(py::strip(&text)).into_iter().rev());
     }
     newest_first.truncate(tail);
     newest_first.reverse();
@@ -104,65 +102,33 @@ fn with_final_break(text: &str) -> String {
     if text.is_empty() { String::new() } else { format!("{text}\n") }
 }
 
-/// A transcript line that the reader cannot render: Python would have failed on it (500).
-#[derive(Debug)]
-pub(crate) struct Crash;
-
-impl From<Crash> for Refusal {
-    fn from(_: Crash) -> Refusal {
-        Refusal::new(500, "Internal Server Error")
+/// One line of Claude Code's stream-json as plain readable lines. What is no JSON object stays as it is, and a part that has
+/// another shape than expected is left out.
+fn render_line(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
     }
-}
-
-/// What `_render_jsonl` makes of one line of stream-json (already stripped). Lines that are not JSON stay as they are.
-fn render_line(raw: &str) -> Result<Vec<String>, Crash> {
-    let Ok(event) = py::loads(raw) else { return Ok(vec![raw.to_string()]) };
-    let Value::Object(event) = event else { return Err(Crash) };
-    let message = event.get("message").filter(|m| py::truthy(m));
-    let content = match message {
-        None => None,
-        Some(Value::Object(message)) => message.get("content"),
-        Some(_) => return Err(Crash),
-    };
-    let blocks: &[Value] = match content {
-        Some(Value::Array(blocks)) => blocks,
-        _ => &[],
-    };
-    let mut out = Vec::new();
-    match event.get("type").and_then(Value::as_str) {
-        Some("assistant") => {
-            for block in blocks {
-                let block = block.as_object().ok_or(Crash)?;
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") if block.get("text").is_some_and(py::truthy) => match block.get("text") {
-                        Some(Value::String(text)) => out.push(text.clone()),
-                        _ => return Err(Crash),
-                    },
-                    Some("tool_use") => {
-                        let name = py::str_of(block.get("name").unwrap_or(&Value::Null));
-                        out.push(format!("tool: {name} {}", short(block.get("input").unwrap_or(&Value::Null), 200)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some("user") => {
-            for block in blocks {
-                let block = block.as_object().ok_or(Crash)?;
-                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    let content = block.get("content").cloned().unwrap_or_else(|| json!(""));
-                    out.push(format!("result: {}", short(&content, 200)));
-                }
-            }
-        }
+    let Ok(Value::Object(event)) = py::loads(raw) else { return vec![raw.to_string()] };
+    let get = |key: &str| event.get(key).unwrap_or(&Value::Null);
+    let blocks = get("message")["content"].as_array().into_iter().flatten();
+    match get("type").as_str() {
+        Some("assistant") => blocks
+            .filter_map(|block| match block["type"].as_str() {
+                Some("text") => block["text"].as_str().filter(|text| !text.is_empty()).map(str::to_string),
+                Some("tool_use") => Some(format!("tool: {} {}", py::str_of(&block["name"]), short(&block["input"], 200))),
+                _ => None,
+            })
+            .collect(),
+        Some("user") => blocks
+            .filter(|block| block["type"].as_str() == Some("tool_result"))
+            .map(|block| format!("result: {}", short(block.get("content").unwrap_or(&json!("")), 200)))
+            .collect(),
         Some("result") => {
-            let state = if event.get("is_error").is_some_and(py::truthy) { "error" } else { "done" };
-            let result = event.get("result").cloned().unwrap_or_else(|| json!(""));
-            out.push(format!("result ({state}): {}", short(&result, 1000)));
+            let state = if py::truthy(get("is_error")) { "error" } else { "done" };
+            vec![format!("result ({state}): {}", short(event.get("result").unwrap_or(&json!("")), 1000))]
         }
-        _ => {}
+        _ => Vec::new(),
     }
-    Ok(out)
 }
 
 /// `short` of the transcript: text as it is, anything else as JSON, cut to `limit` characters with an ellipsis.
@@ -176,11 +142,6 @@ fn short(value: &Value, limit: usize) -> String {
     } else {
         format!("{}…", py::head(&text, limit - 1))
     }
-}
-
-/// Python's `str.strip()`: whitespace, and the separators \x1c to \x1f as well.
-fn py_strip(text: &str) -> &str {
-    text.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
 /// The line breaks of `text` as Python's `str.splitlines` sees them, as (start, length) in bytes. A break is never cut by the
@@ -368,12 +329,8 @@ pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// What the `render` of every line gives, as a whole file read at once would give it (for the tests).
+/// What a whole file read at once gives (for the tests).
 #[cfg(test)]
-pub(crate) fn render_all(lines: &[&str]) -> Result<Vec<String>, Crash> {
-    let mut out = Vec::new();
-    for raw in lines {
-        out.extend(render_line(py_strip(raw))?);
-    }
-    Ok(out)
+pub(crate) fn render_all(lines: &[&str]) -> Vec<String> {
+    lines.iter().flat_map(|raw| render_line(py::strip(raw))).collect()
 }

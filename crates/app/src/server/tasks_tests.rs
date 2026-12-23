@@ -257,10 +257,10 @@ fn test_a_foundry_answer_the_engine_refuses_is_409_with_its_sentence() {
     let settings = Settings { foundry: "manual".into(), ..Settings::default() };
     let s = site_with(Some(settings), Machine::here(), &[]);
     let oid = at_the_foundry(&s);
-    let checksum = format!("ab12{}", "0".repeat(60));   // a SHA-256 checksum is 64 hex digits
-    let r = s.post(&format!("/api/orders/{oid}/foundry"), json!({"accepted": true, "checksums": checksum}));
+    let shown = "ab".repeat(32);
+    let r = s.post(&format!("/api/orders/{oid}/foundry"), json!({"accepted": true, "checksums": shown}));
     assert_eq!(r.status, 409);
-    assert_eq!(r.detail(), "The foundry holds a file that was not signed: ab1200000000…");
+    assert_eq!(r.detail(), "The foundry holds a file that was not signed: abababababab…");
 }
 
 // ───────────────────────── the council and the loops ─────────────────────────
@@ -334,13 +334,25 @@ fn reference_plain(bytes: &[u8], tail: usize) -> String {
 
 fn reference_jsonl(bytes: &[u8], tail: usize) -> String {
     let text = String::from_utf8_lossy(bytes);
-    let items = render_all(&py_splitlines(&text)).unwrap();
+    let items = render_all(&py_splitlines(&text));
     let kept = &items[items.len().saturating_sub(tail)..];
     with_break(&kept.join("\n"))
 }
 
 fn with_break(text: &str) -> String {
     if text.is_empty() { String::new() } else { format!("{text}\n") }
+}
+
+#[test]
+fn test_what_a_transcript_line_shows() {
+    let lines = [
+        "", "  ", "not json", "123", "[1]", "null",
+        r#"{"type": "assistant", "message": {"content": [7, {"type": "text", "text": "Hi"}, {"type": "text", "text": 5}]}}"#,
+        r#"{"type": "assistant", "message": "odd"}"#,
+        r#"{"type": "user", "message": {"content": [{"type": "tool_result"}]}}"#,
+        r#"{"type": "result", "is_error": 1, "result": null}"#,
+    ];
+    assert_eq!(render_all(&lines), ["not json", "123", "[1]", "null", "Hi", "result: ", "result (error): null"]);
 }
 
 /// A small generator with a fixed seed: the same files on every run.

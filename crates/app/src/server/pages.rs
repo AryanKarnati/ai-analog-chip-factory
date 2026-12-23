@@ -9,8 +9,19 @@ use axum::extract::Path;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use factory_core::util;
+use futures_core::Stream;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path as FsPath, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::sync::mpsc;
+
+/// A file larger than this is sent in pieces: a bundle can be hundreds of megabytes, and this computer's memory is for the
+/// agents.
+const WHOLE: u64 = 8 << 20;
+const PIECE: usize = 256 << 10;
 
 /// GET /, /live/graph.html, /blueprint/, /web/{*path}, /blueprint-src/{*path}
 pub fn routes() -> Router<Arc<super::App>> {
@@ -66,16 +77,53 @@ async fn send_static(find: impl FnOnce() -> Option<PathBuf> + Send + 'static) ->
 /// A file as an answer: its bytes and its content type. With `save_as`, the browser saves it under that name instead of
 /// showing it. Also used for the files of an order and for the bundle.
 pub fn file_answer(path: &FsPath, save_as: Option<&str>) -> Reply<Response> {
-    let bytes = std::fs::read(path)?;
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
     let mut content_type = content_type_of(path).to_string();
     if content_type.starts_with("text/") {
         content_type.push_str("; charset=utf-8");
     }
-    let mut builder = Response::builder().header(CONTENT_TYPE, content_type).header(CONTENT_LENGTH, bytes.len());
+    let mut builder = Response::builder().header(CONTENT_TYPE, content_type).header(CONTENT_LENGTH, size);
     if let Some(name) = save_as {
         builder = builder.header(CONTENT_DISPOSITION, disposition(name));
     }
-    builder.body(Body::from(bytes)).map_err(|_| Refusal::new(500, "The factory could not send this file."))
+    let body = if size > WHOLE {
+        Body::from_stream(pieces(file))
+    } else {
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.read_to_end(&mut bytes)?;
+        Body::from(bytes)
+    };
+    builder.body(body).map_err(|_| Refusal::new(500, "The factory could not send this file."))
+}
+
+/// The pieces of a file, read on a thread of their own as the browser takes them.
+struct Pieces(mpsc::Receiver<io::Result<Vec<u8>>>);
+
+impl Stream for Pieces {
+    type Item = io::Result<Vec<u8>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn pieces(mut file: File) -> Pieces {
+    let (give, take) = mpsc::channel(4);
+    tokio::task::spawn_blocking(move || {
+        loop {
+            let mut piece = vec![0; PIECE];
+            let read = file.read(&mut piece).map(|n| {
+                piece.truncate(n);
+                piece
+            });
+            let last = read.as_ref().map_or(true, Vec::is_empty);
+            if give.blocking_send(read).is_err() || last {
+                return;
+            }
+        }
+    });
+    Pieces(take)
 }
 
 /// The content type Python's `mimetypes` gives for the suffixes the factory uses. What it does not know is text, as Starlette
