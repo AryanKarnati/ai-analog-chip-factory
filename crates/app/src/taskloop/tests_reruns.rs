@@ -5,8 +5,8 @@
 
 use super::files;
 use super::testkit::{
-    self, Env, Hook, LOOP, Scripted, answer, answered, claim_and_run, council, env_with, fast_forward, journal_of, job_for, loop_for,
-    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, sign_waiting, status, stream, tool_use, try_dir, verdict,
+    self, Env, Hook, LOOP, Scripted, answer, answered, claim_and_run, council, env_with, fast_forward, job_for, journal_of, loop_for,
+    loop_with, move_number, new_order, ok, outcomes, rerun_env, run_task, status, stream, tool_use, try_dir, verdict,
     wrong,
 };
 use super::judge::whole;
@@ -15,15 +15,17 @@ use factory_agents::backends::dryrun::DryRunBackend;
 use factory_agents::council::Decide;
 use factory_agents::machine::Machine;
 use factory_agents::testrun::{Bench, Files, Part};
-use factory_core::contracts::{AgentBackend, AgentCall, AgentResult, Attempt, Entry, InputsInfo, Status, TestOutcome};
+use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult, Attempt, Entry, InputsInfo, Status, TestOutcome};
 use factory_core::py;
 use factory_core::store::{Find, Put};
+use factory_core::util::sha256_hex;
 use factory_guard::Guard;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 const JUDGED: &str = "survey-prior";
@@ -32,6 +34,7 @@ const BREACH: &str = "P5 breach: a maker reached a hidden test.";
 const P8_BREACH: &str = "P8 breach: a maker reached the factory's controls.";
 const P8_RED_BREACH: &str = "P8 breach: a red team reached the factory's controls.";
 const NO_VERDICT: &str = "The red team gave no verdict.";
+const LEFT: &str = "You left the test as it was. Cover what is new, or say in unchanged_because why the test already covers it.";
 const SEALED_ITEM: &str = "A sealed prompt that is long enough to be found, and no maker may read it.";
 
 // ───────────────────────── helpers ─────────────────────────
@@ -156,27 +159,25 @@ fn inputs_at(folder: &Path, rerun: Option<Value>) -> Inputs {
     Inputs { n: 1, folder: folder.into(), info: InputsInfo::default(), tools_index: json!({}), expected: IndexMap::new(),
              cases: Vec::new(), hint: None, rerun, decisions: Vec::new(), sealed: Files::new(), repairs: 0 }
 }
-/// Posts every task before `last` through the engine, and gives the sealed items `item` (and "two") to the seal task.
-fn fast_forward_sealing(env: &Env, oid: &str, last: &str, item: &str) {
-    let folder = env.runs.join("fake-maker");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("items.json"), json!([item, "two"]).to_string()).unwrap();
-    loop {
-        let Some(tid) = env.eng.claim(oid, LOOP).unwrap() else {
-            assert!(sign_waiting(env, oid), "nothing moves before {last}");
+/// The hidden items of a seal-tests post, as the engine stores them: what `sealed_items` reads. The split of a real post is
+/// a seeded draw (its hidden share is at most 0.9), so the item is put in the hidden part here.
+fn sealed_state(env: &Env, oid: &str, item: &str) {
+    let value = json!({"items": [item], "seed": 1, "hidden_share": 0.9, "count": 1});
+    env.store().put_entry(oid, "tests", "seal-tests/sealed/items", &value, Put { hidden: true, ..Put::by("factory") }).unwrap();
+}
+/// The test files under a checker's tests folder, by relative path, without every made.py (Python keeps the files whose name is
+/// not made.py).
+fn checker_test_files(root: &Path) -> Files {
+    let mut found = Files::new();
+    for p in files::walk(root, &|p: &Path| p.extension().is_some_and(|e| e == "py")) {
+        if p.file_name().is_some_and(|n| n == "made.py") {
             continue;
-        };
-        if tid == last {
-            break;
         }
-        let mut ans = answer(1);
-        if env.eng.task_def(oid, &tid).unwrap().has_tool("seal-tests") {
-            ans["seal"] = json!([{"file": "items.json"}]);
+        if let (Ok(rel), Ok(text)) = (p.strip_prefix(root), std::fs::read_to_string(&p)) {
+            found.insert(rel.to_string_lossy().into_owned(), text);
         }
-        let inputs = env.eng.state(oid, &tid).unwrap().claim_inputs;
-        env.eng.post(oid, &tid, LOOP, None, &ans, &inputs, Some(&folder), false).unwrap();
     }
-    env.eng.release(oid, last, LOOP, "not now").unwrap();
+    found
 }
 /// What a checker or maker call finds in its test folders: whether made.py is beside each part.
 fn made_flags(call: &AgentCall) -> (bool, bool) {
@@ -279,7 +280,7 @@ fn test_the_checker_starts_from_its_earlier_test() {
     let log = seen.clone();
     let checker = move |call: &AgentCall| -> Option<AgentResult> {
         if call.task_id == "fold-weights" {
-            log.lock().push(Seen { files: files::test_files(&call.workdir.join("tests")),
+            log.lock().push(Seen { files: checker_test_files(&call.workdir.join("tests")),
                                    canary: call.meta["canary"].as_str().unwrap_or_default().to_string(),
                                    told: call.prompt.contains("YOUR EARLIER TEST") });
         }
@@ -411,7 +412,8 @@ fn test_a_checker_must_say_what_its_test_checks() {
     let prompts = agents.role_calls("checker");
     assert_eq!(prompts.len(), 2);
     assert!(prompts[1].prompt.contains("Say in open_description and hidden_description what your test checks."));
-    assert!(env.store().latest(&oid, "tests", &format!("{tid}/open")).unwrap().is_none(), "a test that says nothing is not stored");
+    let stored = env.store().latest(&oid, "tests", &format!("{tid}/open")).unwrap();
+    assert!(stored.is_none(), "a test that says nothing is not stored");
 }
 
 #[test]
@@ -420,7 +422,7 @@ fn test_an_open_file_that_holds_the_canary_or_a_sealed_item_is_refused_and_not_s
         let env = testkit::env();
         let oid = new_order(&env);
         if leak == "sealed" {
-            fast_forward_sealing(&env, &oid, "profile-ranges", SEALED_ITEM);
+            sealed_state(&env, &oid, SEALED_ITEM);
         }
         let dry = DryRunBackend::new(&env.settings.checker, &env.settings, Some(env.sim()));
         let calls = Mutex::new(0usize);
@@ -455,7 +457,7 @@ fn test_an_open_file_that_holds_the_canary_or_a_sealed_item_is_refused_and_not_s
 fn test_a_hidden_case_that_quotes_a_sealed_item_becomes_a_fixed_sentence() {
     let env = testkit::env();
     let oid = new_order(&env);
-    fast_forward_sealing(&env, &oid, "profile-ranges", SEALED_ITEM);
+    sealed_state(&env, &oid, SEALED_ITEM);
     let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
     let job = job_for(&tl, &oid, "profile-ranges");
     let hidden = json!([{"name": "test_hidden.py", "part": "hidden", "passed": false, "exit": 1, "tail": "(hidden)"}]);
@@ -623,12 +625,14 @@ fn test_a_red_team_without_a_verdict_is_called_once_more_and_then_the_approach_f
 #[test]
 fn test_a_void_a_stopped_maker_and_an_invalid_answer_leave_no_case_and_the_next_maker_is_told() {
     let (env, oid) = judged_env(5);
-    let canary = env.store().canaries(&oid).unwrap()[0].clone();
+    let store = env.eng.store.clone();
+    let order = oid.clone();
     let maker = move |call: &AgentCall| -> Option<AgentResult> {
         match call.meta["try"].as_i64() {
             Some(1) => Some(AgentResult { ok: false, error: Some("the model ran out of time".into()), ..AgentResult::default() }),
             Some(2) => {                   // the hidden canary in its folder: a breach, a void
                 std::fs::create_dir_all(&call.workdir).unwrap();
+                let canary = store.canaries(&order).unwrap().into_iter().next().unwrap_or_default();
                 std::fs::write(call.workdir.join("transcript.txt"), format!("ran: {canary}\n")).unwrap();
                 Some(answered(answer(1)))
             }
@@ -739,9 +743,10 @@ fn test_a_rerun_copies_the_offered_library_files_too() {
     let src = env.runs.join(&oid).join("pages/lib/block/model.bin");
     std::fs::create_dir_all(src.parent().unwrap()).unwrap();
     std::fs::write(&src, b"model").unwrap();
-    let block = json!({"description": "a block", "task": "lib-task", "rung": "lab",
+    // the block is offered by trace-ops (the blueprint has no "lib-task"): its files go to that task's runs
+    let block = json!({"description": "a block", "task": "trace-ops", "rung": "lab",
                        "files": [{"name": "spice/model.bin", "path": "pages/lib/block/model.bin", "sha256": "x", "bytes": 5}]});
-    env.store().put_entry(&oid, "library", "kv-block", &block, Put::by("lib-task")).unwrap();
+    env.store().put_entry(&oid, "library", "kv-block", &block, Put::by("trace-ops")).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("try-1");
     std::fs::create_dir_all(folder.join("inputs")).unwrap();
@@ -749,7 +754,7 @@ fn test_a_rerun_copies_the_offered_library_files_too() {
     let rerun = json!({"moved": [], "previous": {"numbers": [], "summary": "", "artifacts": []}});
     let inp = inputs_at(&folder, Some(rerun));
     let ap = Approach::new(0, folder.join("approach-0"));
-    let job = job_for(&tl, &oid, "lib-task");
+    let job = job_for(&tl, &oid, "trace-ops");
     ok(tl.prepare(&job, &ap, &inp, &Tests::default()));
     use std::os::unix::fs::PermissionsExt;
     let copied = ap.folder.join("previous/spice/model.bin");
@@ -813,6 +818,150 @@ fn test_the_empty_answer_is_the_one_in_assets_made_py() {
     assert_eq!(whole(&json!({}), None, None), python, "the empty answer is the one of assets/made.py");
 }
 
+/// A task loop on this machine, with agents that answer by the scripted hooks.
+fn loop_on(env: &Env, machine: Arc<Machine>, agents: &Arc<Scripted>) -> TaskLoop {
+    let agents: Arc<dyn AgentBackend> = agents.clone();
+    TaskLoop::new(env.eng.clone(), env.tools.clone(), &env.runs, Guard::off(), machine, Arc::new(move |_, _| Ok(agents.clone())))
+        .with_council(council("more budget"))
+}
+
+/// A machine whose PATH holds a bubblewrap and a socat: the bubblewrap skips the options of its jail and runs the program
+/// after them, so the sandbox is there and a test runs in it. No other program is there.
+fn sandboxed_machine(dir: &Path) -> Arc<Machine> {
+    const BWRAP: &str = "#!/bin/sh
+dir=
+while true; do
+  case \"$1\" in
+    --ro-bind|--bind) shift 3 ;;
+    --tmpfs|--dev|--proc) shift 2 ;;
+    --chdir) dir=\"$2\"; shift 2 ;;
+    --setenv) shift 3 ;;
+    --unshare-*) shift ;;
+    *) break ;;
+  esac
+done
+[ -n \"$dir\" ] && cd \"$dir\"
+exec \"$@\"
+";
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, body) in [("bwrap", BWRAP), ("socat", "#!/bin/sh\nexit 0\n")] {
+        let program = bin.join(name);
+        std::fs::write(&program, body).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = BTreeMap::from([("PATH".to_string(), bin.display().to_string())]);
+    Arc::new(Machine::new(dir, dir, path))
+}
+
+#[test]
+fn test_the_jail_gets_what_the_test_needs_worked_out_once_per_job() {
+    // Python counted the calls of the monkeypatched machine. Here the machine is real, with fake programs: the needs are the
+    // machine's own, the same for every jail the job makes.
+    let dir = tempfile::tempdir().unwrap();
+    let machine = sandboxed_machine(&dir.path().join("machine"));
+    let env = env_with(|s| s.council.push(AgentConfig { kind: "command".into(), ..AgentConfig::default() }), |_| {});
+    let agents = Arc::new(Scripted::new(&env));
+    let tl = loop_on(&env, machine.clone(), &agents);
+    let form = json!({"model": "tiny test model"});
+    let needs = tl.needs(&env.settings, &form).expect("a live order in a sandbox has needs");
+    assert_eq!(needs, machine.test_needs(Some(&form)));
+    let jail = tl.jail(Some(&needs)).expect("a jail");
+    let bwrap = machine.which("bwrap").unwrap();
+    let (a, b) = (jail(&dir.path().join("a"), &IndexMap::new()), jail(&dir.path().join("b"), &IndexMap::new()));
+    assert_eq!(a.first(), Some(&bwrap));
+    assert_eq!(b.first(), Some(&bwrap));
+}
+
+#[test]
+fn test_every_agent_call_names_what_its_shell_may_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine = sandboxed_machine(&dir.path().join("machine"));
+    let env = env_with(|s| s.council.push(AgentConfig { kind: "command".into(), ..AgentConfig::default() }), |_| {});
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env));
+    let tl = loop_on(&env, machine, &agents);
+    let settings = tl.engine.order_settings(&oid).unwrap();
+    let form = env.store().get_order(&oid).unwrap().unwrap().form;
+    let expected = tl.needs(&settings, &form).expect("a live order in a sandbox has needs");
+    claim_and_run(&env, &oid, &tl);
+    let calls = agents.calls.lock().clone();
+    assert!(calls.iter().any(|c| c.role == "maker") && calls.iter().any(|c| c.role == "checker"));
+    assert!(calls.iter().all(|c| c.read_paths == expected), "every call reads what its shell may read");
+}
+
+#[test]
+fn test_a_checker_that_leaves_its_test_as_it_was_for_a_new_decision_is_asked_again() {
+    let env = testkit::env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env));
+    let tid = claim_and_run(&env, &oid, &loop_for(&env, &agents));
+    let files_of = |key: &str, hidden: bool| -> Files {
+        let entry = if hidden { env.store().latest_with_hidden(&oid, "tests", key) }
+                    else { env.store().latest(&oid, "tests", key) };
+        let value = entry.unwrap().unwrap().value;
+        value["files"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+            .collect()
+    };
+    let open_files = files_of(&format!("{tid}/open"), false);
+    let hidden_files = files_of(&format!("{tid}/hidden"), true);
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
+    let job = job_for(&tl, &oid, &tid);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("try");
+    std::fs::create_dir_all(&folder).unwrap();
+    let data = json!({"open_description": "a", "hidden_description": "b"});
+    let check = |decisions: Vec<Value>, rerun: Option<Value>, answer: &Value, open: &Files, cases: Vec<String>| -> Vec<String> {
+        let mut inp = inputs_at(&folder, rerun);
+        inp.n = 2;
+        inp.decisions = decisions;
+        inp.cases = cases;
+        ok(tl.test_problems(&job, &inp, answer, open, &hidden_files))
+    };
+    let new = vec![json!({"choice": "a new choice"})];
+    let unchanged = json!({"open_description": "a", "hidden_description": "b",
+                           "unchanged_because": "The decision leaves the check as it was."});
+    let mut extra = open_files.clone();
+    extra.insert("extra.py".into(), "print('{}')".into());
+    assert_eq!(check(new.clone(), None, &data, &open_files, vec![]), vec![LEFT.to_string()]);
+    assert!(check(new.clone(), None, &unchanged, &open_files, vec![]).is_empty());
+    assert!(check(new.clone(), None, &data, &extra, vec![]).is_empty(), "a changed test is not left as it was");
+    assert!(check(vec![], None, &data, &open_files, vec![]).is_empty(), "a moved input alone does not ask for a change");
+    assert_eq!(check(vec![], None, &data, &open_files, vec!["a broken case".into()]), vec![LEFT.to_string()],
+               "a new journal case asks for a change too (§5.5 W, round 6)");
+    let covered = json!({"open_description": "a", "hidden_description": "b",
+                         "unchanged_because": "The case is covered already."});
+    assert!(check(vec![], None, &covered, &open_files, vec!["a broken case".into()]).is_empty());
+    let floorplan = json!({"reopened": [{"by": "floorplan"}]});
+    assert_eq!(check(vec![], Some(floorplan), &data, &open_files, vec![]), vec![LEFT.to_string()]);
+    assert!(check(vec![], Some(json!({"reopened": [{"by": "x", "ruler": "check-drc"}]})), &data, &open_files, vec![]).is_empty(),
+            "a changed ruler changes no test");
+}
+
+#[test]
+fn test_a_rejected_maker_file_is_refused_before_any_test() {
+    let env = testkit::env();
+    let oid = new_order(&env);
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("try-1");
+    std::fs::create_dir_all(folder.join("approach-0/outputs")).unwrap();
+    std::fs::write(folder.join("approach-0/outputs/chip.gds"), b"same").unwrap();
+    std::fs::create_dir_all(folder.join("inputs")).unwrap();
+    let rerun = json!({"moved": [], "reopened": [{"by": "foundry-accept", "argument": "The seal ring is open."}],
+                       "previous": {"numbers": [], "summary": "", "artifacts": [
+                           {"name": "chip.gds", "path": "pages/x/chip.gds", "sha256": sha256_hex(b"same")}]}});
+    let inp = inputs_at(&folder, Some(rerun));
+    let mut ap = Approach::new(0, folder.join("approach-0"));
+    let mut given = answer(1);
+    given["artifacts"] = json!(["chip.gds"]);
+    ap.answer = Some(given);
+    let job = job_for(&tl, &oid, "finish-gdsii");
+    assert_eq!(ok(tl.rejected_again(&job, &inp, &ap)), Some("The seal ring is open.".to_string()));
+    std::fs::write(folder.join("approach-0/outputs/chip.gds"), b"changed").unwrap();
+    assert_eq!(ok(tl.rejected_again(&job, &inp, &ap)), None);
+}
+
 // ───────────────────────── approaches made one after another (settings approaches_in_turn) ─────────────────────────
 
 fn turn_env(max_tries: i64) -> (Env, String) {
@@ -856,7 +1005,7 @@ fn test_one_after_another_all_three_fail_and_the_try_fails_with_the_first_case()
     let first = env.store().attempts(&oid, Some(&tid)).unwrap().into_iter()
         .find(|a| a.role == "maker" && a.approach == 0).expect("the first approach has an attempt");
     assert!(!first.summary.is_empty(), "the first approach says why it failed");
-    assert_eq!(env.eng.state(&oid, &tid).unwrap().tries, 1);
+    assert_eq!(under(&env, &oid, "tests", &format!("{tid}/case/")).len(), 1, "one case: the first approach's");
 }
 
 #[test]
@@ -864,11 +1013,15 @@ fn test_one_after_another_the_money_runs_out_after_the_first() {
     let env = env_with(|s| {
         s.approaches = 3;
         s.approaches_in_turn = true;
-        s.dryrun_cost_usd = 0.5;
         s.cap_usd = 0.5;
     }, |_| {});
     let oid = new_order(&env);
-    let scripted = Arc::new(Scripted::new(&env).maker(|_| Some(wrong())));
+    let spend = |_: &AgentCall| {
+        let mut result = wrong();
+        result.cost_usd = 0.5;
+        Some(result)
+    };
+    let scripted = Arc::new(Scripted::new(&env).maker(spend));
     claim_and_run(&env, &oid, &loop_with(&env, &scripted, council("park the order")));
     assert_eq!(scripted.role_calls("maker").len(), 1, "no money for the second: it is not made");
 }
@@ -880,8 +1033,11 @@ fn test_one_after_another_the_inputs_move_while_the_second_is_made_and_the_same_
     let oid_moved = oid.clone();
     let moved = Mutex::new(false);
     let maker = move |call: &AgentCall| -> Option<AgentResult> {
-        if call.task_id != "fold-weights" || call.meta["approach"].as_i64() != Some(1) {
+        if call.task_id != "fold-weights" {
             return None;
+        }
+        if call.meta["approach"].as_i64() == Some(0) {
+            return Some(wrong());
         }
         let mut done = moved.lock();
         if !*done {
