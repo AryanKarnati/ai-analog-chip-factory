@@ -377,9 +377,11 @@ dependencies = [
 name = "factory-engine"
 version = "0.2.0"
 dependencies = [
+ "aho-corasick",
  "chrono",
  "factory-core",
  "indexmap",
+ "memchr",
  "parking_lot",
  "regex",
  "serde",
