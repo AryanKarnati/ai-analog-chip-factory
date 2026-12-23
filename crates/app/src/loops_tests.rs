@@ -272,6 +272,111 @@ fn test_stop_cancels_the_task_in_flight_before_joining() {
     assert!(pool.status().is_empty());
 }
 
+/// A task loop that is cancelled only when the call comes while its task runs, as `TaskLoop` is. `at_start` is called when a
+/// task starts.
+#[derive(Default)]
+struct LateTaskLoop {
+    entered: Signal,
+    going_on: Signal,
+    running: Lock<Option<Arc<Signal>>>,
+    ran: Lock<Vec<String>>,
+}
+impl Work for LateTaskLoop {
+    fn run(&self, order_id: &str, _: &str, _: &str) {
+        self.ran.lock().push(order_id.to_string());
+        self.entered.set();
+        self.going_on.wait(10.0);                    // the pool's first call comes in this gap
+        let cancel = Arc::new(Signal::new());
+        *self.running.lock() = Some(cancel.clone());
+        cancel.wait(30.0);
+    }
+    fn cancel_all(&self) {
+        if let Some(cancel) = &*self.running.lock() {
+            cancel.set();
+        }
+        self.going_on.set();
+    }
+}
+
+#[test]
+fn a_task_that_was_taken_just_before_the_stop_is_cancelled_too() {
+    let s = setup();
+    let oid = s.engine.place_order(&json!({"name": "Late order", "model": "tiny"})).unwrap();
+    s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+    let work = Arc::new(LateTaskLoop::default());
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), 1);
+    pool.start();
+    assert!(work.entered.wait(10.0), "the loop never picked up a task");
+    let t0 = Instant::now();
+    pool.stop(Duration::from_secs(20));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+}
+
+/// A task loop that keeps its task until it is told to go on, and notes what the pool gave it.
+struct HoldingTaskLoop {
+    go_on: Arc<Signal>,
+    calls: Lock<Vec<(String, String)>>,
+}
+impl Work for HoldingTaskLoop {
+    fn run(&self, order_id: &str, _: &str, loop_id: &str) {
+        self.calls.lock().push((order_id.into(), loop_id.into()));
+        self.go_on.wait(30.0);
+    }
+    fn cancel_all(&self) {
+        self.go_on.set();
+    }
+}
+
+fn holding(s: &Setup, orders: usize, size: i64) -> (Vec<String>, Arc<HoldingTaskLoop>, Arc<LoopPool>) {
+    let ids: Vec<String> = (0..orders).map(|_| {
+        let oid = s.engine.place_order(&json!({"name": "Held order", "model": "tiny"})).unwrap();
+        s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+        oid
+    }).collect();
+    let work = Arc::new(HoldingTaskLoop { go_on: Arc::new(Signal::new()), calls: Lock::new(Vec::new()) });
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), size);
+    pool.start();
+    (ids, work, pool)
+}
+
+#[test]
+fn the_loops_take_tasks_from_every_running_order_in_turn() {
+    let s = setup();
+    let (ids, work, pool) = holding(&s, 2, 4);
+    assert!(wait_for(|| work.calls.lock().len() == 4, Duration::from_secs(20)));
+    let served: Vec<String> = work.calls.lock().iter().map(|c| c.0.clone()).collect();
+    pool.stop(Duration::from_secs(10));
+    for id in &ids {
+        assert_eq!(served.iter().filter(|o| *o == id).count(), 2, "{served:?}");
+    }
+}
+
+#[test]
+fn the_status_names_the_task_only_while_the_loop_works_on_it() {
+    let s = setup();
+    let (ids, work, pool) = holding(&s, 1, 1);
+    assert!(wait_for(|| work.calls.lock().len() == 1, Duration::from_secs(20)));
+    assert_eq!(pool.status()[0]["order"], json!(ids[0]));
+    assert!(pool.status()[0]["task"].is_string() && pool.status()[0]["since"].is_f64());
+    s.engine.set_order_status(&ids[0], OrderStatus::Paused, "").unwrap();
+    work.go_on.set();
+    assert!(wait_for(|| pool.status()[0]["task"].is_null(), Duration::from_secs(20)));
+    assert!(pool.status()[0]["order"].is_null() && pool.status()[0]["since"].is_null());
+    pool.stop(Duration::from_secs(10));
+}
+
+#[test]
+fn the_name_of_a_loop_that_still_works_is_not_given_to_a_new_one() {
+    let s = setup();
+    let (_, work, pool) = holding(&s, 1, 2);
+    assert!(wait_for(|| work.calls.lock().len() == 2, Duration::from_secs(20)));
+    pool.resize(1);                                  // loop-02 finishes its task first
+    pool.resize(2);
+    let names: Vec<Value> = pool.status().iter().map(|l| l["loop"].clone()).collect();
+    assert_eq!(names, [json!("loop-01"), json!("loop-03")]);
+    pool.stop(Duration::from_secs(10));
+}
+
 #[test]
 fn test_stop_works_when_the_task_loop_has_no_cancel_all() {
     let s = setup();
