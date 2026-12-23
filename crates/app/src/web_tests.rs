@@ -653,3 +653,75 @@ fn test_the_not_answering_notice_says_how_to_start_the_factory_again() {
     assert!(src.contains("The factory is not answering. This page keeps trying every second. \
                           If you closed it, start it again with ./run.sh in the project folder."), "the notice text");
 }
+
+#[test]
+fn test_the_settings_fields_are_in_four_groups_and_the_automatic_line_sits_in_the_memory_group() {
+    if !node_ready() {
+        return;
+    }
+    let settings = json!({"pool_size": 3, "approaches": 3, "max_tries": 4, "order_cap_usd": 0, "cap_usd": 5,
+                          "memory_limit_gb": 0, "agent_memory_gb": 0, "approaches_in_turn": true, "autostart": false,
+                          "foundry": "dryrun", "sandbox": "auto", "maker": {"type": "dryrun"},
+                          "checker": {"type": "dryrun"}, "council": []});
+    let html = page_str("settingsFieldsHTML(ST.settings)", json!({"settings": settings}));
+    let at = |text: &str| html.find(text).unwrap_or_else(|| panic!("no {text}"));
+    let (work, spending) = (at("<legend class=\"d-label\">Work</legend>"), at("<legend class=\"d-label\">Spending</legend>"));
+    let memory = at("<legend class=\"d-label\">Memory of this computer</legend>");
+    let safety = at("<legend class=\"d-label\">Safety and foundry</legend>");
+    let maker = at("Maker (writes the design)");
+    assert!(work < spending && spending < memory && memory < safety && safety < maker, "{html}");
+    let auto = at(r#"id="memory-auto""#);
+    assert!(memory < auto && auto < safety, "the automatic line is in the memory group");
+    assert!(words(&html).contains("With a Claude plan you get no bill for the agents. The dollars are an estimate of their \
+                                   work, which counts towards your plan's usage limits."));
+    assert!(words(&html).contains("Make approaches one after another (uses less money and memory)"));
+    for name in ["pool_size", "approaches", "max_tries", "approaches_in_turn", "autostart", "order_cap_usd", "cap_usd",
+                 "memory_limit_gb", "agent_memory_gb", "sandbox", "foundry"] {
+        assert!(html.contains(&format!(r#"name="{name}""#)), "the field {name}");
+    }
+}
+
+#[test]
+fn test_the_claude_estimate_line_is_for_a_live_order_with_a_claude_agent_only() {
+    if !node_ready() {
+        return;
+    }
+    let site = site();
+    let oid = site.order();
+    let spec = site.get(&format!("/api/orders/{oid}/spec")).json();
+    let snap = site.get(&format!("/api/orders/{oid}/snapshot")).json();
+    let bp = site.get("/api/blueprint").json();
+    let estimate = "An estimate. With a Claude plan you get no bill: it counts towards your plan's usage limits.";
+    let cases = [
+        (true, json!({"maker": {"type": "claude-code"}, "checker": {"type": "dryrun"}}), true),
+        (true, json!({"maker": {"type": "dryrun"}, "checker": {"type": "claude-code"}}), true),
+        (true, json!({"maker": {"type": "command"}, "checker": {"type": "command"}}), false),
+        (false, json!({"maker": {"type": "claude-code"}, "checker": {"type": "claude-code"}}), false),
+    ];
+    for (live, settings, shown) in cases {
+        let state = json!({"bp": bp, "spec": spec, "snap": snap, "orderId": oid, "loops": [], "events": [],
+                           "order": {"name": "Order", "status": "running", "form": {"targets": {}},
+                                     "live": live, "settings": settings}});
+        let html = page_dom("(updateOverview(), EL['#ov-order'].innerHTML)", state);
+        assert_eq!(words(html.as_str().unwrap()).contains(estimate), shown, "live {live}, {settings}");
+    }
+}
+
+#[test]
+fn test_idle_loops_say_what_the_order_is_doing() {
+    if !node_ready() {
+        return;
+    }
+    let site = site();
+    let oid = site.order();
+    let spec = site.get(&format!("/api/orders/{oid}/spec")).json();
+    let snap = site.get(&format!("/api/orders/{oid}/snapshot")).json();
+    let bp = site.get("/api/blueprint").json();
+    for (status, said) in [("running", "idle, waiting for a ready task"), ("paused", "idle: this order is paused"),
+                           ("finished", "idle: this order is finished")] {
+        let state = json!({"bp": bp, "spec": spec, "snap": snap, "orderId": oid, "loops": [{"loop": "loop-01"}],
+                           "events": [], "order": {"name": "Order", "status": status, "form": {"targets": {}}}});
+        let html = page_dom("(updateOverview(), EL['#ov-loops'].innerHTML)", state);
+        assert!(words(html.as_str().unwrap()).contains(said), "{status}");
+    }
+}
