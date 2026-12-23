@@ -2,10 +2,10 @@
 
 use super::{Refusal, Reply};
 use axum::Router;
-use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
 use axum::body::Body;
 use axum::extract::Path;
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use factory_core::util;
@@ -16,12 +16,12 @@ use std::path::{Path as FsPath, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-/// A file larger than this is sent in pieces: a bundle can be hundreds of megabytes, and this computer's memory is for the
-/// agents.
-const WHOLE: u64 = 8 << 20;
-const PIECE: usize = 256 << 10;
+/// A file up to this size is answered in one go. A larger one is sent in pieces, so that a slow browser holds no memory and
+/// no thread.
+const WHOLE: u64 = 256 << 10;
+const PIECE: u64 = 256 << 10;
 
 /// GET /, /live/graph.html, /blueprint/, /web/{*path}, /blueprint-src/{*path}
 pub fn routes() -> Router<Arc<super::App>> {
@@ -31,6 +31,17 @@ pub fn routes() -> Router<Arc<super::App>> {
         .route("/blueprint/", get(blueprint_index))
         .route("/web/{*path}", get(web_file))
         .route("/blueprint-src/{*path}", get(blueprint_file))
+        .route("/blueprint", get(slash_redirect))
+        .route("/web", get(slash_redirect))
+        .route("/blueprint-src", get(slash_redirect))
+}
+
+/// Python's redirect for an address that lacks the slash of a folder: 307 to the same address with the slash, on this host.
+async fn slash_redirect(uri: Uri, headers: HeaderMap) -> Response {
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok()).unwrap_or("testserver");
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    let location = format!("http://{host}{}/{query}", uri.path());
+    (StatusCode::TEMPORARY_REDIRECT, [(LOCATION, location)]).into_response()
 }
 
 async fn index() -> Response {
@@ -77,7 +88,7 @@ async fn send_static(find: impl FnOnce() -> Option<PathBuf> + Send + 'static) ->
 /// A file as an answer: its bytes and its content type. With `save_as`, the browser saves it under that name instead of
 /// showing it. Also used for the files of an order and for the bundle.
 pub fn file_answer(path: &FsPath, save_as: Option<&str>) -> Reply<Response> {
-    let mut file = File::open(path)?;
+    let file = File::open(path)?;
     let size = file.metadata()?.len();
     let mut content_type = content_type_of(path).to_string();
     if content_type.starts_with("text/") {
@@ -88,64 +99,110 @@ pub fn file_answer(path: &FsPath, save_as: Option<&str>) -> Reply<Response> {
         builder = builder.header(CONTENT_DISPOSITION, disposition(name));
     }
     let body = if size > WHOLE {
-        Body::from_stream(pieces(file))
+        Body::from_stream(Pieces::new(file, size))
     } else {
         let mut bytes = Vec::with_capacity(size as usize);
-        file.read_to_end(&mut bytes)?;
+        file.take(size).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != size {
+            return Err(Refusal::new(500, "The file changed while it was sent."));
+        }
         Body::from(bytes)
     };
     builder.body(body).map_err(|_| Refusal::new(500, "The factory could not send this file."))
 }
 
-/// The pieces of a file, read on a thread of their own as the browser takes them.
-struct Pieces(mpsc::Receiver<io::Result<Vec<u8>>>);
+/// The pieces of a file, one read at a time: the next piece is read only when the browser has taken the last one. While a
+/// browser is slow no thread waits for it, and one piece is all that is held.
+struct Pieces {
+    file: Option<File>,
+    reading: Option<JoinHandle<(Option<File>, io::Result<Vec<u8>>)>>,
+    left: u64,
+}
+
+impl Pieces {
+    fn new(file: File, size: u64) -> Pieces {
+        Pieces { file: Some(file), reading: None, left: size }
+    }
+}
 
 impl Stream for Pieces {
     type Item = io::Result<Vec<u8>>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.0.poll_recv(cx)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(reading) = this.reading.as_mut() {
+                let (file, result) = match Pin::new(reading).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(done)) => done,
+                    Poll::Ready(Err(_)) => (None, Err(io::Error::other("the file could not be read"))),
+                };
+                this.reading = None;
+                return Poll::Ready(Some(match result {
+                    Ok(bytes) if !bytes.is_empty() => {
+                        this.left -= bytes.len() as u64;
+                        this.file = file;
+                        Ok(bytes)
+                    }
+                    Ok(_) => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file got shorter while it was sent")),
+                    Err(e) => Err(e),
+                }));
+            }
+            if this.left == 0 {
+                return Poll::Ready(None);
+            }
+            let Some(mut file) = this.file.take() else { return Poll::Ready(None) };
+            let want = this.left.min(PIECE) as usize;
+            this.reading = Some(tokio::task::spawn_blocking(move || {
+                let mut piece = vec![0; want];
+                let result = file.read(&mut piece).map(|n| {
+                    piece.truncate(n);
+                    piece
+                });
+                (Some(file), result)
+            }));
+        }
     }
 }
 
-fn pieces(mut file: File) -> Pieces {
-    let (give, take) = mpsc::channel(4);
-    tokio::task::spawn_blocking(move || {
-        loop {
-            let mut piece = vec![0; PIECE];
-            let read = file.read(&mut piece).map(|n| {
-                piece.truncate(n);
-                piece
-            });
-            let last = read.as_ref().map_or(true, Vec::is_empty);
-            if give.blocking_send(read).is_err() || last {
-                return;
-            }
-        }
-    });
-    Pieces(take)
-}
-
-/// The content type Python's `mimetypes` gives for the suffixes the factory uses. What it does not know is text, as Starlette
-/// answers it.
+/// The content type Python's `mimetypes` gives for the file's name, as Starlette sends it: a file it does not know is text. An
+/// encoding suffix (.gz, .bz2, .xz, .br) is looked past: "a.tar.gz" is a tar.
 fn content_type_of(path: &FsPath) -> &'static str {
-    let suffix = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let inner = ["gz", "bz2", "xz", "br"]
+        .iter()
+        .find_map(|enc| name.strip_suffix(&format!(".{enc}")))
+        .unwrap_or(&name);
+    let suffix = FsPath::new(inner).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
     match suffix.as_str() {
-        "html" | "htm" => "text/html",
+        "htm" | "html" => "text/html",
         "xhtml" => "application/xhtml+xml",
+        "xml" => "application/xml",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
         "json" => "application/json",
+        "yaml" => "application/yaml",
         "md" => "text/markdown",
         "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "py" => "text/x-python",
+        "c" => "text/x-csrc",
+        "h" => "text/x-chdr",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/vnd.microsoft.icon",
         "pdf" => "application/pdf",
-        "xml" => "application/xml",
+        "oas" => "application/vnd.fujitsu.oasys",
         "zip" => "application/zip",
-        "py" => "text/x-python",
+        "tar" => "application/x-tar",
+        "pt" => "application/vnd.snesdev-page-table",
+        "bin" => "application/octet-stream",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "woff2" => "font/woff2",
         _ => "text/plain",
     }
 }

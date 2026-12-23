@@ -79,6 +79,7 @@ impl App {
             .merge(tasks::routes())
             .merge(pages::routes())
             .fallback(|| async { Refusal::new(404, "There is nothing at this address.") })
+            .method_not_allowed_fallback(|| async { Refusal::new(405, "Method Not Allowed") })
             .layer(middleware::from_fn_with_state(self.clone(), gate::guard))
             .with_state(self.clone())
     }
