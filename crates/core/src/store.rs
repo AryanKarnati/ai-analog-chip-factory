@@ -1,13 +1,13 @@
 //! SQLite storage for the factory (DESIGN.md §3.2). One connection, guarded by one lock that a thread may take again.
 
 use crate::contracts::{Attempt, Entry, Event, OrderRow, OrderStatus, TaskDef, TaskState};
-use crate::py::dumps_store;
+use crate::py::{dumps_store, loads};
 use crate::util::now;
 use crate::{Error, Result};
 use parking_lot::{ReentrantMutex, ReentrantMutexGuard};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, Params, Row, params, params_from_iter};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::path::Path;
 
@@ -225,7 +225,7 @@ impl Store {
         }
         if let Some(finished_at) = change.finished_at {
             sets.push("finished_at = ?");
-            args.push(finished_at.map_or(Sql::Null, Sql::Real));
+            args.push(finished_at.map_or(Sql::Null, |t| Sql::Real(finite(t))));
         }
         if let Some(note) = &change.note {
             sets.push("note = ?");
@@ -266,9 +266,9 @@ impl Store {
         let inner = self.inner.lock();
         query_rows(
             &inner.conn,
-            "SELECT def FROM order_tasks WHERE order_id = ? ORDER BY seq",
+            "SELECT task_id, def FROM order_tasks WHERE order_id = ? ORDER BY seq",
             params![order_id],
-            |r| task_def(&r.get::<_, String>(0)?),
+            |r| Ok(task_def(&r.get::<_, String>(0)?, &r.get::<_, Option<String>>(1)?.unwrap_or_default())),
         )
     }
 
@@ -309,10 +309,10 @@ impl Store {
             &inner.conn,
             "SELECT state FROM task_states WHERE order_id = ? AND task_id = ?",
             params![order_id, task_id],
-            |r| Ok(r.get::<_, String>(0)?),
+            |r| Ok(r.get::<_, Option<String>>(0)?),
         )?;
         match text {
-            Some(text) => task_state(&text),
+            Some(text) => Ok(task_state(text.as_deref(), order_id, task_id)),
             None => Err(Error::not_found(task_id)),
         }
     }
@@ -321,18 +321,27 @@ impl Store {
         let inner = self.inner.lock();
         query_rows(
             &inner.conn,
-            "SELECT s.state FROM task_states s
+            "SELECT s.task_id, s.state FROM task_states s
              LEFT JOIN order_tasks t ON t.order_id = s.order_id AND t.task_id = s.task_id
              WHERE s.order_id = ? ORDER BY COALESCE(t.seq, 1000000000), s.task_id",
             params![order_id],
-            |r| task_state(&r.get::<_, String>(0)?),
+            |r| {
+                let task_id: String = r.get(0)?;
+                Ok(task_state(r.get::<_, Option<String>>(1)?.as_deref(), order_id, &task_id))
+            },
         )
     }
 
     /// Stamps `updated_at` with the time of the save. The caller's own copy keeps the time it had.
+    /// A float that is not finite is written as 0.0: SQLite and JSON cannot hold it.
     pub fn save_state(&self, state: &TaskState) -> Result<()> {
         let mut stored = state.clone();
         stored.updated_at = now();
+        stored.progress = stored.progress.map(finite);
+        stored.lease_expires = stored.lease_expires.map(finite);
+        stored.spent_usd = finite(stored.spent_usd);
+        stored.spent_total_usd = finite(stored.spent_total_usd);
+        stored.cap_usd = finite(stored.cap_usd);
         let inner = self.inner.lock();
         self.transaction(|| -> Result<()> {
             inner.conn.prepare_cached("INSERT OR REPLACE INTO task_states (order_id, task_id, state) VALUES (?, ?, ?)")?
@@ -364,7 +373,7 @@ impl Store {
                             .execute(params![stood_on, row.id])?;
                         row.inputs = Some(stood_on.clone());
                     }
-                    return Ok((row.into_entry()?, false));
+                    return Ok((row.into_entry(), false));
                 }
             }
             let created = now();
@@ -408,7 +417,7 @@ impl Store {
     fn latest_visible(&self, order_id: &str, page: &str, key: &str, include_hidden: bool) -> Result<Option<Entry>> {
         let inner = self.inner.lock();
         match latest_row(&inner.conn, order_id, page, key)? {
-            Some(row) if include_hidden || !row.hidden => Ok(Some(row.into_entry()?)),
+            Some(row) if include_hidden || !row.hidden => Ok(Some(row.into_entry())),
             _ => Ok(None),
         }
     }
@@ -422,7 +431,7 @@ impl Store {
         sql.push_str(" ORDER BY version");
         let inner = self.inner.lock();
         let rows = query_rows(&inner.conn, &sql, params![order_id, page, key], stored_entry)?;
-        rows.into_iter().map(StoredEntry::into_entry).collect()
+        Ok(rows.into_iter().map(StoredEntry::into_entry).collect())
     }
 
     /// The newest version of each key (unless all_versions), then the filters of `find`.
@@ -449,7 +458,7 @@ impl Store {
         sql.push_str(" ORDER BY e.key, e.version");
         let inner = self.inner.lock();
         let rows = query_rows(&inner.conn, &sql, params_from_iter(args.iter()), stored_entry)?;
-        rows.into_iter().map(StoredEntry::into_entry).collect()
+        Ok(rows.into_iter().map(StoredEntry::into_entry).collect())
     }
 
     /// The canary of every hidden test of the order, older versions too. Read inside SQLite: the tests are long.
@@ -476,7 +485,8 @@ impl Store {
             )?
             .execute(params![
                 attempt.order_id, attempt.task_id, attempt.try_n, attempt.approach, attempt.role, attempt.workdir,
-                attempt.started_at, attempt.ended_at, attempt.outcome, attempt.cost_usd, attempt.summary
+                finite(attempt.started_at), attempt.ended_at.map(finite), attempt.outcome, finite(attempt.cost_usd),
+                attempt.summary
             ])?;
             Ok(inner.conn.last_insert_rowid())
         })
@@ -488,7 +498,7 @@ impl Store {
             let changed = inner.conn.prepare_cached(
                 "UPDATE attempts SET outcome = ?, cost_usd = ?, summary = ?, ended_at = ? WHERE id = ?",
             )?
-            .execute(params![outcome, cost_usd, summary, now(), attempt_id])?;
+            .execute(params![outcome, finite(cost_usd), summary, now(), attempt_id])?;
             if changed == 0 {
                 return Err(Error::not_found(attempt_id.to_string()));
             }
@@ -522,7 +532,7 @@ impl Store {
                 "INSERT INTO events (order_id, ts, kind, task_id, loop, message, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
             )?
             .execute(params![
-                event.order_id, event.ts, event.kind, event.task_id, event.loop_id, event.message,
+                event.order_id, finite(event.ts), event.kind, event.task_id, event.loop_id, event.message,
                 dumps_store(&event.data)
             ])?;
             Ok(inner.conn.last_insert_rowid())
@@ -579,7 +589,7 @@ impl Store {
     pub fn get_settings(&self) -> Result<Option<Value>> {
         let inner = self.inner.lock();
         let data = query_one(&inner.conn, "SELECT data FROM settings WHERE id = 1", [], |r| Ok(r.get::<_, String>(0)?))?;
-        data.map(|text| read_json(&text)).transpose()
+        Ok(data.map(|text| loads(&text).unwrap_or_else(|_| json!({}))))
     }
 
     pub fn put_settings(&self, settings: &Value) -> Result<()> {
@@ -663,22 +673,23 @@ struct StoredEntry {
 }
 
 impl StoredEntry {
-    fn into_entry(self) -> Result<Entry> {
-        Ok(Entry {
+    /// A value that cannot be read is kept as its raw text, so one bad value never hides the page.
+    fn into_entry(self) -> Entry {
+        Entry {
+            value: loads(&self.value).unwrap_or_else(|_| Value::String(self.value.clone())),
+            inputs: inputs_of(self.inputs.as_deref()),
             order_id: self.order_id,
             page: self.page,
             key: self.key,
             version: self.version,
-            value: read_json(&self.value)?,
             author: self.author,
             rung: self.rung,
             unit: self.unit,
             attempt_id: self.attempt_id,
-            inputs: inputs_of(self.inputs.as_deref())?,
             hidden: self.hidden,
             created_at: self.created_at,
             id: Some(self.id),
-        })
+        }
     }
 }
 
@@ -709,13 +720,11 @@ fn latest_row(conn: &Connection, order_id: &str, page: &str, key: &str) -> Resul
     )
 }
 
-fn inputs_of(text: Option<&str>) -> Result<Vec<Value>> {
-    match text {
-        None | Some("") => Ok(Vec::new()),
-        Some(text) => match read_json(text)? {
-            Value::Array(items) => Ok(items),
-            _ => Err(Error::other("the inputs of an entry must be a list")),
-        },
+/// The inputs of an entry. Anything that is not a list reads as no inputs.
+fn inputs_of(text: Option<&str>) -> Vec<Value> {
+    match text.and_then(|t| loads(t).ok()) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
     }
 }
 
@@ -726,9 +735,10 @@ fn order_row(r: &Row<'_>) -> Result<OrderRow> {
     Ok(OrderRow {
         id: r.get("id")?,
         name: r.get::<_, Option<String>>("name")?.unwrap_or_default(),
-        status: OrderStatus::parse(&status).ok_or_else(|| Error::other(format!("{status} is not an order status")))?,
-        form: optional_json(form.as_deref())?,
-        settings: optional_json(settings.as_deref())?,
+        // a status no version knows: Paused, so nothing runs by itself
+        status: OrderStatus::parse(&status).unwrap_or(OrderStatus::Paused),
+        form: optional_json(form.as_deref()),
+        settings: optional_json(settings.as_deref()),
         created_at: r.get("created_at")?,
         finished_at: r.get("finished_at")?,
         note: r.get("note")?,
@@ -743,10 +753,10 @@ fn attempt_row(r: &Row<'_>) -> Result<Attempt> {
         approach: r.get("approach")?,
         role: r.get("role")?,
         workdir: r.get("workdir")?,
-        started_at: r.get("started_at")?,
+        started_at: real_or_zero(r, "started_at")?,
         ended_at: r.get("ended_at")?,
         outcome: r.get("outcome")?,
-        cost_usd: r.get("cost_usd")?,
+        cost_usd: real_or_zero(r, "cost_usd")?,
         summary: r.get("summary")?,
         id: Some(r.get("id")?),
     })
@@ -760,11 +770,8 @@ fn event_row(r: &Row<'_>) -> Result<Event> {
         message: r.get("message")?,
         task_id: r.get("task_id")?,
         loop_id: r.get("loop")?,
-        data: match data.as_deref() {
-            None | Some("") => json!({}),
-            Some(text) => read_json(text)?,
-        },
-        ts: r.get("ts")?,
+        data: data.as_deref().and_then(|t| loads(t).ok()).unwrap_or_else(|| json!({})),
+        ts: real_or_zero(r, "ts")?,
         id: Some(r.get("id")?),
     })
 }
@@ -774,9 +781,10 @@ fn council_record(r: &Row<'_>) -> Result<Value> {
     let id: i64 = r.get("id")?;
     let task_id: String = r.get("task_id")?;
     let created_at: f64 = r.get("created_at")?;
-    let mut record = match read_json(&r.get::<_, String>("record")?)? {
-        Value::Object(map) => map,
-        _ => return Err(Error::other("a council record must be an object")),
+    let text: Option<String> = r.get("record")?;
+    let mut record = match text.as_deref().and_then(|t| loads(t).ok()) {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
     };
     record.insert("id".into(), json!(id));
     record.insert("task_id".into(), json!(task_id));
@@ -784,23 +792,44 @@ fn council_record(r: &Row<'_>) -> Result<Value> {
     Ok(Value::Object(record))
 }
 
-fn task_def(text: &str) -> Result<TaskDef> {
-    TaskDef::from_value(&read_json(text)?)
+/// A task of the order. One that cannot be read keeps its id and has the other fields empty.
+fn task_def(task_id: &str, text: &str) -> TaskDef {
+    loads(text)
+        .ok()
+        .and_then(|v| TaskDef::from_value(&v).ok())
+        .unwrap_or_else(|| TaskDef { id: task_id.into(), ..Default::default() })
 }
 
-fn task_state(text: &str) -> Result<TaskState> {
-    Ok(serde_json::from_str::<TaskState>(text)?)
+/// A task state as stored. A null counts as left out, so a null (once NaN) gives the default. One that cannot be read
+/// is the empty state of its task.
+fn task_state(text: Option<&str>, order_id: &str, task_id: &str) -> TaskState {
+    text.and_then(|t| state_from_text(t).ok()).unwrap_or_else(|| TaskState::new(order_id, task_id))
 }
 
-fn read_json(text: &str) -> Result<Value> {
-    Ok(serde_json::from_str::<Value>(text)?)
+fn state_from_text(text: &str) -> Result<TaskState> {
+    let Value::Object(mut map) = loads(text)? else {
+        return Err(Error::other("a task state must be an object"));
+    };
+    map.retain(|_, v| !v.is_null());
+    Ok(serde_json::from_value(Value::Object(map))?)
 }
 
-fn optional_json(text: Option<&str>) -> Result<Value> {
+/// The JSON of a stored field. NULL reads as null; text that cannot be read reads as an empty object.
+fn optional_json(text: Option<&str>) -> Value {
     match text {
-        Some(text) => read_json(text),
-        None => Ok(Value::Null),
+        Some(text) => loads(text).unwrap_or_else(|_| json!({})),
+        None => Value::Null,
     }
+}
+
+/// A float that SQLite or JSON cannot hold is written as 0.0.
+fn finite(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// A REAL column that may be NULL (SQLite stores NaN as NULL): NULL reads as 0.0.
+fn real_or_zero(r: &Row<'_>, name: &str) -> Result<f64> {
+    Ok(r.get::<_, Option<f64>>(name)?.unwrap_or(0.0))
 }
 
 /// Every row of a query, read by `map`.

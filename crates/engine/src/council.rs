@@ -205,7 +205,11 @@ impl Engine {
                 self.end_lab(order_id, task_of(&graph, task_id)?, &argument)?;
             }
             if no_quorum || choice == Some("park the order") {
-                let update = OrderUpdate { status: Some(OrderStatus::Parked), note: Some(argument.clone()), ..Default::default() };
+                let update = OrderUpdate {
+                    status: Some(OrderStatus::Parked),
+                    note: Some(argument.clone()),
+                    ..Default::default()
+                };
                 self.store.update_order(order_id, update)?;
                 let mut st = self.store.get_state(order_id, task_id)?;
                 if st.status == Status::Active {

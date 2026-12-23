@@ -1,11 +1,14 @@
 //! Tests for store.rs (DESIGN.md §3.2). No network, no model calls.
 
 use super::*;
-use crate::contracts::{Attempt, Event, OrderStatus, Status, Step, TaskDef, TaskState};
+use crate::contracts::{Attempt, Event, OrderStatus, PAGES, Status, Step, TaskDef, TaskState};
 use indexmap::IndexMap;
 use serde_json::json;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 fn make_task(tid: &str) -> TaskDef {
     TaskDef {
@@ -727,58 +730,374 @@ fn test_the_same_value_on_newer_inputs_keeps_its_version_and_moves_its_provenanc
     assert_eq!(store.latest("order-1", "orders", "b/y").unwrap().unwrap().inputs, two);
 }
 
-// ───────────────────────── a database made by the Python factory ─────────────────────────
+// ───────────────────────── lock, isolation and errors in nested transactions ─────────────────────────
 
-/// Makes a database with the Python store, reads it here, and writes the same values again: nothing may be new.
 #[test]
-fn test_opens_a_database_made_by_python() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the repository root");
-    let dir = tempfile::tempdir().expect("a temp folder");
-    let db = dir.path().join("factory.sqlite");
-    let script = r#"
-import sys
+fn test_lock_can_be_taken_again_by_the_same_thread_and_another_thread_waits_for_it() {
+    let (_dir, store) = fixture();
+    let first = store.lock();
+    let second = store.lock();
+    drop(second);
+    let acquired = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let _held = store.lock();
+            acquired.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!acquired.load(Ordering::SeqCst), "another thread took the lock while it was held");
+        drop(first);
+        waiter.join().expect("the waiting thread ran");
+    });
+    assert!(acquired.load(Ordering::SeqCst));
+}
+
+/// How many entries of the order a second connection to the same file can see.
+fn entries_seen_from_outside(path: &Path) -> i64 {
+    let reader = rusqlite::Connection::open(path).unwrap();
+    reader.query_row("SELECT COUNT(*) FROM entries WHERE order_id = 'o1'", [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn test_a_reader_during_a_transaction_sees_all_of_it_or_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("factory.sqlite");
+    let store = Store::open(&path).unwrap();
+    new_order(&store, "o1", None);
+    store
+        .transaction(|| -> Result<()> {
+            store.put_entry("o1", "orders", "a/x", &json!(1), Put::by("a"))?;
+            assert_eq!(entries_seen_from_outside(&path), 0, "a part of the transaction was visible");
+            store.put_entry("o1", "orders", "a/y", &json!(2), Put::by("a"))?;
+            store.put_entry("o1", "orders", "a/z", &json!(3), Put::by("a"))?;
+            assert_eq!(entries_seen_from_outside(&path), 0, "a part of the transaction was visible");
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(entries_seen_from_outside(&path), 3);
+}
+
+#[test]
+fn test_an_error_in_a_nested_transaction_that_is_not_caught_undoes_the_outer_one() {
+    // Python: the exception leaves the inner `with` and then the outer one, so the outer block rolls back as a whole
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let result = store.transaction(|| -> Result<()> {
+        store.put_entry("o1", "orders", "a/outer", &json!(1), Put::by("a"))?;
+        store.transaction(|| -> Result<()> {
+            store.put_entry("o1", "orders", "a/inner", &json!(2), Put::by("a"))?;
+            Err(Error::invalid("inner failed"))
+        })?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert!(store.latest("o1", "orders", "a/outer").unwrap().is_none());
+    assert!(store.latest("o1", "orders", "a/inner").unwrap().is_none());
+}
+
+#[test]
+fn test_finished_at_none_clears_the_field() {
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    store.update_order("o1", OrderUpdate { finished_at: Some(Some(5.0)), ..Default::default() }).unwrap();
+    assert_eq!(store.get_order("o1").unwrap().unwrap().finished_at, Some(5.0));
+    store.update_order("o1", OrderUpdate { finished_at: Some(None), ..Default::default() }).unwrap();
+    assert_eq!(store.get_order("o1").unwrap().unwrap().finished_at, None);
+}
+
+#[test]
+fn test_put_entry_with_the_last_value_makes_no_new_version_and_1_differs_from_1_0() {
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let put_value = |value: Value| store.put_entry("o1", "orders", "a/n", &value, Put::by("a")).unwrap();
+    let (first, new) = put_value(json!(1));
+    assert!(new && first.version == 1);
+    let (same, new) = put_value(json!(1));
+    assert!(!new && same.version == 1);
+    // Python writes 1 as "1" and 1.0 as "1.0": different texts, so a new version
+    let (float, new) = put_value(json!(1.0));
+    assert!(new && float.version == 2);
+    let (same, new) = put_value(json!(1.0));
+    assert!(!new && same.version == 2);
+    let (back, new) = put_value(json!(1));
+    assert!(new && back.version == 3);
+}
+
+#[test]
+fn test_a_float_that_is_not_finite_is_written_as_zero() {
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let state = TaskState { progress: Some(f64::NAN), spent_usd: f64::INFINITY, cap_usd: f64::NAN, ..TaskState::new("o1", "a") };
+    store.save_state(&state).unwrap();
+    let got = store.get_state("o1", "a").unwrap();
+    assert_eq!((got.progress, got.spent_usd, got.cap_usd), (Some(0.0), 0.0, 0.0));
+
+    let attempt = store.start_attempt(&Attempt { cost_usd: f64::NAN, ..Attempt::new("o1", "a", 1, 0, "maker", "/w") }).unwrap();
+    store.finish_attempt(attempt, "fail", f64::NAN, "").unwrap();
+    assert_eq!(store.get_attempt(attempt).unwrap().unwrap().cost_usd, 0.0);
+
+    store.add_event(&Event { ts: f64::NAN, ..Event::new("o1", "log", "x") }).unwrap();
+    assert_eq!(store.events("o1", 0, 10, false).unwrap()[0].ts, 0.0);
+}
+
+#[test]
+fn test_one_unreadable_value_does_not_hide_its_page_or_list() {
+    let (_dir, store) = fixture();
+    new_order(&store, "o1", None);
+    store.put_entry("o1", "orders", "a/good", &json!(1), Put::by("a")).unwrap();
+    store.put_entry("o1", "orders", "a/bad", &json!(2), Put::by("a")).unwrap();
+    store.put_entry("o1", "orders", "a/inputs", &json!(3), Put::by("a")).unwrap();
+    store.add_event(&Event::new("o1", "log", "one")).unwrap();
+    store.add_council("o1", "a", &json!({"choice": "more budget"})).unwrap();
+    store.put_settings(&json!({"pool_size": 3})).unwrap();
+    store.save_state(&TaskState::new("o1", "a")).unwrap();
+    {
+        let inner = store.inner.lock();
+        inner
+            .conn
+            .execute_batch(
+                "UPDATE entries SET value = 'not json' WHERE key = 'a/bad';
+                 UPDATE entries SET inputs = 'nope' WHERE key = 'a/inputs';
+                 UPDATE order_tasks SET def = '{bad' WHERE task_id = 'b';
+                 UPDATE orders SET form = 'xx', settings = 'yy', status = 'weird';
+                 UPDATE events SET data = 'zz';
+                 UPDATE council SET record = 'q';
+                 UPDATE settings SET data = 'bad';
+                 UPDATE task_states SET state = '{\"order_id\": \"o1\", \"task_id\": \"a\", \"tries\": null,
+                 \"spent_usd\": null}'",
+            )
+            .unwrap();
+    }
+    let values: Vec<_> = store.entries("o1", "orders", Find::default()).unwrap().into_iter().map(|e| e.value).collect();
+    assert_eq!(values, [json!("not json"), json!(1), json!(3)]);
+    let inputs = store.latest("o1", "orders", "a/inputs").unwrap().unwrap().inputs;
+    assert!(inputs.is_empty());
+
+    let tasks = store.order_tasks("o1").unwrap();
+    assert_eq!(tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(tasks[1].name, "");
+
+    let state = store.get_state("o1", "a").unwrap();
+    assert_eq!((state.tries, state.spent_usd), (1, 0.0));
+
+    let order = store.get_order("o1").unwrap().unwrap();
+    assert_eq!((order.status, order.form, order.settings), (OrderStatus::Paused, json!({}), json!({})));
+    assert_eq!(store.events("o1", 0, 10, false).unwrap()[0].data, json!({}));
+    // an unreadable record reads as an empty one, with its id and task kept
+    let record = &store.council("o1", None).unwrap()[0];
+    assert_eq!((record["choice"].clone(), record["task_id"].clone()), (Value::Null, json!("a")));
+    assert_eq!(store.get_settings().unwrap(), Some(json!({})));
+}
+
+// ───────────────────────── a database written by Python and by Rust ─────────────────────────
+
+/// Python's view of everything the factory keeps for one order, in the shape Rust serialises. A float that is not
+/// finite reads as null, and a lone half of a surrogate pair reads as the replacement character, as `py::loads` does.
+const PY_SNAPSHOT: &str = r#"
+import json, math, sys
+from dataclasses import asdict
 from pathlib import Path
 from factory.store import Store
-s = Store(Path(sys.argv[1]))
-s.create_order("py-1", "Made in Python", {"spec": "ü"}, {"pool_size": 3}, [])
-values = {
-    "tiny": 1e-05, "huge": 1e+16, "tenth": 0.1, "whole_float": 3.0, "whole": 7,
-    "text": "ü", "nested": {"b": [1, 2.5, None], "a": {"ü": True}},
-}
-for key, value in values.items():
-    s.put_entry("py-1", "orders", "py/" + key, value, author="py", rung="model", unit="ü")
-s.close()
+
+PAGES = ["orders", "tests", "library", "requests", "journal", "tools"]
+
+def fix(x):
+    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
+        return None
+    if isinstance(x, str):
+        return x.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    if isinstance(x, dict):
+        return {fix(k): fix(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [fix(v) for v in x]
+    return x
+
+def snap(s, oid):
+    entries = {p: [e.to_dict(redact_hidden=False) for e in s.entries(oid, p, include_hidden=True, latest_only=False)]
+               for p in PAGES}
+    return fix({
+        "order": s.get_order(oid),
+        "orders": s.list_orders(),
+        "tasks": [t.to_dict() for t in s.order_tasks(oid)],
+        "states": [st.to_dict() for st in s.list_states(oid)],
+        "entries": entries,
+        "attempts": [asdict(a) for a in s.attempts(oid)],
+        "events": [asdict(e) for e in s.events(oid, 0, 1000)],
+        "council": s.council(oid),
+        "settings": s.get_settings(),
+    })
 "#;
-    let made = std::process::Command::new("python3")
+
+/// Rust's view of the same things, in the same shape.
+fn snapshot(store: &Store, oid: &str) -> Value {
+    let mut entries = Map::new();
+    for page in PAGES {
+        let found = store.entries(oid, page, Find { include_hidden: true, all_versions: true, ..Default::default() });
+        entries.insert(page.into(), json!(found.unwrap()));
+    }
+    json!({
+        "order": store.get_order(oid).unwrap(),
+        "orders": store.list_orders().unwrap(),
+        "tasks": store.order_tasks(oid).unwrap(),
+        "states": store.list_states(oid).unwrap(),
+        "entries": entries,
+        "attempts": store.attempts(oid, None).unwrap(),
+        "events": store.events(oid, 0, 1000, false).unwrap(),
+        "council": store.council(oid, None).unwrap(),
+        "settings": store.get_settings().unwrap(),
+    })
+}
+
+/// Runs a Python script with the store of this worktree. False (and a message) when python3 is not installed.
+fn run_python(script: &str, args: &[&Path], cwd: &Path) -> bool {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the repository root");
+    let output = Command::new("python3")
         .arg("-c")
         .arg(script)
-        .arg(&db)
+        .args(args)
         .env("PYTHONPATH", &root)
-        .current_dir(dir.path())
-        .output()
-        .expect("python3 runs");
-    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        .current_dir(cwd)
+        .output();
+    let Ok(output) = output else {
+        eprintln!("SKIPPED: python3 is not installed, so the test with the Python store did not run");
+        return false;
+    };
+    assert!(output.status.success(), "python3 failed:\n{}", String::from_utf8_lossy(&output.stderr));
+    true
+}
 
-    let store = Store::open(&db).unwrap();
-    assert_eq!(store.get_order("py-1").unwrap().unwrap().name, "Made in Python");
-    let rust_values = [
-        ("tiny", json!(1e-5)),
-        ("huge", json!(1e16)),
-        ("tenth", json!(0.1)),
-        ("whole_float", json!(3.0)),
-        ("whole", json!(7)),
-        ("text", json!("ü")),
-        ("nested", json!({"b": [1, 2.5, null], "a": {"ü": true}})),
-    ];
-    for (key, value) in &rust_values {
-        let page_key = format!("py/{key}");
-        let stored = store.latest("py-1", "orders", &page_key).unwrap().unwrap();
-        assert_eq!(stored.version, 1, "{key}");
-        assert_eq!(stored.value, *value, "{key}");
-        let (again, new) = store
-            .put_entry("py-1", "orders", &page_key, value, Put { rung: Some("model"), unit: Some("ü"), ..Put::by("py") })
-            .unwrap();
-        assert!(!new, "{key} became a new version");
-        assert_eq!(again.version, 1, "{key}");
+#[test]
+fn test_everything_written_by_python_reads_in_rust_as_python_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("factory.sqlite");
+    let expected = dir.path().join("expected.json");
+    let script = format!(
+        r#"{PY_SNAPSHOT}
+from factory.contracts import Attempt, Event, Status, Step, TaskDef, TaskState
+db, expected = Path(sys.argv[1]), Path(sys.argv[2])
+s = Store(db)
+nan = float("nan")
+s.create_order("py-1", "Made in Python ü", {{"spec": "ü", "n": 1.0, "bad": nan}}, {{"pool_size": 3, "big": 1e16}},
+               [TaskDef(id="a", name="Task a", stage="s", lane="l", flow=(0, 1), kind="make"),
+                TaskDef(id="b", name="Task b", stage="s", lane="l", flow=(0, 1), kind="make", needs=("a",))])
+s.add_order_task("py-1", TaskDef(id="lab-1", name="Lab", stage="s", lane="l", flow=(1, 2), kind="lab", dynamic=True))
+s.save_state(TaskState(order_id="py-1", task_id="a", status=Status.ACTIVE, step=Step.MAKE, tries=2, progress=nan,
+                       lease="loop-1", lease_expires=1000.0, inputs={{"x": 2}}, extra_uses=["lab-1"], note="ü note",
+                       spent_usd=0.25, spent_total_usd=1.5, errors=2, cap_usd=5.0))
+s.save_state(TaskState(order_id="py-1", task_id="b"))
+for key, value in [("tiny", 1e-05), ("huge", 1e+16), ("tenth", 0.1), ("whole_float", 3.0), ("whole", 7),
+                   ("text", "ü"), ("nested", {{"b": [1, 2.5, None], "a": {{"ü": True}}}}), ("nan", nan)]:
+    s.put_entry("py-1", "orders", "py/" + key, value, author="py", rung="model", unit="ü")
+s.put_entry("py-1", "orders", "py/both", 1, author="py")
+s.put_entry("py-1", "orders", "py/both", 1.0, author="py")
+s.put_entry("py-1", "tests", "t/secret", {{"canary": "Z1"}}, author="checker", hidden=True)
+s.put_entry("py-1", "tests", "t/open", {{"canary": "shown"}}, author="checker",
+           inputs=[{{"page": "orders", "key": "py/both", "version": 2}}])
+s._conn.execute(
+    "INSERT INTO entries (order_id, page, key, version, value, author, rung, unit, attempt_id, inputs, hidden, created_at)"
+    " VALUES ('py-1', 'orders', 'py/half', 1, ?, 'py', NULL, NULL, NULL, '[]', 0, 1.0)", ('"\\ud83d x"',))
+a1 = s.start_attempt(Attempt(order_id="py-1", task_id="a", try_n=1, approach=0, role="maker", workdir="/w/1"))
+s.finish_attempt(a1, "fail", 0.75, "ü summary")
+s.add_event(Event(order_id="py-1", kind="claim", message="ü step", task_id="a", loop="loop-1",
+                  data={{"nan": nan, "one": 1, "onef": 1.0}}, ts=12.5))
+s.add_council("py-1", "a", {{"choice": "more budget", "n": 1.0, "bad": nan}})
+s.put_settings({{"pool_size": 3, "ratio": 1.0, "bad": nan}})
+s.update_order("py-1", finished_at=123.5, note="ü")
+expected.write_text(json.dumps(snap(s, "py-1")), encoding="utf-8")
+s.close()
+"#
+    );
+    if !run_python(&script, &[&db, &expected], dir.path()) {
+        return;
     }
+    let want: Value = serde_json::from_str(&std::fs::read_to_string(&expected).unwrap()).unwrap();
+    let store = Store::open(&db).unwrap();
+    let got = snapshot(&store, "py-1");
+    assert_eq!(got, want);
+    // the half surrogate pair reads as the replacement character, the NaN as null
+    let value_of = |v: &Value, key: &str| {
+        let entries = v["entries"]["orders"].as_array().unwrap();
+        entries.iter().find(|e| e["key"] == key).unwrap()["value"].clone()
+    };
+    assert_eq!(value_of(&got, "py/half"), json!("\u{fffd} x"));
+    assert_eq!(value_of(&got, "py/nan"), Value::Null);
+}
+
+#[test]
+fn test_everything_written_by_rust_reads_in_python_as_rust_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("factory.sqlite");
+    let expected = dir.path().join("expected.json");
+    let store = Store::open(&db).unwrap();
+    store
+        .create_order(
+            "rs-1",
+            "Made in Rust ü",
+            &json!({"spec": "ü", "n": 1.0, "nested": {"b": [1, 2.5, null]}}),
+            &json!({"pool_size": 3, "big": 1e16}),
+            &[make_task("a"), TaskDef { needs: vec!["a".into()], ..make_task("b") }],
+        )
+        .unwrap();
+    store.add_order_task("rs-1", &TaskDef { kind: "lab".into(), dynamic: true, ..make_task("lab-1") }).unwrap();
+    store
+        .save_state(&TaskState {
+            status: Status::Active,
+            step: Step::Make,
+            tries: 2,
+            progress: Some(f64::NAN),
+            lease: Some("loop-1".into()),
+            lease_expires: Some(1000.0),
+            inputs: IndexMap::from([("x".to_string(), 2)]),
+            extra_uses: vec!["lab-1".into()],
+            note: "ü note".into(),
+            spent_usd: 0.25,
+            spent_total_usd: 1.5,
+            errors: 2,
+            cap_usd: 5.0,
+            ..TaskState::new("rs-1", "a")
+        })
+        .unwrap();
+    store.save_state(&TaskState::new("rs-1", "b")).unwrap();
+    let rust_put = |key: &str, value: Value, put: Put| store.put_entry("rs-1", "orders", key, &value, put).unwrap();
+    for (key, value) in [("tiny", json!(1e-5)), ("huge", json!(1e16)), ("tenth", json!(0.1)), ("text", json!("ü")),
+                         ("nested", json!({"b": [1, 2.5, null], "a": {"ü": true}}))] {
+        rust_put(&format!("rs/{key}"), value, Put { rung: Some("model"), unit: Some("ü"), ..Put::by("rs") });
+    }
+    rust_put("rs/both", json!(1), Put::by("rs"));
+    rust_put("rs/both", json!(1.0), Put::by("rs"));
+    store.put_entry("rs-1", "tests", "t/secret", &json!({"canary": "Z1"}), Put { hidden: true, ..Put::by("checker") }).unwrap();
+    store.put_entry("rs-1", "tests", "t/open", &json!({"canary": "shown"}), Put::by("checker")).unwrap();
+    let attempt = store.start_attempt(&Attempt::new("rs-1", "a", 1, 0, "maker", "/w/1")).unwrap();
+    store.finish_attempt(attempt, "fail", 0.75, "ü summary").unwrap();
+    store
+        .add_event(&Event {
+            task_id: Some("a".into()),
+            loop_id: Some("loop-1".into()),
+            data: json!({"one": 1, "onef": 1.0}),
+            ts: 12.5,
+            ..Event::new("rs-1", "claim", "ü step")
+        })
+        .unwrap();
+    store.add_council("rs-1", "a", &json!({"choice": "more budget", "n": 1.0})).unwrap();
+    store.put_settings(&json!({"pool_size": 3, "ratio": 1.0})).unwrap();
+    let finish = OrderUpdate { finished_at: Some(Some(123.5)), note: Some("ü".into()), ..Default::default() };
+    store.update_order("rs-1", finish).unwrap();
+
+    std::fs::write(&expected, serde_json::to_string(&snapshot(&store, "rs-1")).unwrap()).unwrap();
+    drop(store);
+
+    let script = format!(
+        r#"{PY_SNAPSHOT}
+db, expected = Path(sys.argv[1]), Path(sys.argv[2])
+want = json.loads(expected.read_text(encoding="utf-8"))
+got = snap(Store(db), "rs-1")
+a, b = json.dumps(got, sort_keys=True), json.dumps(want, sort_keys=True)
+if a != b:
+    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    print("python reads:", a[max(0, at - 120):at + 120])
+    print("rust wrote:  ", b[max(0, at - 120):at + 120])
+    sys.exit(1)
+"#
+    );
+    run_python(&script, &[&db, &expected], dir.path());
 }
