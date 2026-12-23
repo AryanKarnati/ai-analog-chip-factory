@@ -124,8 +124,9 @@ pub fn order_form(body: &Value) -> Result<Value> {
 
 /// What the Start box of a live order says: the loops, the approaches, and the spend limits, in plain sentences.
 pub fn start_lines(settings: &Settings) -> Vec<String> {
+    let turn = if settings.approaches_in_turn && settings.approaches > 1 { ", one after another" } else { "" };
     let mut lines = vec![format!(
-        "Loops working at once: {}. Approaches each try makes: {}.",
+        "Loops working at once: {}. Approaches each try makes: {}{turn}.",
         settings.pool_size, settings.approaches
     )];
     if settings.pool_size < BLUEPRINT_LOOPS || settings.approaches < BLUEPRINT_APPROACHES {

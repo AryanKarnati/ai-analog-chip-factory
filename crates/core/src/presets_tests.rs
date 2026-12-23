@@ -436,6 +436,21 @@ fn test_start_lines_match_python() {
 }
 
 #[test]
+fn test_start_lines_say_one_after_another_only_for_several_approaches_in_turn() {
+    let mut settings = Settings::default();
+    settings.pool_size = 10;
+    settings.approaches = 3;
+    settings.cap_usd = 5.0;
+    settings.approaches_in_turn = true;
+    assert_eq!(start_lines(&settings)[0], "Loops working at once: 10. Approaches each try makes: 3, one after another.");
+    settings.approaches = 1;
+    assert_eq!(start_lines(&settings)[0], "Loops working at once: 10. Approaches each try makes: 1.");
+    settings.approaches = 3;
+    settings.approaches_in_turn = false;
+    assert_eq!(start_lines(&settings)[0], "Loops working at once: 10. Approaches each try makes: 3.");
+}
+
+#[test]
 fn test_order_form_matches_python() {
     for (body, expected) in ORDER_CASES {
         let value: Value = serde_json::from_str(body).unwrap();
