@@ -404,11 +404,10 @@ fn a_live_order_starts_no_task_while_the_disk_is_almost_full() {
     s.engine.update_settings(&settings_preset("live").unwrap()).unwrap();
     let live = s.engine.place_order(&json!({"name": "Live order", "model": "tiny"})).unwrap();
     s.engine.set_order_status(&live, OrderStatus::Running, "").unwrap();
-    let mut pool = LoopPool::new(s.engine.clone(), Guard::off(), PostingTaskLoop::new(&s.engine, 0), 1);
-    let disk = |floor| crate::disk::Disk::with_floor(&s.engine.runs_dir, floor);
-    Arc::get_mut(&mut pool).unwrap().disk = disk(u64::MAX);
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), PostingTaskLoop::new(&s.engine, 0), 1);
+    pool.disk.pretend(true);
     assert!(pool.pick("loop-01").unwrap().is_none());
-    Arc::get_mut(&mut pool).unwrap().disk = disk(0);
+    pool.disk.pretend(false);
     assert_eq!(pool.pick("loop-01").unwrap().map(|(order, _)| order), Some(live));
 }
 

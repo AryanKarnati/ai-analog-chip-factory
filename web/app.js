@@ -594,7 +594,7 @@
           <span class="d-muted">${esc(`${gbUsed(r.used_gb)} GB now, ${gbUsed(r.peak_gb)} GB at most so far`)}</span></li>`).join('')}</ul>`
       : '<p class="d-empty">No agent is running.</p>');
     if (m.disk_low) {
-      parts.push(`<p class="d-notice-inline">${esc(`Only ${gb(m.disk_free_gb)} GB of disk space is left. Live orders start no new task until there is more than 5 GB. Free some space, and they go on by themselves.`)}</p>`);
+      parts.push(`<p class="d-notice-inline">${esc(`Only ${gb(m.disk_free_gb)} GB of disk space is left. Live orders start no new task. Free some space, and they go on by themselves.`)}</p>`);
     }
     if ((m.waiting || []).length) {
       const names = [...new Set(m.waiting.map(taskLabel))];   // the seats of one council wait under one name

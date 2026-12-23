@@ -1,7 +1,7 @@
 //! The loop pool (DESIGN.md §8.1): maker loops that take ready tasks from running orders, and the supervisor that expires
 //! leases on open orders. Each loop is a thread; the work itself is `TaskLoop::run`.
 
-use crate::disk::{Disk, FLOOR};
+use crate::disk::Disk;
 use crate::taskloop::TaskLoop;
 use factory_core::{Error, Result};
 use factory_core::store::Stamp;
@@ -288,8 +288,8 @@ impl LoopPool {
         for order in orders.iter().cycle().skip(start).take(orders.len()) {
             if waiting && self.engine.order_settings(order)?.live() {
                 if self.disk.low() {
-                    self.report(&format!("Less than {} GB of disk space is left, so {order} starts no new task. Free some space, and \
-                                          it goes on by itself.", FLOOR >> 30));
+                    self.report(&format!("The disk is almost full, so {order} starts no new task. Free some space, and it goes on by \
+                                          itself."));
                 }
                 continue;
             }

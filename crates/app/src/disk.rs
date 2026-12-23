@@ -2,13 +2,13 @@
 //! that drive is full, Linux itself stops with everything in it, while Linux still reports hundreds of free gigabytes. So
 //! both are asked, and the smaller number counts.
 
-use factory_core::util::free_disk;
+use factory_core::util::disk_space;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// With less than this left, live orders start no new task.
-pub const FLOOR: u64 = 5 << 30;
+/// With less than this left, or less than a tenth of a small disk, live orders start no new task.
+const FLOOR: u64 = 5 << 30;
 /// An answer is used again for this long: asking a Windows drive takes a few milliseconds.
 const KEEP: Duration = Duration::from_secs(5);
 /// Where WSL shows the drive that its own disk file is on, unless a person moved it.
@@ -16,8 +16,15 @@ const WINDOWS_DRIVE: &str = "/mnt/c";
 
 pub struct Disk {
     places: Vec<PathBuf>,
-    floor: u64,
-    last: Mutex<Option<(Instant, Option<u64>)>>,
+    last: Mutex<Option<(Instant, Space)>>,
+}
+
+/// What the disks said together.
+#[derive(Clone, Copy)]
+pub struct Space {
+    /// free bytes on the fullest disk; None when no disk answers: then nothing is held back
+    pub free: Option<u64>,
+    pub low: bool,
 }
 
 impl Disk {
@@ -27,30 +34,39 @@ impl Disk {
         if factory_agents::machine::under_wsl() {
             places.push(WINDOWS_DRIVE.into());
         }
-        Disk { places, floor: FLOOR, last: Mutex::new(None) }
+        Disk { places, last: Mutex::new(None) }
     }
 
-    #[cfg(test)]
-    pub fn with_floor(runs_dir: &Path, floor: u64) -> Disk {
-        Disk { places: vec![runs_dir.to_path_buf()], floor, last: Mutex::new(None) }
-    }
-
-    /// Free bytes on the fullest of the disks. None when no disk answers: then nothing is held back.
-    pub fn free(&self) -> Option<u64> {
+    pub fn space(&self) -> Space {
         let mut last = self.last.lock();
-        if let Some((at, free)) = *last
+        if let Some((at, space)) = *last
             && at.elapsed() < KEEP
         {
-            return free;
+            return space;
         }
-        let free = self.places.iter().filter_map(|p| free_disk(p)).min();
-        *last = Some((Instant::now(), free));
-        free
+        let space = judge(self.places.iter().filter_map(|p| disk_space(p)));
+        *last = Some((Instant::now(), space));
+        space
     }
 
     pub fn low(&self) -> bool {
-        self.free().is_some_and(|free| free < self.floor)
+        self.space().low
     }
+
+    /// Test hook: what the disks say from now on.
+    #[cfg(test)]
+    pub fn pretend(&self, low: bool) {
+        *self.last.lock() = Some((Instant::now() + Duration::from_secs(3600), Space { free: Some(1), low }));
+    }
+}
+
+fn judge(disks: impl Iterator<Item = (u64, u64)>) -> Space {
+    let mut space = Space { free: None, low: false };
+    for (free, all) in disks {
+        space.free = Some(space.free.map_or(free, |least| least.min(free)));
+        space.low |= free < FLOOR.min(all / 10);
+    }
+    space
 }
 
 #[cfg(test)]
@@ -58,14 +74,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_fullest_disk_counts_and_a_missing_one_does_not() {
+    fn one_full_disk_is_enough_and_a_missing_one_says_nothing() {
+        const GB: u64 = 1 << 30;
+        let of = |disks: &[(u64, u64)]| judge(disks.iter().copied());
+        assert!(of(&[(800 * GB, 1000 * GB), (4 * GB, 460 * GB)]).low);
+        assert_eq!(of(&[(800 * GB, 1000 * GB), (4 * GB, 460 * GB)]).free, Some(4 * GB));
+        assert!(!of(&[(6 * GB, 460 * GB)]).low);
+        assert!(!of(&[(3 * GB, 4 * GB)]).low, "a small disk with room");
+        assert!(of(&[(GB / 5, 4 * GB)]).low);
+        assert!(of(&[]).free.is_none() && !of(&[]).low);
         let dir = tempfile::tempdir().unwrap();
-        let free = free_disk(dir.path()).expect("a real disk");
-        assert!(free > 0);
-        let gone = Disk { places: vec![dir.path().join("gone")], floor: u64::MAX, last: Mutex::new(None) };
-        assert!(gone.free().is_none() && !gone.low());
-        let both = Disk { places: vec![dir.path().join("gone"), dir.path().into()], floor: u64::MAX, last: Mutex::new(None) };
-        assert!(both.free().is_some() && both.low());
-        assert!(!Disk::with_floor(dir.path(), 0).low());
+        assert!(disk_space(dir.path()).is_some_and(|(free, all)| 0 < free && free <= all));
+        assert!(disk_space(&dir.path().join("gone")).is_none());
     }
 }

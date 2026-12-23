@@ -196,13 +196,13 @@ pub fn remove_tree(path: &Path) {
     let _ = std::fs::remove_dir(path);
 }
 
-/// Free bytes on the disk that holds `path`, for a normal user. None when it cannot be asked.
-pub fn free_disk(path: &Path) -> Option<u64> {
+/// Free bytes for a normal user, and all bytes, of the disk that holds `path`. None when it cannot be asked.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
     let name = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).ok()?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: `name` is a C string that outlives the call, and `stat` is read only after the call said that it filled it.
     let stat = unsafe { (libc::statvfs(name.as_ptr(), stat.as_mut_ptr()) == 0).then(|| stat.assume_init())? };
-    Some(stat.f_bavail * stat.f_frsize)
+    Some((stat.f_bavail * stat.f_frsize, stat.f_blocks * stat.f_frsize))
 }
 
 // ───────────────────────── where things are ─────────────────────────

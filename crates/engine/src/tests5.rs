@@ -1,7 +1,7 @@
 //! Tests that a rule's removal would fail: the sealing tests of tests/test_engine.py (lines 1226 to 1260 and 1416 to 1480),
 //! and one test for each rule that the mutation checks found nothing for (post, inputs, rulers, stash).
 
-use crate::stash::{Copied, SealSplit, split};
+use crate::stash::{SealSplit, split};
 use crate::testkit::*;
 use crate::{Engine, Tools};
 use factory_core::contracts::{Settings, Status, TaskDef};
@@ -101,10 +101,6 @@ fn lease_for(eng: &Engine, oid: &str, tid: &str, loop_id: &str) {
 fn kept_names(eng: &Engine, oid: &str, page: &str, key: &str) -> Vec<String> {
     let e = eng.store.latest(oid, page, key).unwrap().unwrap();
     e.value["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
-}
-
-fn hidden_of(eng: &Engine, oid: &str, task: &str, stem: &str) -> Value {
-    eng.store.latest_with_hidden(oid, "tests", &format!("{task}/sealed/{stem}")).unwrap().unwrap().value
 }
 
 fn seal_def(eng: &Engine, oid: &str) -> TaskDef {
