@@ -14,7 +14,8 @@ fn test_away_login_names_the_app_and_the_program() {
 #[test]
 fn test_away_text_rules_win_over_the_status() {
     let text = "you hit your weekly limit";
-    assert_eq!(away_reason(text, Some(&json!(500)), false, "Claude", "claude").as_deref(), Some("Claude's usage limit is reached."));
+    let limit = Some("Claude's usage limit is reached.");
+    assert_eq!(away_reason(text, Some(&json!(500)), false, "Claude", "claude").as_deref(), limit);
 }
 
 #[test]
@@ -26,10 +27,11 @@ fn test_away_rule_order_decides_when_two_rules_match() {
 
 #[test]
 fn test_away_status_codes_as_numbers_and_as_text() {
-    assert_eq!(away_reason("", Some(&json!(429)), false, "Claude", "claude").as_deref(), Some("Claude's usage limit is reached."));
-    assert_eq!(away_reason("", Some(&json!("503")), false, "Claude", "claude").as_deref(), Some("Claude is overloaded right now."));
-    assert_eq!(away_reason("", Some(&json!(408)), false, "Claude", "claude").as_deref(), Some("Claude could not be reached."));
-    assert_eq!(away_reason("", Some(&json!(400)), false, "Claude", "claude"), None);
+    let claude = |status: Value| away_reason("", Some(&status), false, "Claude", "claude");
+    assert_eq!(claude(json!(429)).as_deref(), Some("Claude's usage limit is reached."));
+    assert_eq!(claude(json!("503")).as_deref(), Some("Claude is overloaded right now."));
+    assert_eq!(claude(json!(408)).as_deref(), Some("Claude could not be reached."));
+    assert_eq!(claude(json!(400)), None);
     assert_eq!(away_reason("", None, false, "Claude", "claude"), None);
 }
 

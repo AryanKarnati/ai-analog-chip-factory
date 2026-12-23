@@ -19,7 +19,12 @@ use self::command::CommandBackend;
 use self::dryrun::DryRunBackend;
 
 /// The backend an agent config names. Error::Invalid for an unknown one.
-pub fn make_backend(cfg: &AgentConfig, settings: &Settings, guard: &Arc<Guard>, machine: &Arc<Machine>) -> Result<Arc<dyn AgentBackend>> {
+pub fn make_backend(
+    cfg: &AgentConfig,
+    settings: &Settings,
+    guard: &Arc<Guard>,
+    machine: &Arc<Machine>,
+) -> Result<Arc<dyn AgentBackend>> {
     match cfg.kind.as_str() {
         "dryrun" => Ok(Arc::new(DryRunBackend::new(cfg, settings, None))),
         "claude-code" => Ok(Arc::new(ClaudeCodeBackend::new(cfg, settings, guard.clone(), machine.clone()))),
