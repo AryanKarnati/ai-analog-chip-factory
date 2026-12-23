@@ -250,3 +250,11 @@ fn test_stopping_the_factory_stops_the_supervisor() {
     site.app.stop();
     assert!(!site.app.supervisor.running());
 }
+
+#[test]
+fn test_every_setting_says_how_it_is_read() {
+    let all = factory_core::contracts::Settings::default().to_value();
+    for key in all.as_object().unwrap().keys() {
+        assert!(super::KINDS.iter().any(|(name, _)| name == key), "{key} is missing in KINDS: a bad value would become its default");
+    }
+}

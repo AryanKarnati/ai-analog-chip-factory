@@ -142,6 +142,12 @@ length, so a cut in between never leaves it empty.
   to stay under it. After it happened, the order's log and the next try say so.
 - **Few threads:** `OMP_NUM_THREADS` and its relatives are set for agents and tests (cores divided by the jobs that fit at
   once, at least 1), and `MALLOC_ARENA_MAX=2`. Each thread of a maths library takes memory of its own.
+- **Waiting costs nothing:** a loop with nothing to do looks at the orders again only when something was written to the
+  database, by this program or by another one (`Store::stamp`), and once a second for what comes with time alone, such as the
+  end of a hold. Before, ten loops read every task of every running order five times a second, for days when an order waited
+  for a signature: a fifth of a processor core.
+- **`run` works on its own order:** `./run.sh run order-1` leaves every other order alone, also one that is still marked as
+  running. A live order costs money, so only the person who asked for it gets it.
 - **The dry run is not limited:** its programs are the factory's own and tiny, so its guard is `Guard::off()`.
 
 ## 5. What stays Python

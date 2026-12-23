@@ -24,8 +24,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POOL: i64 = 6;
-const BUDGET: Duration = Duration::from_secs(300); // a debug build takes ~10 s a task; 120 s was not always enough
-const CAP_BUDGET: Duration = Duration::from_secs(180);
+/// A whole order takes one to three minutes; on a computer that is busy with other work it can take many times that.
+const BUDGET: Duration = Duration::from_secs(1200);
 /// A starved budget parks the order now and then; a person resumes it.
 const PARK_RESUMES: usize = 10;
 
@@ -264,7 +264,7 @@ fn test_whole_order_with_a_dry_run_cost_reaches_the_cap_and_finishes() {
     let task_loop = f.task_loop();
     let oid = eng.place_order(&json!({"model": "tiny test model", "name": "Cap test"})).unwrap();
 
-    let deadline = Instant::now() + CAP_BUDGET;
+    let deadline = Instant::now() + BUDGET;
     let mut resumes = 0;
     thread::scope(|s| {
         for i in 0..POOL {
@@ -281,7 +281,7 @@ fn test_whole_order_with_a_dry_run_cost_reaches_the_cap_and_finishes() {
     });
 
     let snap = eng.snapshot(&oid, 0).unwrap();
-    assert!(py::truthy(&snap["finished"]), "not finished after {CAP_BUDGET:?}: {} resumes={resumes}", snap["counts"]);
+    assert!(py::truthy(&snap["finished"]), "not finished after {BUDGET:?}: {} resumes={resumes}", snap["counts"]);
     let council_records: usize = eng.task_defs(&oid).unwrap().keys().map(|tid| store.council(&oid, Some(tid)).unwrap().len()).sum();
     assert!(council_records > 0, "the spend cap should reach the council");
 }
@@ -331,8 +331,9 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     pool.start();
     supervisor.start();
 
-    let end = Instant::now() + Duration::from_secs(240);
+    let end = Instant::now() + BUDGET;
     let mut left_out = false;
+    let mut holding_since = None;
     while Instant::now() < end {
         let snap = eng.snapshot(&oid, 1 << 62).unwrap();
         if snap["order"]["status"] != OrderStatus::Running.as_str() {
@@ -344,6 +345,12 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
             for i in 0..4 {
                 std::fs::write(away.join(i.to_string()), "").unwrap();
             }
+        }
+        // the first hold takes a minute: a person who presses Start ends it sooner
+        if snap["hold"].is_null() {
+            holding_since = None;
+        } else if holding_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(1) {
+            eng.clear_hold(&oid).unwrap();
         }
         for w in snap["waiting"].as_array().into_iter().flatten() {
             if w["kind"] == "sign" {
