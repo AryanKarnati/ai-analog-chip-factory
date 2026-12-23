@@ -85,7 +85,10 @@ fn two_jobs(guard: &Arc<Guard>) -> Value {
         let job = waiter_guard.start(Kind::Agent, "second-job", None, Some(&say)).expect("starts");
         run_in(&job, "echo second-ran")
     });
-    thread::sleep(Duration::from_millis(300));
+    // a wait of a moment says nothing; this one lasts longer than the three seconds after which it is said
+    thread::sleep(Duration::from_millis(1500));
+    let early = said.lock().unwrap().len();
+    thread::sleep(Duration::from_millis(2000));
     let mut own = Command::new("python3");
     own.arg("-c").arg(PY_HOLD).stdout(Stdio::piped());
     first.enter(&mut own);
@@ -93,7 +96,7 @@ fn two_jobs(guard: &Arc<Guard>) -> Value {
     drop(first);
     let second = waiter.join().unwrap_or_default();
     let said = said.lock().unwrap().clone();
-    json!({"first": held.trim(), "waited": said, "second": second.trim()})
+    json!({"first": held.trim(), "early": early, "waited": said, "second": second.trim()})
 }
 
 /// (c), (d), (e): programs left behind by a job, the job's folder, and the mark in its environment.
@@ -174,7 +177,7 @@ fn left_over(guard: &Arc<Guard>, place: Place, cleared: bool) -> Value {
     let (mut child, pid) = spawn_in(&job, script);
     let jobs = job.group_dir().and_then(|g| g.parent().map(|p| p.display().to_string()));
     let dir = tempfile::tempdir().expect("a folder");
-    let note = json!({"pid": 1, "address": "http://left", "started_at": 1.0, "seen_at": 1.0, "clean": false,
+    let note = json!({"pid": 999_999_999, "address": "http://left", "started_at": 1.0, "seen_at": 1.0, "clean": false,
                       "jobs": jobs, "mark": guard.mark()});
     std::fs::write(dir.path().join("factory.lock"), note.to_string()).expect("the note");
     let cut_off = match RunLock::take(dir.path(), "http://new", &place) {

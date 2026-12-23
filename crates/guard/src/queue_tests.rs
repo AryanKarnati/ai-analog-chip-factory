@@ -148,7 +148,9 @@ fn test_drop_wakes_the_next_job() {
     let dropped = Instant::now();
     drop(first);
     let started = rx.recv_timeout(Duration::from_secs(2)).expect("the next job starts");
-    assert!(started.duration_since(dropped) < Duration::from_millis(200));
+    // Dropping a job first looks three times for its programs (about 60 ms each with a busy process table), then gives
+    // its memory back: the next job starts within a second.
+    assert!(started.duration_since(dropped) < Duration::from_secs(1));
     drop(waiter.join().unwrap());
 }
 

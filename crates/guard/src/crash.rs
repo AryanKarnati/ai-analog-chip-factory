@@ -9,6 +9,7 @@ use factory_core::{Error, Result};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -26,6 +27,11 @@ pub struct RunLock {
     started_at: f64,
     jobs: Option<String>,
     mark: String,
+    /// the real path of the runs folder, and the device and inode of the lock file: a copy of the folder has other ones
+    folder: String,
+    inode: (u64, u64),
+    /// field 22 of /proc/self/stat: tells this process from a later process with the same pid
+    pid_started: u64,
 }
 
 /// How the factory before this one ended.
@@ -56,9 +62,11 @@ impl RunLock {
         if !lock_exclusive(&file) {
             return Err(Error::invalid(busy_text(&path)));
         }
+        let folder = fs::canonicalize(runs_dir).map_err(io_error)?.display().to_string();
+        let meta = file.metadata().map_err(io_error)?;
         let last = last_end(&path, had_note);
         if let LastEnd::CutOff { .. } = last {
-            stop_left_over(&path);
+            stop_left_over(&path, &folder, (meta.dev(), meta.ino()));
         }
         let jobs = match place {
             Place::Groups(jobs) => Some(jobs.display().to_string()),
@@ -71,6 +79,9 @@ impl RunLock {
             started_at: now(),
             jobs,
             mark: queue::process_mark().to_string(),
+            folder,
+            inode: (meta.dev(), meta.ino()),
+            pid_started: process_started(),
         };
         lock.write(false).map_err(io_error)?;
         Ok((lock, last))
@@ -92,6 +103,9 @@ impl RunLock {
             "clean": clean,
             "jobs": self.jobs,
             "mark": self.mark,
+            "folder": self.folder,
+            "inode": [self.inode.0, self.inode.1],
+            "pid_started": self.pid_started,
         })
         .to_string();
         let mut file = &self.file;
@@ -110,6 +124,12 @@ impl Drop for RunLock {
         // SAFETY: flock only gives back the lock on this open file.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
+}
+
+/// Field 22 of /proc/self/stat: when this process started.
+fn process_started() -> u64 {
+    let text = fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    text.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse().ok()).unwrap_or(0)
 }
 
 fn io_error(err: std::io::Error) -> Error {
@@ -159,20 +179,50 @@ fn last_end(path: &Path, had_note: bool) -> LastEnd {
 
 /// Stops what the cut off factory left running: the cgroup of its jobs (only when the folder has the shape of one of
 /// ours), and every program of this user that carries its tag.
-fn stop_left_over(path: &Path) {
+///
+/// Nothing is stopped for a copy of the runs folder (other folder or other lock file), nor while the factory of the note
+/// still lives. A note from before these checks (no folder, inode or start time) counts only when its pid is gone.
+fn stop_left_over(path: &Path, folder: &str, inode: (u64, u64)) {
     let Ok(text) = fs::read_to_string(path) else { return };
-    let Ok(note) = serde_json::from_str::<Value>(&text) else { return };
-    if let Some(jobs) = note["jobs"].as_str() {
+    let Ok(old) = serde_json::from_str::<Value>(&text) else { return };
+    if !old.is_object() || !left_over_is_ours(&old, folder, inode) {
+        return;
+    }
+    if let Some(jobs) = old["jobs"].as_str() {
         if is_jobs_folder(jobs) {
             let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
             let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
         }
     }
-    if let Some(mark) = note["mark"].as_str() {
+    if let Some(mark) = old["mark"].as_str() {
         if !mark.is_empty() && mark.chars().all(|c| c.is_ascii_alphanumeric()) {
             watch::stop_marked(mark);
         }
     }
+}
+
+/// True when the note belongs to the folder and the lock file that this factory took, and its factory is gone.
+fn left_over_is_ours(old: &Value, folder: &str, inode: (u64, u64)) -> bool {
+    let pid = old["pid"].as_i64().unwrap_or(0);
+    let Some(started) = old["pid_started"].as_u64() else {
+        return !process_exists(pid);
+    };
+    if old["folder"].as_str() != Some(folder) || old["inode"] != json!([inode.0, inode.1]) {
+        return false;
+    }
+    !process_started_is(pid, started)
+}
+
+/// True when the process with this pid started at `started` (field 22 of its stat).
+fn process_started_is(pid: i64, started: u64) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|t| t.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(19)?.parse::<u64>().ok()))
+        == Some(started)
+}
+
+fn process_exists(pid: i64) -> bool {
+    pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// True for the jobs/ folder of a factory's own scope: under /sys/fs/cgroup, the last part `jobs`, and its parent a scope

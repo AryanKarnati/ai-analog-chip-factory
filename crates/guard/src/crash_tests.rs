@@ -131,7 +131,7 @@ fn test_only_the_folder_shape_of_a_factory_scope_is_stopped() {
 fn tagged_sleep(tag: &str) -> Child {
     Command::new("sh")
         .arg("-c")
-        .arg("exec sleep 60")
+        .arg("exec sleep 6")
         .env(watch::TAG, tag)
         .spawn()
         .expect("sh starts")
@@ -153,7 +153,7 @@ fn test_what_a_cut_off_factory_left_running_is_stopped_by_its_mark() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let mark = "f00dbeef00c0ffee";
-    let note = json!({"pid": 1, "address": "http://old", "started_at": 1.0, "seen_at": 5.0, "clean": false,
+    let note = json!({"pid": 999_999_999, "address": "http://old", "started_at": 1.0, "seen_at": 5.0, "clean": false,
                       "jobs": null, "mark": mark});
     fs::write(dir.path().join(LOCK_FILE), note.to_string()).unwrap();
     let mut left = tagged_sleep(&format!("{mark}-3"));
@@ -209,4 +209,71 @@ fn test_a_folder_that_cannot_be_written_is_named_in_the_error() {
     let text = refused.map(|e| e.to_string()).unwrap_or_default();
     assert!(text.starts_with(&format!("The factory can't write in {}: ", folder.display())), "{text}");
     assert!(text.ends_with('.'), "{text}");
+}
+
+#[test]
+fn test_a_copy_of_a_runs_folder_stops_nothing() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mark = "c0ffee00c0ffee00";
+    let note = json!({"pid": 999_999_999, "address": "http://old", "started_at": 1.0, "seen_at": 5.0, "clean": false,
+                      "jobs": null, "mark": mark, "folder": "/somewhere/else", "inode": [1, 2], "pid_started": 7});
+    fs::write(dir.path().join(LOCK_FILE), note.to_string()).unwrap();
+    let mut left = tagged_sleep(&format!("{mark}-3"));
+    let (_lock, last) = RunLock::take(dir.path(), "http://copy", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }));
+    assert!(matches!(left.try_wait(), Ok(None)), "a copy of the folder must not stop the live factory's programs");
+    let _ = left.kill();
+    let _ = left.wait();
+}
+
+#[test]
+fn test_a_note_of_a_factory_that_still_lives_stops_nothing() {
+    use std::os::unix::fs::MetadataExt;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mark = "11ce11ce11ce11ce";
+    let path = dir.path().join(LOCK_FILE);
+    fs::write(&path, "{}").unwrap();
+    let meta = fs::metadata(&path).unwrap();
+    let folder = fs::canonicalize(dir.path()).unwrap().display().to_string();
+    let note = json!({"pid": std::process::id(), "address": "http://live", "started_at": 1.0, "seen_at": 5.0,
+                      "clean": false, "jobs": null, "mark": mark, "folder": folder,
+                      "inode": [meta.dev(), meta.ino()], "pid_started": process_started()});
+    fs::write(&path, note.to_string()).unwrap();
+    let mut left = tagged_sleep(&format!("{mark}-3"));
+    let (_lock, last) = RunLock::take(dir.path(), "http://second", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }));
+    assert!(matches!(left.try_wait(), Ok(None)), "the note's factory is alive: its programs stay");
+    let _ = left.kill();
+    let _ = left.wait();
+}
+
+#[test]
+fn test_an_old_note_stops_its_programs_only_when_its_pid_is_gone() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mark = "01d01d01d01d01d0";
+    let note = json!({"pid": std::process::id(), "address": "http://old", "started_at": 1.0, "seen_at": 5.0,
+                      "clean": false, "jobs": null, "mark": mark});
+    fs::write(dir.path().join(LOCK_FILE), note.to_string()).unwrap();
+    let mut left = tagged_sleep(&format!("{mark}-3"));
+    let (lock, _) = RunLock::take(dir.path(), "http://new", &Place::Watch).unwrap();
+    assert!(matches!(left.try_wait(), Ok(None)), "an old note whose pid is alive stops nothing");
+    drop(lock);
+    let _ = left.kill();
+    let _ = left.wait();
+}
+
+#[test]
+fn test_beat_writes_a_newer_time() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://beat", &Place::Watch).unwrap();
+    let first = note_of(dir.path())["seen_at"].as_f64().unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    lock.beat();
+    let second = note_of(dir.path())["seen_at"].as_f64().unwrap();
+    assert!(second > first, "the note says the factory is still alive: {first} then {second}");
+    drop(lock);
 }

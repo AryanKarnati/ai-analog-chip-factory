@@ -69,6 +69,7 @@ fn two_jobs_that_do_not_fit_together_run_one_after_the_other() {
         return;
     }
     let v = run_trial("two");
+    assert_eq!(v["report"]["early"], 0, "a short wait is not worth a line");
     assert_eq!(v["report"]["waited"], json!(["second-job waits for free memory. It starts by itself."]));
     assert_eq!(v["report"]["first"], "done");
     assert_eq!(v["report"]["second"], "second-ran");
