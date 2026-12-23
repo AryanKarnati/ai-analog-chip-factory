@@ -8,7 +8,12 @@ use tempfile::tempdir;
 
 /// The dry run's settings with the speed, the cost and no requests (tests that need requests set them).
 fn settings(speed: f64, cost: f64) -> Settings {
-    Settings { dryrun_speed: speed, dryrun_cost_usd: cost, dryrun_request_rate: 0.0, ..Settings::default() }
+    Settings {
+        dryrun_speed: speed,
+        dryrun_cost_usd: cost,
+        dryrun_request_rate: 0.0,
+        ..Settings::default()
+    }
 }
 
 fn call(dir: &Path, role: &str, task: &str, meta: Value) -> AgentCall {
@@ -55,13 +60,19 @@ fn fast_sim(fail_make: f64, max_tries: i64) -> Value {
 
 fn number(data: &Value, name: &str) -> Value {
     let numbers = data["numbers"].as_array().cloned().unwrap_or_default();
-    numbers.into_iter().find(|n| n["name"] == name).map_or(Value::Null, |n| n["value"].clone())
+    numbers
+        .into_iter()
+        .find(|n| n["name"] == name)
+        .map_or(Value::Null, |n| n["value"].clone())
 }
 
 fn estimate(result: &AgentResult) -> Value {
     let data = result.data.clone().unwrap_or_default();
     let numbers = data["numbers"].as_array().cloned().unwrap_or_default();
-    numbers.into_iter().find(|n| n["name"] == "estimate").map_or(Value::Null, |n| n["value"].clone())
+    numbers
+        .into_iter()
+        .find(|n| n["name"] == "estimate")
+        .map_or(Value::Null, |n| n["value"].clone())
 }
 
 fn read_json(path: &Path) -> Value {
@@ -69,7 +80,11 @@ fn read_json(path: &Path) -> Value {
 }
 
 fn python(args: &[&str], dir: &Path) -> Output {
-    Command::new("python3").args(args).current_dir(dir).output().expect("python3 runs")
+    Command::new("python3")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("python3 runs")
 }
 
 // ───────────────────────── test_dryrun.py ─────────────────────────
@@ -80,7 +95,11 @@ fn test_numbers_go_to_orders_when_the_task_writes_orders() {
     let (result, _) = maker(dir.path(), "w", json!({"writes": ["library", "orders"]}));
     assert!(result.ok);
     let numbers = result.data.unwrap()["numbers"].clone();
-    assert!(numbers.as_array().is_some_and(|n| !n.is_empty() && n.iter().all(|x| x["page"] == "orders")));
+    assert!(
+        numbers
+            .as_array()
+            .is_some_and(|n| !n.is_empty() && n.iter().all(|x| x["page"] == "orders"))
+    );
 }
 
 #[test]
@@ -88,7 +107,11 @@ fn test_numbers_go_to_the_first_writable_page_without_orders() {
     let dir = tempdir().unwrap();
     let (result, _) = maker(dir.path(), "w", json!({"writes": ["tests", "library"]}));
     let numbers = result.data.unwrap()["numbers"].clone();
-    assert!(numbers.as_array().is_some_and(|n| n.iter().all(|x| x["page"] == "tests") && !n.is_empty()));
+    assert!(
+        numbers
+            .as_array()
+            .is_some_and(|n| n.iter().all(|x| x["page"] == "tests") && !n.is_empty())
+    );
 }
 
 #[test]
@@ -133,7 +156,11 @@ fn test_checker_and_council_calls_also_report_the_configured_cost() {
 #[test]
 fn test_missing_tools_are_written_and_listed() {
     let dir = tempdir().unwrap();
-    let (result, call) = maker(dir.path(), "w", json!({"missing_tools": ["trace-model", "compare-to-reference"]}));
+    let (result, call) = maker(
+        dir.path(),
+        "w",
+        json!({"missing_tools": ["trace-model", "compare-to-reference"]}),
+    );
     assert!(result.ok);
     let tools = result.data.unwrap()["tools"].clone();
     let names: Vec<&Value> = tools.as_array().unwrap().iter().map(|t| &t["name"]).collect();
@@ -145,7 +172,10 @@ fn test_missing_tools_are_written_and_listed() {
         assert!(path.is_file());
         let out = python(&[path.to_str().unwrap()], dir.path());
         assert!(out.status.success());
-        assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), json!({"ok": true, "dryrun": true}));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"ok": true, "dryrun": true})
+        );
         let help = python(&[path.to_str().unwrap(), "--help"], dir.path());
         assert!(help.status.success());
         assert_eq!(serde_json::from_slice::<Value>(&help.stdout).unwrap()["tool"], tool["name"]);
@@ -169,7 +199,10 @@ fn test_missing_tools_not_listed_when_the_answer_fails() {
     assert!(result.ok);
     assert_eq!(data["numbers"][0]["value"], 0);
     assert_eq!(data["tools"], json!([]));
-    assert!(call.workdir.join("outputs").join("check_em.py").is_file(), "the script is still written");
+    assert!(
+        call.workdir.join("outputs").join("check_em.py").is_file(),
+        "the script is still written"
+    );
 }
 
 #[test]
@@ -208,7 +241,12 @@ fn test_lower_rung_estimate_is_drawn_near_the_earlier_value() {
     let lower = json!([{"key": "pick-plan/mvm_energy_pj", "value": 100.0, "rung": "ref"}]);
     let (result, _) = maker(dir.path(), "lower", json!({"lower": lower}));
     let data = result.data.clone().unwrap();
-    let est = data["numbers"].as_array().unwrap().iter().find(|n| n["name"] == "estimate").unwrap();
+    let est = data["numbers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "estimate")
+        .unwrap();
     assert_eq!(est["checks"], "pick-plan/mvm_energy_pj");
     let value = est["value"].as_f64().unwrap();
     assert!((60.0..=140.0).contains(&value), "{value}");
@@ -280,13 +318,22 @@ fn test_council_vote_can_pick_each_ruler_option() {
     let mut seen = std::collections::BTreeSet::new();
     for i in 0..40 {
         // the seed is a whole number here (the Rust settings hold a number, not a text)
-        let settings = Settings { dryrun_seed: i, ..Settings::default() };
+        let settings = Settings {
+            dryrun_seed: i,
+            ..Settings::default()
+        };
         let backend = DryRunBackend::new(&AgentConfig::default(), &settings, None);
         let meta = json!({"council_step": "vote", "options": RULER_OPTIONS, "seat": "dryrun-a"});
         let call = call(&dir.path().join(format!("v{i}")), "council", "t", meta);
         seen.insert(backend.run(&call, None).data.unwrap()["choice"].as_str().unwrap().to_string());
     }
-    assert_eq!(seen, RULER_OPTIONS.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<String>>());
+    assert_eq!(
+        seen,
+        RULER_OPTIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<std::collections::BTreeSet<String>>()
+    );
 }
 
 #[test]
@@ -298,10 +345,19 @@ fn test_a_rerun_keeps_the_earlier_result_as_often_as_the_blueprint_says() {
     let mut held = 0;
     for i in 0..12 {
         let work = dir.path().join(i.to_string());
-        let call = call(&work, "checker", &format!("task-{i}"), json!({"try": 1, "canary": "c", "run": 2}));
+        let call = call(
+            &work,
+            "checker",
+            &format!("task-{i}"),
+            json!({"try": 1, "canary": "c", "run": 2}),
+        );
         assert!(backend.run(&call, None).ok);
         fs::create_dir_all(work.join("outputs")).unwrap();
-        fs::write(work.join("result.json"), r#"{"numbers": [{"name": "dryrun_ok", "value": 1}]}"#).unwrap();
+        fs::write(
+            work.join("result.json"),
+            r#"{"numbers": [{"name": "dryrun_ok", "value": 1}]}"#,
+        )
+        .unwrap();
         let mut codes = BTreeMap::new();
         for run in [0, 2] {
             // an earlier result, and one made on this run
@@ -349,7 +405,13 @@ fn test_dryrun_maker_output_and_data_shape() {
     assert_eq!(data["tools"], json!([]));
     assert_eq!(data["journal"], json!([]));
     assert!([0, 1].iter().any(|v| number(&data, "dryrun_ok") == json!(v)));
-    let est = data["numbers"].as_array().unwrap().iter().find(|n| n["name"] == "estimate").unwrap().clone();
+    let est = data["numbers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "estimate")
+        .unwrap()
+        .clone();
     let value = est["value"].as_f64().unwrap();
     assert!((0.5..=2.0).contains(&value));
     assert_eq!(est["unit"], "a.u.");
@@ -386,7 +448,10 @@ fn test_dryrun_never_fails_on_last_try() {
     let dir = tempdir().unwrap();
     let backend = DryRunBackend::new(&AgentConfig::default(), &settings(0.001, 0.0), Some(fast_sim(1.0, 3)));
     for i in 0..20 {
-        let call = call_with_task(std_call(&dir.path().join(format!("t{i}")), "maker", "make", 3, 0, json!({})), &format!("task-{i}"));
+        let call = call_with_task(
+            std_call(&dir.path().join(format!("t{i}")), "maker", "make", 3, 0, json!({})),
+            &format!("task-{i}"),
+        );
         let res = backend.run(&call, None);
         assert_eq!(number(&res.data.unwrap(), "dryrun_ok"), 1);
         assert_eq!(read_json(&call.workdir.join("outputs/dryrun.json"))["ok"], true);
@@ -403,11 +468,17 @@ fn test_dryrun_sleep_scales_with_speed() {
     let events = Mutex::new(Vec::new());
     let on_event = |s: &str| events.lock().unwrap().push(s.to_string());
     let t0 = Instant::now();
-    let res = backend.run(&std_call(&dir.path().join("slow"), "maker", "make", 1, 0, json!({})), Some(&on_event));
+    let res = backend.run(
+        &std_call(&dir.path().join("slow"), "maker", "make", 1, 0, json!({})),
+        Some(&on_event),
+    );
     let elapsed = t0.elapsed().as_secs_f64();
     assert!(res.ok);
     assert!((0.19..1.5).contains(&elapsed), "{elapsed}");
-    assert_eq!(*events.lock().unwrap(), ["working 25%", "working 50%", "working 75%", "working 100%"]);
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["working 25%", "working 50%", "working 75%", "working 100%"]
+    );
 
     let fast = DryRunBackend::new(&AgentConfig::default(), &settings(0.001, 0.0), Some(fast_sim(0.0, 3)));
     let t0 = Instant::now();
@@ -418,7 +489,14 @@ fn test_dryrun_sleep_scales_with_speed() {
 #[test]
 fn test_dryrun_lab_adds_offer_and_no_requests() {
     let dir = tempdir().unwrap();
-    let backend = DryRunBackend::new(&AgentConfig::default(), &Settings { dryrun_request_rate: 1.0, ..settings(0.001, 0.0) }, None);
+    let backend = DryRunBackend::new(
+        &AgentConfig::default(),
+        &Settings {
+            dryrun_request_rate: 1.0,
+            ..settings(0.001, 0.0)
+        },
+        None,
+    );
     let res = backend.run(&std_call(&dir.path().join("lab"), "maker", "lab", 1, 0, json!({})), None);
     let data = res.data.unwrap();
     assert_eq!(
@@ -431,7 +509,14 @@ fn test_dryrun_lab_adds_offer_and_no_requests() {
 #[test]
 fn test_dryrun_request_rate_one_opens_request_for_make() {
     let dir = tempdir().unwrap();
-    let backend = DryRunBackend::new(&AgentConfig::default(), &Settings { dryrun_request_rate: 1.0, ..settings(0.001, 0.0) }, None);
+    let backend = DryRunBackend::new(
+        &AgentConfig::default(),
+        &Settings {
+            dryrun_request_rate: 1.0,
+            ..settings(0.001, 0.0)
+        },
+        None,
+    );
     let res = backend.run(&std_call(&dir.path().join("make"), "maker", "make", 1, 0, json!({})), None);
     let requests = res.data.unwrap()["requests"].clone();
     assert_eq!(requests.as_array().map(Vec::len), Some(1));
@@ -445,7 +530,10 @@ fn test_dryrun_decision_needed_only_on_first_try_approach_zero() {
     let mut seen = 0;
     for i in 0..60 {
         let meta = json!({"council_rule": "Which option?"});
-        let call = call_with_task(std_call(&dir.path().join(format!("c{i}")), "maker", "make", 1, 0, meta), &format!("task-{i}"));
+        let call = call_with_task(
+            std_call(&dir.path().join(format!("c{i}")), "maker", "make", 1, 0, meta),
+            &format!("task-{i}"),
+        );
         let res = backend.run(&call, None).data.unwrap();
         if !res["decision_needed"].is_null() {
             seen += 1;
@@ -457,10 +545,16 @@ fn test_dryrun_decision_needed_only_on_first_try_approach_zero() {
 
     for i in 0..20 {
         let meta = json!({"council_rule": "Q?"});
-        let call = call_with_task(std_call(&dir.path().join(format!("d{i}")), "maker", "make", 2, 0, meta), &format!("task-{i}"));
+        let call = call_with_task(
+            std_call(&dir.path().join(format!("d{i}")), "maker", "make", 2, 0, meta),
+            &format!("task-{i}"),
+        );
         assert!(backend.run(&call, None).data.unwrap()["decision_needed"].is_null());
         let meta = json!({"council_rule": "Q?"});
-        let call = call_with_task(std_call(&dir.path().join(format!("e{i}")), "maker", "make", 1, 1, meta), &format!("task-{i}"));
+        let call = call_with_task(
+            std_call(&dir.path().join(format!("e{i}")), "maker", "make", 1, 1, meta),
+            &format!("task-{i}"),
+        );
         assert!(backend.run(&call, None).data.unwrap()["decision_needed"].is_null());
     }
 }
@@ -558,7 +652,12 @@ fn test_dryrun_council_steps() {
     let backend = DryRunBackend::new(&AgentConfig::default(), &settings(0.001, 0.0), None);
     let options = json!(["more budget", "another approach", "the fallback"]);
     let answer = backend.run(
-        &call(&dir.path().join("ans"), "council", "trace-ops", json!({"council_step": "answer", "options": options, "seat": "dryrun-a"})),
+        &call(
+            &dir.path().join("ans"),
+            "council",
+            "trace-ops",
+            json!({"council_step": "answer", "options": options, "seat": "dryrun-a"}),
+        ),
         None,
     );
     let data = answer.data.clone().unwrap();
@@ -568,7 +667,12 @@ fn test_dryrun_council_steps() {
 
     let labels = json!(["A", "B", "C"]);
     let rank = backend.run(
-        &call(&dir.path().join("rank"), "council", "trace-ops", json!({"council_step": "rank", "labels": labels, "seat": "dryrun-a"})),
+        &call(
+            &dir.path().join("rank"),
+            "council",
+            "trace-ops",
+            json!({"council_step": "rank", "labels": labels, "seat": "dryrun-a"}),
+        ),
         None,
     );
     let mut ranking: Vec<String> = serde_json::from_value(rank.data.unwrap()["ranking"].clone()).unwrap();
@@ -577,7 +681,12 @@ fn test_dryrun_council_steps() {
     assert_eq!(ranking, ["A", "B", "C"]);
 
     let vote = backend.run(
-        &call(&dir.path().join("vote"), "council", "trace-ops", json!({"council_step": "vote", "options": options, "seat": "dryrun-b"})),
+        &call(
+            &dir.path().join("vote"),
+            "council",
+            "trace-ops",
+            json!({"council_step": "vote", "options": options, "seat": "dryrun-b"}),
+        ),
         None,
     );
     let data = vote.data.unwrap();
@@ -646,9 +755,11 @@ fn parity_specs() -> Vec<Value> {
             "options": ["more budget", "another approach", "the fallback"], "seat": "dryrun-b", "round": 1}}),
     ];
     for i in 0..12 {
-        specs.push(json!({"name": format!("bulk-{i}"), "role": "maker", "task": format!("bulk-task-{i}"), "meta": {
+        specs.push(
+            json!({"name": format!("bulk-{i}"), "role": "maker", "task": format!("bulk-task-{i}"), "meta": {
             "kind": "make", "try": 1 + i % 3, "approach": i % 2, "rung": "guess", "writes": ["orders"],
-            "council_rule": "Which option?", "missing_tools": ["trace-model"], "seal": i % 2 == 0}}));
+            "council_rule": "Which option?", "missing_tools": ["trace-model"], "seal": i % 2 == 0}}),
+        );
     }
     specs
 }
@@ -681,18 +792,33 @@ fn test_same_answers_and_files_as_the_python_backend() {
         .spawn()
         .expect("python3 runs");
     use std::io::Write;
-    proc.stdin.take().unwrap().write_all(Value::Array(specs.clone()).to_string().as_bytes()).unwrap();
+    proc.stdin
+        .take()
+        .unwrap()
+        .write_all(Value::Array(specs.clone()).to_string().as_bytes())
+        .unwrap();
     let out = proc.wait_with_output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let python: Value = serde_json::from_slice(&out.stdout).unwrap();
 
     let rust_dir = tempdir().unwrap();
-    let settings = Settings { dryrun_speed: 0.0, dryrun_seed: 2026, dryrun_request_rate: 0.5, dryrun_cost_usd: 0.25, ..Settings::default() };
+    let settings = Settings {
+        dryrun_speed: 0.0,
+        dryrun_seed: 2026,
+        dryrun_request_rate: 0.5,
+        dryrun_cost_usd: 0.25,
+        ..Settings::default()
+    };
     let backend = DryRunBackend::new(&AgentConfig::default(), &settings, None);
     let mut answers = Map::new();
     for spec in &specs {
         let name = spec["name"].as_str().unwrap();
-        let call = call(&rust_dir.path().join(name), spec["role"].as_str().unwrap(), spec["task"].as_str().unwrap(), spec["meta"].clone());
+        let call = call(
+            &rust_dir.path().join(name),
+            spec["role"].as_str().unwrap(),
+            spec["task"].as_str().unwrap(),
+            spec["meta"].clone(),
+        );
         let result = backend.run(&call, None);
         answers.insert(
             name.to_string(),

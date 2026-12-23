@@ -91,7 +91,11 @@ impl DryRunBackend {
     /// sim None: the blueprint's own `sim` part.
     pub fn new(cfg: &AgentConfig, settings: &Settings, sim: Option<Value>) -> DryRunBackend {
         let sim = sim.unwrap_or_else(|| blueprint_sim().unwrap_or(Value::Null));
-        DryRunBackend { cfg: cfg.clone(), settings: settings.clone(), sim }
+        DryRunBackend {
+            cfg: cfg.clone(),
+            settings: settings.clone(),
+            sim,
+        }
     }
 
     fn rng(&self, call: &AgentCall) -> Random {
@@ -154,7 +158,11 @@ impl DryRunBackend {
                     _ => "orders".into(),
                 })
                 .collect();
-            let shown = if pages.is_empty() { "no page".to_string() } else { pages.into_iter().collect::<Vec<_>>().join(", ") };
+            let shown = if pages.is_empty() {
+                "no page".to_string()
+            } else {
+                pages.into_iter().collect::<Vec<_>>().join(", ")
+            };
             lines.push(format!("posted numbers to: {shown}"));
         }
         lines.push(format!("cost: {:.2} usd (simulated)", result.cost_usd));
@@ -222,7 +230,10 @@ impl DryRunBackend {
         if let Some(run) = m.get("run").filter(|v| py::truthy(v)) {
             made.insert("run".into(), run.clone()); // a rerun: which one
         }
-        fs::write(outputs.join("dryrun.json"), py::dumps_pretty(&Value::Object(made), false, true))?;
+        fs::write(
+            outputs.join("dryrun.json"),
+            py::dumps_pretty(&Value::Object(made), false, true),
+        )?;
 
         let estimate = py::round_to(rng.uniform(0.5, 2.0), 4);
         let page = number_page(m.get("writes"));
@@ -243,10 +254,16 @@ impl DryRunBackend {
         if m.get("seal").is_some_and(py::truthy) {
             let prompts: Vec<String> = (1..=PROMPT_COUNT)
                 .map(|i| {
-                    format!("Dry-run item {i:02} for {}: the result must match the reference for this step.", call.task_id)
+                    format!(
+                        "Dry-run item {i:02} for {}: the result must match the reference for this step.",
+                        call.task_id
+                    )
                 })
                 .collect();
-            fs::write(outputs.join("prompts.json"), py::dumps_pretty(&json!(prompts), false, true) + "\n")?;
+            fs::write(
+                outputs.join("prompts.json"),
+                py::dumps_pretty(&json!(prompts), false, true) + "\n",
+            )?;
             seal = Some(json!([{"file": "outputs/prompts.json", "hidden_share": 0.5}]));
         }
 
@@ -305,7 +322,11 @@ impl DryRunBackend {
             }
         }
 
-        let outcome = if fail { "the made output failed its check on purpose." } else { "made a placeholder output that passes." };
+        let outcome = if fail {
+            "the made output failed its check on purpose."
+        } else {
+            "made a placeholder output that passes."
+        };
         let summary = format!("Dry run of {} on try {}: {outcome}", call.task_id, py::str_of(&try_n));
         let mut data = json!({
             "summary": summary,
@@ -320,7 +341,13 @@ impl DryRunBackend {
         if let Some(seal) = seal {
             data["seal"] = seal;
         }
-        Ok(AgentResult { ok: true, data: Some(data), text: summary, cost_usd: 0.0, ..Default::default() })
+        Ok(AgentResult {
+            ok: true,
+            data: Some(data),
+            text: summary,
+            cost_usd: 0.0,
+            ..Default::default()
+        })
     }
 
     // ------------------------------------------------------------------ checker
@@ -353,10 +380,19 @@ impl DryRunBackend {
         fs::write(&hidden_path, hidden_text)?;
 
         let mut data = Map::new();
-        data.insert("open_description".into(), json!("Checks that the dry-run number dryrun_ok is 1."));
-        data.insert("hidden_description".into(), json!("Checks the same number again, with a sealed part."));
+        data.insert(
+            "open_description".into(),
+            json!("Checks that the dry-run number dryrun_ok is 1."),
+        );
+        data.insert(
+            "hidden_description".into(),
+            json!("Checks the same number again, with a sealed part."),
+        );
         if same {
-            data.insert("unchanged_because".into(), json!("The dry run checks one number, whatever was decided."));
+            data.insert(
+                "unchanged_because".into(),
+                json!("The dry run checks one number, whatever was decided."),
+            );
         }
         let mut rulers = Vec::new();
         for name in list_of(m.get("missing_rulers")) {
@@ -410,7 +446,12 @@ impl DryRunBackend {
             _ => return Ok(failed(format!("dryrun council has no step {}", py::repr(&step)))),
         };
         let text = py::dumps(&data);
-        Ok(AgentResult { ok: true, data: Some(data), text, ..Default::default() })
+        Ok(AgentResult {
+            ok: true,
+            data: Some(data),
+            text,
+            ..Default::default()
+        })
     }
 }
 
@@ -443,14 +484,21 @@ impl AgentBackend for DryRunBackend {
 // ───────────────────────── helpers ─────────────────────────
 
 fn failed(error: impl Into<String>) -> AgentResult {
-    AgentResult { ok: false, error: Some(error.into()), ..Default::default() }
+    AgentResult {
+        ok: false,
+        error: Some(error.into()),
+        ..Default::default()
+    }
 }
 
 /// The blueprint's `sim` part, read fresh (the caller keeps its own copy).
 fn blueprint_sim() -> Result<Value> {
     let text = fs::read_to_string(blueprint_json())?;
     let blueprint: Value = serde_json::from_str(&text)?;
-    blueprint.get("sim").cloned().ok_or_else(|| Error::other("the blueprint has no sim part"))
+    blueprint
+        .get("sim")
+        .cloned()
+        .ok_or_else(|| Error::other("the blueprint has no sim part"))
 }
 
 fn get_or(map: &Map<String, Value>, key: &str, default: Value) -> Value {
@@ -459,7 +507,11 @@ fn get_or(map: &Map<String, Value>, key: &str, default: Value) -> Value {
 
 /// A list from the call (`list(x or [])`): an empty list when the part is missing or not a list.
 fn list_of(value: Option<&Value>) -> Vec<Value> {
-    value.filter(|v| py::truthy(v)).and_then(Value::as_array).cloned().unwrap_or_default()
+    value
+        .filter(|v| py::truthy(v))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn lookup<'a>(table: &'a Value, key: &str) -> Result<&'a Value> {
@@ -486,7 +538,10 @@ fn int_of(value: &Value) -> Result<i64> {
             .as_i64()
             .or_else(|| n.as_f64().map(|f| f.trunc() as i64))
             .ok_or_else(|| Error::other(format!("int() cannot read {}", py::repr(value)))),
-        Value::String(s) => s.trim().parse().map_err(|_| Error::other(format!("invalid literal for int(): {}", py::repr(value)))),
+        Value::String(s) => s
+            .trim()
+            .parse()
+            .map_err(|_| Error::other(format!("invalid literal for int(): {}", py::repr(value)))),
         _ => Err(Error::other(format!("int() cannot read {}", py::repr(value)))),
     }
 }
@@ -524,8 +579,8 @@ fn pause(call: &AgentCall, seconds: f64) -> bool {
 /// A dry-run seat's pick. At the spend cap it leans like a sensible person: mostly more budget, sometimes another
 /// approach or the fallback, rarely parking the order. Other questions: any option, evenly.
 fn council_pick(rng: &mut Random, options: &[Value]) -> Value {
-    let at_cap = options.len() == COUNCIL_CAP_OPTIONS.len()
-        && options.iter().zip(COUNCIL_CAP_OPTIONS).all(|(o, c)| o.as_str() == Some(c));
+    let at_cap =
+        options.len() == COUNCIL_CAP_OPTIONS.len() && options.iter().zip(COUNCIL_CAP_OPTIONS).all(|(o, c)| o.as_str() == Some(c));
     if at_cap {
         json!(*rng.weighted(&COUNCIL_CAP_OPTIONS, &CAP_WEIGHTS))
     } else {

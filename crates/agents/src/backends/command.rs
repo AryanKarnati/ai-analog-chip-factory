@@ -38,7 +38,12 @@ pub struct CommandBackend {
 
 impl CommandBackend {
     pub fn new(cfg: &AgentConfig, settings: &Settings, guard: Arc<Guard>, machine: Arc<Machine>) -> CommandBackend {
-        CommandBackend { cfg: cfg.clone(), settings: settings.clone(), guard, machine }
+        CommandBackend {
+            cfg: cfg.clone(),
+            settings: settings.clone(),
+            guard,
+            machine,
+        }
     }
 
     /// Writes the prompt and the schema into the folder, and returns the command with its placeholders filled in.
@@ -55,9 +60,8 @@ impl CommandBackend {
         let prompt_file = workdir.join("prompt.txt");
         let schema_file = workdir.join("schema.json");
         let schema = call.schema.clone().unwrap_or_else(|| json!({}));
-        let written = fs::write(&prompt_file, prompt_text).and_then(|()| {
-            fs::write(&schema_file, py::dumps_pretty(&schema, false, true))
-        });
+        let written =
+            fs::write(&prompt_file, prompt_text).and_then(|()| fs::write(&schema_file, py::dumps_pretty(&schema, false, true)));
         written.map_err(|e| format!("could not write the prompt: {e}"))?;
 
         let model = call
@@ -188,7 +192,9 @@ impl CommandBackend {
         let data = last_json_object(&stdout);
         let code = status.map_or(0, exit_code);
         if code != 0 {
-            let name = Path::new(program).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+            let name = Path::new(program)
+                .file_name()
+                .map_or(String::new(), |n| n.to_string_lossy().into_owned());
             let reason = away_reason(&format!("{stderr}\n{stdout}"), None, false, &name, &name);
             let text = stdout.trim().to_string();
             return match reason {
@@ -215,7 +221,11 @@ impl CommandBackend {
             };
         }
         let Some(data) = data else {
-            let tail = if stderr.is_empty() { py::tail(&stdout, 2000) } else { py::tail(&stderr, 2000) };
+            let tail = if stderr.is_empty() {
+                py::tail(&stdout, 2000)
+            } else {
+                py::tail(&stderr, 2000)
+            };
             return AgentResult {
                 ok: false,
                 error: Some(format!("no JSON object in command output: {tail}")),
@@ -279,11 +289,20 @@ impl AgentBackend for CommandBackend {
 }
 
 fn failed(error: impl Into<String>) -> AgentResult {
-    AgentResult { ok: false, error: Some(error.into()), ..Default::default() }
+    AgentResult {
+        ok: false,
+        error: Some(error.into()),
+        ..Default::default()
+    }
 }
 
 fn failed_after(error: String, started: Instant) -> AgentResult {
-    AgentResult { ok: false, error: Some(error), duration_s: started.elapsed().as_secs_f64(), ..Default::default() }
+    AgentResult {
+        ok: false,
+        error: Some(error),
+        duration_s: started.elapsed().as_secs_f64(),
+        ..Default::default()
+    }
 }
 
 /// The last top-level {...} that parses as JSON. Objects nested inside another object are skipped.

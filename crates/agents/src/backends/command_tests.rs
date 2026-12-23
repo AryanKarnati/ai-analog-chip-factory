@@ -14,7 +14,10 @@ fn backend(cfg: AgentConfig) -> CommandBackend {
 
 /// A command config for the tests: the argv goes straight to the program (`python3` here).
 fn command_cfg(model: Option<&str>, argv: &[&str]) -> AgentConfig {
-    AgentConfig { command: Some(argv.iter().map(|s| s.to_string()).collect()), ..AgentConfig::new("command", model, "other") }
+    AgentConfig {
+        command: Some(argv.iter().map(|s| s.to_string()).collect()),
+        ..AgentConfig::new("command", model, "other")
+    }
 }
 
 /// Python's `_cc_call`: a maker of task trace-ops with the maker schema.
@@ -60,7 +63,11 @@ fn test_command_backend_non_zero_exit_is_not_ok() {
     let cfg = command_cfg(None, &["python3", "-c", script]);
     let res = backend(cfg).run(&cc_call(&dir.path().join("exit2"), "maker", 60.0, false, None), None);
     assert!(!res.ok);
-    assert!(res.error.as_deref().is_some_and(|e| e.contains("command exit 2")), "{:?}", res.error);
+    assert!(
+        res.error.as_deref().is_some_and(|e| e.contains("command exit 2")),
+        "{:?}",
+        res.error
+    );
 }
 
 #[test]
@@ -126,7 +133,10 @@ fn test_command_backend_cancel_kills_the_process_group() {
 fn test_command_backend_placeholders_expand_workdir_and_model() {
     let dir = tempdir().unwrap();
     let script = "import sys, json; print(json.dumps({'args': sys.argv[1:]}))";
-    let cfg = command_cfg(Some("m1"), &["python3", "-c", script, "{workdir}", "{model}", "{schema_file}"]);
+    let cfg = command_cfg(
+        Some("m1"),
+        &["python3", "-c", script, "{workdir}", "{model}", "{schema_file}"],
+    );
     let workdir = dir.path().join("ph");
     let res = backend(cfg).run(&cc_call(&workdir, "maker", 60.0, true, None), None);
     assert!(res.ok, "{:?}", res.error);
@@ -152,7 +162,11 @@ fn test_command_backend_plain_failure_is_not_unavailable() {
     let cfg = command_cfg(Some("x"), &["python3", "-c", script]);
     let res = backend(cfg).run(&cc_call(&dir.path().join("plain"), "maker", 60.0, true, None), None);
     assert!(!res.ok && !res.unavailable);
-    assert!(res.error.as_deref().is_some_and(|e| e.contains("command exit 2")), "{:?}", res.error);
+    assert!(
+        res.error.as_deref().is_some_and(|e| e.contains("command exit 2")),
+        "{:?}",
+        res.error
+    );
 }
 
 #[test]
