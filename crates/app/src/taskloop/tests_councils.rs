@@ -57,6 +57,11 @@ fn put_file(path: PathBuf, bytes: &[u8]) {
     fs::write(path, bytes).unwrap();
 }
 
+/// A number's put, by this author, with the model rung.
+fn model_by(author: &str) -> Put<'_> {
+    Put { rung: Some("model"), ..Put::by(author) }
+}
+
 /// The closing task's question, as the council is asked it.
 fn closing_question(env: &Env, oid: &str) -> String {
     let council = env.eng.task_def(oid, "predict-lock").unwrap().council.unwrap_or_default();
@@ -208,12 +213,14 @@ fn test_a_file_listed_as_an_artifact_and_in_a_library_block_is_copied_to_previou
 fn test_a_void_in_front_does_not_hide_the_case_a_test_found_in_the_next_approach() {
     let env = env_with(|s| s.approaches = 2, |_| {});
     let oid = new_order(&env);
-    let canary = env.store().canaries(&oid).unwrap()[0].clone();
+    let (eng, order) = (env.eng.clone(), oid.clone());
     let agents = Arc::new(Scripted::new(&env).maker(move |call| {
         if try_of(call) != 1 {
             return None;
         }
         if approach_of(call) == 0 {          // a breach: void, and it comes first
+            // the canary is made for the maker's run, so it is read when the run starts
+            let canary = eng.store.canaries(&order).unwrap()[0].clone();
             fs::create_dir_all(&call.workdir).unwrap();
             fs::write(call.workdir.join("transcript.txt"), format!("ran: {canary}\n")).unwrap();
             return Some(answered(answer(1)));
@@ -272,39 +279,46 @@ fn test_a_held_result_keeps_a_recommendation_but_sits_again_after_a_change() {
     let job = job_for(&tl, &oid, "predict-lock");
     let winner = winner_with(env.dir.path(), json!({"numbers": []}));
     let question = closing_question(&env, &oid);
-    env.eng.apply_council(&oid, "predict-lock", &json!({"question": question, "choice": "recommend tapeout", "argument": "ok"})).unwrap();
+    let tapeout = json!({"question": question, "choice": "recommend tapeout", "argument": "ok"});
+    env.eng.apply_decision(&oid, "predict-lock", &tapeout).unwrap();
     assert!(ok(tl.closed_by_council(&job, &winner, true)));
     assert!(fake.asked.lock().is_empty(), "a recommendation that still holds is not asked again");
 
-    env.eng.apply_council(&oid, "predict-lock", &json!({"question": question, "choice": "change something first", "argument": "x"})).unwrap();
+    let change = json!({"question": question, "choice": "change something first", "argument": "x"});
+    env.eng.apply_decision(&oid, "predict-lock", &change).unwrap();
     assert!(ok(tl.closed_by_council(&job, &winner, true)));
     assert_eq!(fake.asked.lock().len(), 1, "after a change the council sits again");
 }
 
 #[test]
 fn test_from_the_fourth_council_that_reopened_tasks_on_the_reopen_list_is_empty() {
+    // assemble-chip has a result, so a council that reopens it makes it stale: the fourth council reopens nothing
     let env = env();
-    let oid = new_order(&env);
-    let question = closing_question(&env, &oid);
-    for _ in 0..3 {
-        env.store().add_council(&oid, "predict-lock", &json!({"question": question, "choice": "change something first",
-                                                              "reopen": ["assemble-chip"]})).unwrap();
+    let (fourth, first) = (new_order(&env), new_order(&env));
+    for oid in [&fourth, &first] {
+        fast_forward(&env, oid, "predict-lock");
     }
-    let fake = council_with(Some("change something first"), "Try again with more budget.", &["assemble-chip"]);
-    let tl = loop_with(&env, &Arc::new(Scripted::new(&env)), fake);
-    let job = job_for(&tl, &oid, "predict-lock");
+    let question = closing_question(&env, &fourth);
+    for _ in 0..3 {
+        env.store().add_council(&fourth, "predict-lock", &json!({"question": question, "choice": "change something first",
+                                                                "reopen": ["assemble-chip"]})).unwrap();
+    }
     let winner = winner_with(env.dir.path(), json!({"numbers": []}));
-    assert!(ok(tl.closed_by_council(&job, &winner, false)));
-    let decisions = env.eng.decisions(&oid, "predict-lock").unwrap();
-    let newest = decisions.last().expect("the decision is stored");
-    assert_eq!(newest["reopen"], json!([]), "the fourth council is stored and shown, but reopens nothing");
+    for (oid, expect_stale) in [(&fourth, false), (&first, true)] {
+        let fake = council_with(Some("change something first"), "Try again with more budget.", &["assemble-chip"]);
+        let tl = loop_with(&env, &Arc::new(Scripted::new(&env)), fake);
+        let job = job_for(&tl, oid, "predict-lock");
+        assert!(ok(tl.closed_by_council(&job, &winner, false)));
+        let reopened = env.eng.state(oid, "assemble-chip").unwrap().stale;
+        assert_eq!(reopened, expect_stale, "order {oid}: the reopen list is empty from the fourth council on");
+    }
 }
 
 #[test]
 fn test_the_cap_council_reads_the_runner_up_and_its_stage_money() {
     let env = env();
     let oid = new_order(&env);
-    env.eng.apply_council(&oid, "survey-prior", &json!({"question": "Which way?", "choice": "x", "argument": "a",
+    env.eng.apply_decision(&oid, "survey-prior", &json!({"question": "Which way?", "choice": "x", "argument": "a",
                                                         "runner_up": "the second way"})).unwrap();
     let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
     let job = job_for(&tl, &oid, "survey-prior");
@@ -588,4 +602,59 @@ fn test_the_transcript_names_of_the_rust_factory_are_breaches_too() {
         fs::write(folder.join("transcript.txt"), format!("ran: {needle}\n")).unwrap();
         assert_eq!(ok(tl.p8_hit(&job, &folder)), needle != "factory serve", "{needle}");
     }
+}
+
+#[test]
+fn test_a_dependency_shows_the_band_of_its_numbers_and_only_those() {
+    // Through the read step: the dependency's document is what the maker reads.
+    let env = env();
+    let oid = new_order(&env);
+    fast_forward(&env, &oid, "cost-schedule");          // survey-prior is posted: cost-schedule's dependency
+    let home = env.eng.home_page(&oid, "survey-prior").unwrap().unwrap();
+    let mm = || Put { unit: Some("mm"), rung: Some("model"), ..Put::by("survey-prior") };
+    env.store().put_entry(&oid, &home, "survey-prior/n", &json!(3.0), mm()).unwrap();
+    env.store().put_entry(&oid, &home, "survey-prior/m", &json!(4.0), mm()).unwrap();
+    env.store().put_entry(&oid, &home, "survey-prior/bands", &json!({"n": [2.0, 5.0]}), Put::by("survey-prior")).unwrap();
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
+    let inp = ok(tl.read(&job_for(&tl, &oid, "cost-schedule"), 1, None));
+    let text = fs::read_to_string(inp.folder.join("inputs").join("survey-prior.json")).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(doc["numbers"]["n"]["band"], json!([2.0, 5.0]));
+    assert!(doc["numbers"]["m"].get("band").is_none(), "a number with no band shows none");
+    assert!(doc["numbers"].get("bands").is_none(), "the bands entry is not a number");
+}
+
+#[test]
+fn test_a_task_that_reads_the_orders_page_sees_every_other_number_but_not_its_own_or_its_deps() {
+    let env = env();
+    let oid = new_order(&env);
+    fast_forward(&env, &oid, "cost-schedule");          // survey-prior is posted: cost-schedule's dependency
+    env.store().put_entry(&oid, "orders", "other/alpha", &json!(1.0), model_by("other")).unwrap();
+    env.store().put_entry(&oid, "orders", "cost-schedule/beta", &json!(2.0), model_by("cost-schedule")).unwrap();
+    env.store().put_entry(&oid, "orders", "survey-prior/gamma", &json!(3.0), model_by("survey-prior")).unwrap();
+    env.store().put_entry(&oid, "orders", "other/summary", &json!("text"), Put::by("other")).unwrap();
+    env.store().put_entry(&oid, "orders", "other/delta", &json!(4.0), Put { hidden: true, ..model_by("other") }).unwrap();
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
+    let inp = ok(tl.read(&job_for(&tl, &oid, "cost-schedule"), 1, None));
+    let text = fs::read_to_string(inp.folder.join("inputs").join("all_numbers.json")).unwrap();
+    let all: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(all["other/alpha"], json!({"value": 1.0, "unit": null, "rung": "model"}));
+    for key in ["cost-schedule/beta", "survey-prior/gamma", "other/summary", "other/delta"] {
+        assert!(all.get(key).is_none(), "{key} is not a number the task sees");
+    }
+}
+
+#[test]
+fn test_all_numbers_is_written_only_when_there_are_other_numbers() {
+    let env = env();
+    let (empty, some) = (new_order(&env), new_order(&env));
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env)));
+    let inp = ok(tl.read(&job_for(&tl, &empty, "cost-schedule"), 1, None));
+    assert!(!inp.folder.join("inputs").join("all_numbers.json").exists());
+
+    env.store().put_entry(&some, "orders", "other/alpha", &json!(1.0), Put { rung: Some("model"), ..Put::by("other") }).unwrap();
+    let inp = ok(tl.read(&job_for(&tl, &some, "cost-schedule"), 1, None));
+    let text = fs::read_to_string(inp.folder.join("inputs").join("all_numbers.json")).unwrap();
+    let all: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(all, json!({"other/alpha": {"value": 1.0, "unit": null, "rung": "model"}}));
 }

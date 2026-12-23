@@ -1,7 +1,7 @@
 //! The fence: what an agent may not read (§5.4), and the scans of what it left behind for what it read anyway (P5, P8).
 
 use super::files::{file_has, walk, write};
-use super::{Approach, BREACH, Flow, Inputs, Job, Mark, P8_BREACH, SEALED_BREACH, TaskLoop, short};
+use super::{Approach, BREACH, Flow, Inputs, Job, Mark, SEALED_BREACH, TaskLoop, short};
 use factory_core::contracts::CANARY;
 use factory_core::py;
 use factory_engine::{byte_forms, sealed_texts};
@@ -188,10 +188,6 @@ impl TaskLoop {
         Ok(txt.is_file() && !txt.is_symlink() && file_has(&txt, &needles)?)
     }
 
-    /// The approach is void: a maker or a checker reached what the fence keeps from it.
-    pub(crate) fn p8_breach(&self, job: &Job, ap: &mut Approach) -> Flow<()> {
-        self.breach(job, ap, P8_BREACH)
-    }
 }
 
 /// A checker's transcript holds its hidden test, so it is replaced: the raw log is deleted and transcript.txt keeps one line
