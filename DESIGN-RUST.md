@@ -148,4 +148,5 @@ length, so a cut in between never leaves it empty.
 
 Agents write circuits, models and tests in Python, because the tools of the trade are there (numpy, torch, KLayout).
 `assets/made.py` runs inside their tests, `assets/check_text.py` reads the text of a test before it runs, and the built-in
-tools are small Python programs. The factory itself needs no Python; a run does.
+tools (`assets/tools/`) are small Python programs. The dry run's checker writes its tests in Python too. The factory itself
+needs no Python; a run does.

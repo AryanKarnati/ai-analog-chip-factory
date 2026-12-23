@@ -42,7 +42,7 @@ FAULT_EXIT = 97                         # the exit code for a mistake of the tes
 FAULT_MARK = "made.py: "
 EMPTY_ANSWER = {"summary": "", "numbers": [], "artifacts": [], "library": [], "requests": [], "tools": [],
                 "journal": [], "seal": [], "decision_needed": None}
-# The words a number of an answer may hold, as in factory/contracts.py: this file also runs alone, in an agent's folder.
+# The words a number of an answer may hold, as in crates/core/src/contracts.rs: this file also runs alone, in an agent's folder.
 WORDS = {"rung": ("ref", "guess", "model", "spice", "layout"),
          "page": ("orders", "tests", "library", "requests", "journal", "tools")}
 

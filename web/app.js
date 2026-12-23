@@ -14,7 +14,7 @@
     'sign-tapeout': 'After signing, the predictions and GDSII files it covers are locked.'
   };
   const STATUS_NAME = { done: 'done', active: 'active', ready: 'ready', blocked: 'blocked', person: 'needs a person' };
-  // The same as factory/presets.py. The blueprint says "several" approaches: three is the least that counts as several.
+  // The same as crates/core/src/presets.rs. The blueprint says "several" approaches: three is the least that counts as several.
   const BLUEPRINT_APPROACHES = 3;
   const FEWER_NOTE = "The blueprint's factory runs 10 loops with several approaches at once. "
     + "Fewer cost less and take longer. Change this in Settings.";
@@ -37,7 +37,7 @@
     ['sky130A', 'Process kit: SKY130', 'The open SKY130 process kit: the rules and devices for one chip process.'],
     ['ihp-sg13g2', 'Process kit: IHP SG13G2', 'The open IHP SG13G2 process kit: the rules and devices the Pilot uses.']
   ];
-  const SANDBOX_TEXT = "Live agents can run shell commands on this machine. Run .venv/bin/python -m factory setup --sandbox so their commands run in Claude Code's sandbox.";
+  const SANDBOX_TEXT = "Live agents can run shell commands on this machine. Run ./run.sh setup --sandbox so their commands run in Claude Code's sandbox.";
   const SANDBOX_OPTS = [['auto', 'auto'], ['required', 'required'], ['off', 'off']];
   const SANDBOX_HELP = [
     ['auto', 'auto: use the sandbox when bubblewrap and socat are installed; otherwise run without it.'],
@@ -46,7 +46,7 @@
   ];
   const BACKENDS = [['dryrun', 'dry run (simulated)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
   const FOUNDRY = [['dryrun', 'dry run (simulated)'], ['local-precheck', 'local checks only'], ['manual', 'a person records the answer']];
-  // The same values as factory/presets.py. give_up_first is the comma-separated text box.
+  // The same values as crates/core/src/presets.rs. give_up_first is the comma-separated text box.
   const PRESETS = {
     order1: {
       name: 'Order 1 — Llama 3.1 8B', model: 'meta-llama/Llama-3.1-8B', tokens_per_s: 20000, context_len: 131072, users_per_chip: 1,
@@ -341,7 +341,7 @@
     return ask('Start this live order?', html, pf.ready ? 'Start' : 'Start anyway', true);
   }
 
-  // The Start box's lines: the loops, the approaches and the spend limits, in plain sentences (as factory/presets.py).
+  // The Start box's lines: the loops, the approaches and the spend limits, in plain sentences (as crates/core/src/presets.rs).
   function startLines(s) {
     const turn = s.approaches_in_turn && s.approaches > 1 ? ', one after another' : '';
     const lines = [`Loops working at once: ${s.pool_size}. Approaches each try makes: ${s.approaches}${turn}.`];

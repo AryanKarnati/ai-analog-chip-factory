@@ -1,5 +1,5 @@
 """Tests for assets/check_text.py: what is wrong with a test's Python text, read by Python's own parser (DESIGN.md
-§5.5 I and Y). The texts and their order are the ones factory/testrun.py gave; the expected values are written here."""
+§5.5 I and Y). The texts and their order are the ones crates/agents/src/testrun.rs keeps; the expected values are written here."""
 import json
 import subprocess
 import sys

@@ -1,7 +1,7 @@
 """Reads the text of a test's Python files and says what is wrong with it (DESIGN.md §5.5 Y and I).
 
 Rust runs this once per check of a task's tests. It is kept in Python because only Python's own parser knows what a
-Python file imports and calls. The rules are the ones factory/testrun.py had; Rust keeps their texts and their order.
+Python file imports and calls. The rules are the ones in crates/agents/src/testrun.rs; the texts and their order are the same.
 
 stdin: {"parts": [{"files": {name: text}}, ...]} (a part is "open" or "hidden"; the helpers of a part are its other files)
 stdout: one JSON list, in the order of the parts and, in each part, of its .py files sorted by name. Each item:
