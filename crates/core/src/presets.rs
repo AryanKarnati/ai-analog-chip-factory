@@ -202,7 +202,7 @@ fn number(name: &str, value: &Value, low: f64, high: Option<f64>, whole: bool) -
         _ => None,
     };
     let Some(x) = number else {
-        return Err(number_error(name, whole, &text, None));
+        return Err(number_error(name, whole, &text, high));
     };
     if high.is_some_and(|h| x > h) || (whole && x != x.trunc()) {
         return Err(number_error(name, whole, &text, high));

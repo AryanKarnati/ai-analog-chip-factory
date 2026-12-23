@@ -6,7 +6,10 @@ use factory_core::contracts::AgentConfig;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::net::{TcpListener, TcpStream};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 /// A folder of the test's own, as its real path (links resolved), and the guard that removes it.
 fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -532,7 +535,7 @@ fn real_machine(home: &Path) -> Machine {
 /// A real-sandbox test runs only where the sandbox starts: false (and a line that says so) when it does not.
 fn sandbox_here(m: &Machine) -> bool {
     if !m.sandbox_available() {
-        eprintln!("skipped: bubblewrap and socat do not start on this computer");
+        eprintln!("NOT RUN: this sandbox test needs bubblewrap (bwrap) and socat, and they do not start on this computer");
         return false;
     }
     true
@@ -813,4 +816,157 @@ fn test_health_reports_the_sandbox_tools() {
     assert_eq!(m.health()["sandbox"], json!({
         "bwrap": s(bin.join("bwrap")), "socat": s(bin.join("socat")), "available": true,
     }));
+}
+
+#[test]
+fn test_realpath_follows_links_as_python_does() {
+    // the expectations are os.path.realpath's on the same layout, run by Python 3
+    let (_dir, base) = tmp();
+    mkdirs(&base.join("c/d"));
+    fs::write(base.join("c/d/f"), "hi").unwrap();
+    symlink("c/d", base.join("a")).unwrap();
+    symlink("a", base.join("b")).unwrap();
+    symlink("nowhere/x", base.join("dangle")).unwrap();
+    symlink("loop2", base.join("loop1")).unwrap();
+    symlink("loop1", base.join("loop2")).unwrap();
+    symlink("self", base.join("self")).unwrap();
+    symlink("c/../c/d", base.join("r")).unwrap();
+    symlink(base.join("c/d"), base.join("abs")).unwrap();
+    let cases = [
+        ("a", "c/d"), ("b", "c/d"), ("a/..", "c"), ("b/../c", "c/c"), ("a/f", "c/d/f"), ("dangle", "nowhere/x"),
+        ("dangle/y", "nowhere/x/y"), ("dangle/../z", "nowhere/z"), ("loop1", "loop1"), ("loop2", "loop2"),
+        ("self", "self"), ("missing/../a", "c/d"), ("r", "c/d"), ("abs", "c/d"), ("r/..", "c"),
+        ("abs/../c/d/f", "c/c/d/f"), ("a/../a/f", "c/a/f"), ("c/d/../../c", "c"),
+    ];
+    for (case, want) in cases {
+        assert_eq!(factory_core::util::realpath(&base.join(case)), base.join(want), "{case}");
+    }
+}
+
+#[test]
+fn test_find_model_refuses_ids_that_leave_the_folder() {
+    let (_dir, base) = tmp();
+    let models = mkdirs(&base.join("models"));
+    mkdirs(&base.join("x"));
+    let m = make(&base, &base, &[]);
+    for id in ["..", "../x", "x/../y", "x/./y", ".", "", "/abs", "/x/y", "x//y"] {
+        let form = json!({"model": id});
+        assert_eq!(m.find_model(&form), None, "{id:?}");
+        assert!(m.model_folder(id).starts_with(&models), "{id:?} must stay in models/");
+    }
+    let needs = m.test_needs(Some(&json!({"model": ".."})));
+    assert!(!needs.contains(&s(&base)) && !needs.contains(&s(&models)), "{needs:?}");
+    // a folder the person typed is used as typed, letter by letter
+    let typed = mkdirs(&base.join("a b"));
+    let typed_text = format!("{}/", s(&typed));
+    assert_eq!(m.find_model(&json!({"model_path": typed_text})), Some(typed_text.clone()));
+}
+
+/// Whether a process is gone: no entry in /proc, or a zombie that only waits to be reaped.
+fn process_gone(pid: i32) -> bool {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(_) => true,
+        Ok(stat) => stat.rsplit(')').next().is_some_and(|rest| rest.trim_start().starts_with('Z')),
+    }
+}
+
+#[test]
+fn test_run_timed_stops_a_program_whose_child_keeps_the_pipe() {
+    let (_dir, base) = tmp();
+    let pid_file = base.join("pid");
+    let body = format!("echo 8.3.1; sleep 25 & echo $! > {}", s(&pid_file));
+    let started = Instant::now();
+    let got = run_timed(&["/bin/sh".into(), "-c".into(), body], Duration::from_secs(1));
+    assert!(got.is_none(), "a program whose output stays open is left out");
+    assert!(started.elapsed() < Duration::from_secs(5), "it ends in time: {:?}", started.elapsed());
+    let pid: i32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SIGKILL is delivered a moment after killpg returns: the test waits for it, up to two seconds
+    let until = Instant::now() + Duration::from_secs(2);
+    while !process_gone(pid) && Instant::now() < until {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(process_gone(pid), "the whole group is stopped: {:?}", fs::read_to_string(format!("/proc/{pid}/stat")));
+}
+
+#[test]
+fn test_run_timed_ends_in_time_when_a_child_called_setsid() {
+    let (_dir, base) = tmp();
+    let pid_file = base.join("pid");
+    let body = format!("setsid sleep 25 & echo $! > {}; echo 8.3.1", s(&pid_file));
+    let started = Instant::now();
+    let got = run_timed(&["/bin/sh".into(), "-c".into(), body], Duration::from_secs(1));
+    assert!(got.is_none(), "a child outside the group that keeps the output open is left out");
+    assert!(started.elapsed() < Duration::from_secs(5), "it ends in time: {:?}", started.elapsed());
+    // a child in its own session is not in the group: the test stops it itself
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    Command::new("kill").args(["-KILL", &pid]).status().unwrap();
+}
+
+#[test]
+fn test_jail_has_no_network() {
+    let (_dir, base) = tmp();
+    let m = real_machine(&base);
+    if !sandbox_here(&m) {
+        return;
+    }
+    let root = mkdirs(&base.join("run"));
+    let argv = m.jail(&root, &[], &IndexMap::new(), &m.test_needs(None));
+    assert!(argv.iter().any(|a| a == "--unshare-net"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    TcpStream::connect(("127.0.0.1", port)).expect("outside the jail the listener is reachable");
+    let script = format!("import socket; socket.create_connection(('127.0.0.1', {port}), 3); print('connected')");
+    let mut full = argv;
+    full.extend([m.lab_python(), "-c".into(), script]);
+    let out = Command::new(&full[0]).args(&full[1..]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("connected"), "the jail reached the network");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn test_inner_jail_has_no_network() {
+    let (_dir, base) = tmp();
+    let m = real_machine(&base);
+    if !sandbox_here(&m) {
+        return;
+    }
+    let root = mkdirs(&base.join("run"));
+    let argv = m.inner_jail(&root, &[]);
+    assert!(argv.iter().any(|a| a == "--unshare-net"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!("import socket; socket.create_connection(('127.0.0.1', {port}), 3); print('connected')");
+    let mut full = argv;
+    full.extend([m.lab_python(), "-c".into(), script]);
+    let out = Command::new(&full[0]).args(&full[1..]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("connected"), "the inner jail reached the network");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn test_relative_paths_are_taken_from_the_current_folder() {
+    let cwd = std::env::current_dir().unwrap();
+    let got = spellings(Path::new("some/rel"));
+    assert_eq!(got[0], s(cwd.join("some/rel")));
+    assert!(Path::new(&got[0]).is_absolute());
+}
+
+#[test]
+fn test_here_leaves_out_what_is_not_utf8() {
+    let vars = vec![
+        (OsString::from("GOOD"), OsString::from("yes")),
+        (OsString::from("BAD"), OsStr::from_bytes(b"\xff").to_os_string()),
+        (OsStr::from_bytes(b"\xfe").to_os_string(), OsString::from("x")),
+    ];
+    assert_eq!(utf8_env(vars.into_iter()), BTreeMap::from([("GOOD".to_string(), "yes".to_string())]));
+}
+
+#[test]
+fn test_kit_paths_drop_dot_parts() {
+    let (_dir, base) = tmp();
+    mkdirs(&base.join("kit/sky130A"));
+    let root = format!("{}/./kit", s(&base));
+    let m = make(&base, &base, &[("PDK_ROOT", &root)]);
+    assert_eq!(m.kit_paths()["sky130A"], Some(s(base.join("kit/sky130A"))));
+    assert_eq!(m.kit_paths()["PDK_ROOT"], Some(root));
 }
