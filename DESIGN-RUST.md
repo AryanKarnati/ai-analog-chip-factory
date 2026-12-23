@@ -65,11 +65,16 @@ One lock: the engine uses the store's lock as its own, so the two can never wait
 - No swap for jobs: a program that goes over its limit is stopped at once, instead of slowing the whole computer down.
 - `memory.oom.group` stays 0: only the largest *program* is stopped, not the job. The agent sees "Killed" (exit code 137) and
   can try a lighter way.
-- `Job::enter` makes a command join the group between fork and exec (it writes `0` to an already opened `cgroup.procs`) and
-  raises its `oom_score_adj` to 500, so that if the whole computer runs out, Linux stops an agent's program before the
-  website or anything of the person's.
+- `Job::enter` makes a command join the group between fork and exec (it writes `0` to an already opened `cgroup.procs`),
+  then checks a stop flag that the parent set in a shared page before any child existed. Once the guard has stopped, the
+  spawn fails and the program never runs. A stop that comes later finds the child in the group. It also raises its
+  `oom_score_adj` to 500, so that if the whole computer runs out, Linux stops an agent's program before the website or
+  anything of the person's.
 - Dropping a `Job` stops everything still in the group (`cgroup.kill`), waits until it is empty and removes the group,
   with the groups a program made inside it (deepest first). So nothing an agent or a test started can stay behind.
+- `cgroup.kill` is not enough on this kernel: a program whose main thread has ended can stay alive after it. So after it,
+  every pid still listed in the group (and its groups) gets SIGKILL, until the group is empty or 2 s have passed. The same
+  is done for the groups of a cut off factory (3.6).
 - `Job::enter` also removes `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the command, so an accidental
   `systemd-run --user` fails, and tags it with `FACTORY_JOB=<mark>-<job number>`. Open: a program can still write to the
   control groups as the same user; the sandbox (a read-only /sys) and the task loop's scan of the processes cover that.
@@ -102,16 +107,28 @@ One thread looks every half second.
   memory, twice in a row, it stops the largest program of the largest job. This also covers memory that other programs use.
 - **Without control groups:** it also measures each job (every program started by it, found through `/proc`), and stops the
   largest program of a job over `per_job`, or of the largest job when all together are over `total`.
-- A program's memory is its anonymous pages and its shared pages (`RssAnon` + `RssShmem`), plus the blocks of the files it
-  holds open in `/memfd:` and `/dev/shm` (each file once per job, and not again for a file it maps, whose pages are counted
-  already). A job's programs are found by the
+- A program's memory is a cheap estimate from its status file: its anonymous pages, its shared pages and its swap
+  (`RssAnon` + `RssShmem` + `VmSwap`). A shared page counts for every program that maps it, so this is an upper estimate.
+  When the cheap sum of a job is over 80 % of its limit or of the total, the precise memory of each program is read from
+  `smaps_rollup` instead: its share of the anonymous and shared pages and of its swap (`Pss_Anon` + `Pss_Shmem` +
+  `SwapPss`). Ordinary multiprocessing, where forked programs share their pages, is then not stopped under its limit. A
+  file that `smaps_rollup` cannot give falls back to the estimate.
+- The files a program holds open in `/memfd:` and `/dev/shm` count their blocks (their size on disk), each file once per
+  job, less the pages of that file that the job's mappings hold resident (from `smaps`: the mapping's `Rss` less its
+  `Anonymous`). Those pages are in the programs' memory already. So a file with one mapped page still counts its other
+  blocks, and the result is never under 0.
+- A program whose main thread has ended is a zombie (state `Z`) while its other threads run. The look keeps it when it has
+  more than one entry in `/proc/<pid>/task`, and reads its memory from one of its living threads, which share the memory.
+  A zombie with no other thread has ended, and is not counted. A job's programs are found by the
   pids its commands wrote to a pipe, their descendants, every program that carries the job's tag (`FACTORY_JOB`, so a double
   fork is still found), and those seen at the last look.
 - Stopping a job without control groups: its programs get `SIGSTOP` round by round until three looks in a row, 2 ms apart,
   find no new one (at most 10 rounds and 200 ms), then `SIGKILL` for each program found and for each process group of
   them (never the factory's own group), then one look more that kills whatever started meanwhile. Stopping is the same for
   a job and for the programs an earlier factory left behind. A pid is signalled only when its start time is still the
-  one seen. `Guard::stop_all` stops every running job this way (or with `cgroup.kill`), and no job is let in after it.
+  one seen. `Guard::stop_all` stops every running job this way (or with `cgroup.kill`), and no job is let in after it. It sets the
+  stop flag (3.2) before its first kill and sweeps once more before it returns, for a program that got past its check just
+  before the flag was set.
 - The look reads `/proc` only when a job without a control group is running; a job with a group is measured by its group.
 
 ### 3.5 What is shown
@@ -141,7 +158,10 @@ the one in Python) is treated like one that was cut off.
 
 The note also holds `jobs` (the jobs' folder, or null without control groups) and `mark` (the tag of the factory's
 programs). When the note of a cut off factory is found, the lock is held and first the programs it left are stopped: the
-jobs' group (only when the folder has the shape of a factory scope), then every program of this user with its mark. An
+jobs' group, then every program of this user with its mark. The jobs' group is killed only when the folder has the shape of
+a factory scope and no process is in that scope's `server/cgroup.procs`. A process there means that the pid in the note was
+taken by another factory after a restart, and that factory's programs are left alone. Without a readable
+`server/cgroup.procs` nothing is killed either. An
 empty or unreadable note is a cut off factory. A panic is no clean end. The note is written from the start, then cut to its
 length, so a cut in between never leaves it empty.
 

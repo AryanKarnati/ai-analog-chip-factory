@@ -29,7 +29,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use queue::{JobRec, Shared};
+use queue::{JobRec, Shared, StopFlag};
 
 pub const GB: u64 = 1 << 30;
 pub const MB: u64 = 1 << 20;
@@ -157,7 +157,8 @@ impl Guard {
         self.shared.changed.notify_all();
     }
 
-    /// Stops every program of every running job at once (a second Ctrl+C).
+    /// Stops every program of every running job at once (a second Ctrl+C). No job is let in after it, and a program
+    /// that a job entered before the stop cannot start (its spawn fails).
     pub fn stop_all(&self) {
         self.shared.close();
         if self.shared.off {
@@ -171,6 +172,10 @@ impl Guard {
             if let Some(dir) = &rec.group {
                 groups::wait_empty(dir, Duration::from_secs(2));
             }
+        }
+        // One sweep more, for a program that got past its check just before the flag was set.
+        for rec in &running {
+            self.shared.stop_job(rec);
         }
     }
 
@@ -244,8 +249,10 @@ impl Job {
     /// Makes the command start inside this job. Call it on every command the job starts, right before spawn().
     ///
     /// The command is put in the job's control group (or, without one, its pid is learned for the watch), its oom score
-    /// rises, and it is tagged with the job's number. Its environment loses FACTORY_OWN_PLACE, the runtime directory and
-    /// the session bus, so that an accidental `systemd-run --user` fails. Open: a program that wants to can still write to
+    /// rises, and it is tagged with the job's number. Once the guard has stopped, the spawn fails: the child joins first
+    /// and then checks the stop flag, so a stop either finds the child in the group or the child sees the flag. Its
+    /// environment loses FACTORY_OWN_PLACE, the runtime directory and the session bus, so that an accidental
+    /// `systemd-run --user` fails. Open: a program that wants to can still write to
     /// the control groups as the same user. The sandbox (a read-only /sys) and the task loop's scan of the processes cover
     /// that; Landlock is not possible, since bubblewrap must be able to mount.
     pub fn enter(&self, command: &mut Command) {
@@ -260,10 +267,11 @@ impl Job {
             Some(dir) => groups::join_file(dir).map(Join::Cgroup).map_err(errno),
             None => watch::child_pipe(&self.rec).map(Join::Pipe).map_err(errno),
         };
-        // SAFETY: the closure runs between fork and exec in the child. It calls only write, open, close and getpid,
-        // which are async-signal-safe, and it allocates nothing and takes no lock.
+        let stop = self.shared.stop.clone();
+        // SAFETY: the closure runs between fork and exec in the child. It calls only write, open, close, getpid and
+        // atomic loads, which are async-signal-safe, and it allocates nothing and takes no lock.
         unsafe {
-            command.pre_exec(move || join_child(&join));
+            command.pre_exec(move || join_child(&join, &stop));
         }
     }
 
@@ -338,8 +346,8 @@ fn errno(err: io::Error) -> i32 {
 }
 
 /// Runs in the child between fork and exec. An error here makes the spawn fail: a program that cannot join its group
-/// never runs outside it.
-fn join_child(join: &Result<Join, i32>) -> io::Result<()> {
+/// never runs outside it, and a program that comes after a stop never runs at all.
+fn join_child(join: &Result<Join, i32>, stop: &StopFlag) -> io::Result<()> {
     match join {
         Err(errno) => return Err(io::Error::from_raw_os_error(*errno)),
         Ok(Join::Cgroup(file)) => {
@@ -355,6 +363,9 @@ fn join_child(join: &Result<Join, i32>) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
         }
+    }
+    if stop.is_set() {
+        return Err(io::Error::from_raw_os_error(libc::ECANCELED));
     }
     set_oom_adj();
     Ok(())

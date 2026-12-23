@@ -5,7 +5,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -193,8 +193,69 @@ impl JobRec {
     }
 }
 
+/// Set when the guard stops. A child forked before the stop checks it after it has joined its group or pipe (see
+/// `Job::enter`), so the flag lives in a shared mapping made before any child exists: the child sees what the parent sets
+/// later.
+pub(crate) struct StopFlag {
+    /// the flag in the shared mapping (0 when the mapping could not be made)
+    shared: usize,
+    local: AtomicBool,
+}
+
+impl StopFlag {
+    pub fn new() -> StopFlag {
+        // SAFETY: a new anonymous page, shared with the children made from now on; the address is checked below.
+        let page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                PAGE,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let shared = if page == libc::MAP_FAILED {
+            note("The guard could not share its stop flag with the programs, so a program started during a stop may run.");
+            0
+        } else {
+            page as usize
+        };
+        StopFlag { shared, local: AtomicBool::new(false) }
+    }
+
+    pub fn set(&self) {
+        self.local.store(true, Ordering::SeqCst);
+        if let Some(flag) = self.shared_flag() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.local.load(Ordering::SeqCst) || self.shared_flag().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn shared_flag(&self) -> Option<&AtomicBool> {
+        // SAFETY: the page lives as long as this flag (see Drop) and its zeroed bytes are a valid AtomicBool(false).
+        (self.shared != 0).then(|| unsafe { &*(self.shared as *const AtomicBool) })
+    }
+}
+
+const PAGE: usize = 4096;
+
+impl Drop for StopFlag {
+    fn drop(&mut self) {
+        if self.shared != 0 {
+            // SAFETY: the page was made by mmap in `new` and is unmapped only here.
+            unsafe { libc::munmap(self.shared as *mut libc::c_void, PAGE) };
+        }
+    }
+}
+
 pub(crate) struct Shared {
     pub off: bool,
+    /// set by `close`; read by the children of `Job::enter`
+    pub stop: Arc<StopFlag>,
     /// tells this guard's programs from others: the tag of its jobs starts with it
     pub mark: String,
     /// the jobs' control groups, when there are control groups
@@ -218,7 +279,8 @@ impl Shared {
             closed: false,
         };
         let mark = process_mark().to_string();
-        Arc::new(Shared { off, mark, groups, probe, book: Mutex::new(book), changed: Condvar::new() })
+        let stop = Arc::new(StopFlag::new());
+        Arc::new(Shared { off, mark, stop, groups, probe, book: Mutex::new(book), changed: Condvar::new() })
     }
 
     /// The memory set aside for a job of this kind, from the limits as they are now.
@@ -228,6 +290,7 @@ impl Shared {
 
     /// Ends the admission: no job is let in any more, and the waiting ones stop waiting (the factory is ending).
     pub fn close(&self) {
+        self.stop.set();
         self.book.lock().closed = true;
         self.changed.notify_all();
     }
