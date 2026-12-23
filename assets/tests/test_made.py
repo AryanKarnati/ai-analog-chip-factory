@@ -21,7 +21,7 @@ ASSETS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ASSETS))
 import made  # noqa: E402  (assets/made.py: it runs beside every test, and imports nothing of the factory)
 
-# The values the factory gives the tests (the same as in factory/contracts.py, which these tests do not import).
+# The values the factory gives the tests (the same as in crates/core/src/contracts.rs).
 CANARY = "FACTORY-CANARY-"
 RUNGS = ("ref", "guess", "model", "spice", "layout")
 PAGES = ("orders", "tests", "library", "requests", "journal", "tools")

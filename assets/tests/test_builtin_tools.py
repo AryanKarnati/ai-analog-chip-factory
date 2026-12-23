@@ -1,7 +1,4 @@
 """Tests for the built-in tool scripts (assets/tools/*.py). They test Python programs, so they stay Python.
-
-Moved from tests/test_tools.py (the old Python suite), where they ran against the built-in tools now in assets/tools.
-The two health tests stay there.
 """
 from __future__ import annotations
 
