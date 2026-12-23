@@ -32,6 +32,11 @@ http-body-util = "0.1"
 clap = { version = "4", features = ["derive"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
+# For `cargo clippy`: an `if` in an `if` is often easier to read than one long condition.
+[workspace.lints.clippy]
+collapsible_if = "allow"
+type_complexity = "allow"
+
 # Small debug information: building then needs far less memory, which matters on a small computer.
 [profile.dev]
 debug = "line-tables-only"

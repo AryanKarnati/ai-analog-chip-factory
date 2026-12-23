@@ -315,10 +315,11 @@ fn test_facts_has_the_keys_the_prompts_use() {
 }
 
 fn live_settings() -> Settings {
-    let mut settings = Settings::default();
-    settings.maker = AgentConfig::new("claude-code", Some("opus"), "anthropic");
-    settings.checker = AgentConfig::new("claude-code", Some("sonnet"), "openai");
-    settings
+    Settings {
+        maker: AgentConfig::new("claude-code", Some("opus"), "anthropic"),
+        checker: AgentConfig::new("claude-code", Some("sonnet"), "openai"),
+        ..Settings::default()
+    }
 }
 
 #[test]

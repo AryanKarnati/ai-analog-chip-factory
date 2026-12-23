@@ -330,7 +330,7 @@ fn test_an_empty_runs_folder_name_means_the_default_folder() {
 
 #[test]
 fn test_a_timeout_that_is_nan_is_refused_with_what_is_allowed() {
-    let err = super::super::testkit::parse(&["run", "order-1", "--timeout", "nan"]).err().expect("refused");
+    let err = super::super::testkit::parse(&["run", "order-1", "--timeout", "nan"]).expect_err("refused");
     assert!(err.to_string().contains("nan is not a time"), "{err}");
     assert!(super::super::testkit::parse(&["run", "order-1", "--timeout", "inf"]).is_ok());
 }

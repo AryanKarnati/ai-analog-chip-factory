@@ -915,7 +915,7 @@ fn test_realpath_is_the_question_the_link_check_asks() {
     let outputs = realpath(&tmp.path().join("o"));
     fs::create_dir_all(&outputs).unwrap();
     symlink(".", outputs.join("d")).unwrap();
-    assert_eq!(realpath(&outputs.join("d").join("..")), realpath(&outputs.parent().unwrap()));
+    assert_eq!(realpath(&outputs.join("d").join("..")), realpath(outputs.parent().unwrap()));
 }
 
 #[test]

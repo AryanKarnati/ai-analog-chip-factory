@@ -24,7 +24,7 @@ pub(super) const WITHOUT_IT: &str = "- the fallback: the order goes on without t
 /// characters: the oldest cases are cut first, and the cut is marked.
 pub fn council_context(p: &CouncilContext) -> String {
     let bp = blueprint(p.blueprint_raw);
-    let head_parts = vec![
+    let head_parts = [
         order_lines(p.order).join("\n"),
         String::new(),
         task_card(p.task, bp).join("\n"),

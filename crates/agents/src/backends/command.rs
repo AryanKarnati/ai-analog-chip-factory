@@ -477,7 +477,7 @@ impl Reader {
         while !self.kept.is_char_boundary(at) {
             at += 1;
         }
-        self.line_start = self.kept[..at].chars().next_back() == Some('\n');
+        self.line_start = self.kept[..at].ends_with('\n');
         self.kept.drain(..at);
         self.cut = true;
     }

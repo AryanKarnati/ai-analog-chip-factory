@@ -143,7 +143,7 @@ mod tests {
         assert!(f.pause_after_crash(LastEnd::Clean).unwrap().is_empty());
         assert_eq!(status(&live).status, OrderStatus::Running);
 
-        assert_eq!(f.pause_after_crash(LastEnd::CutOff { last_seen: factory_core::util::now() }).unwrap(), [live.clone()]);
+        assert_eq!(f.pause_after_crash(LastEnd::CutOff { last_seen: factory_core::util::now() }).unwrap(), [live.as_str()]);
         assert_eq!((status(&live).status, status(&dry).status), (OrderStatus::Paused, OrderStatus::Running));
         assert!(note(&live).starts_with(CUT_OFF) && note(&live).ends_with("Press Start to go on."));
 
@@ -151,7 +151,7 @@ mod tests {
         assert_eq!((status(&live).status, note(&live).as_str()), (OrderStatus::Running, ""));
 
         // the Python factory left no note at all
-        assert_eq!(f.pause_after_crash(LastEnd::NoNote).unwrap(), [live.clone()]);
+        assert_eq!(f.pause_after_crash(LastEnd::NoNote).unwrap(), [live.as_str()]);
         assert_eq!(note(&live), "This order was running when the factory before this one ended, so it waits for you. Every \
                                  finished task is kept. Press Start to go on.");
         f.start_order(&live).unwrap();
