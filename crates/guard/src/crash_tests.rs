@@ -45,8 +45,43 @@ fn test_clean_end_is_seen_by_the_next_factory() {
     let dir = tempfile::tempdir().unwrap();
     let (lock, _) = RunLock::take(dir.path(), "http://a", &Place::Watch).unwrap();
     lock.beat();
+    lock.started();
     drop(lock);
     let (_next, last) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
+    assert_eq!(last, LastEnd::Clean);
+}
+
+#[test]
+fn test_drop_without_started_is_cut_off() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://a", &Place::Watch).unwrap();
+    drop(lock);
+    let (_next, last) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }), "{last:?}");
+}
+
+#[test]
+fn test_started_then_drop_is_clean_again() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://a", &Place::Watch).unwrap();
+    lock.started();
+    drop(lock);
+    let (_next, last) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
+    assert_eq!(last, LastEnd::Clean);
+}
+
+#[test]
+fn test_a_failed_start_after_a_clean_end_is_no_crash() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://a", &Place::Watch).unwrap();
+    lock.started();
+    drop(lock);
+    let (failed, _) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
+    drop(failed);                                    // it could not open its database, say
+    let (_next, last) = RunLock::take(dir.path(), "http://c", &Place::Watch).unwrap();
     assert_eq!(last, LastEnd::Clean);
 }
 
@@ -109,6 +144,7 @@ fn test_note_names_the_jobs_folder_and_the_mark() {
     assert!(note["jobs"].is_null());
     assert_eq!(note["mark"], queue::process_mark());
     assert_eq!(note["clean"], false);
+    lock.started();
     drop(lock);
     assert_eq!(note_of(dir.path())["clean"], true);
     let groups = Place::Groups(PathBuf::from("/sys/fs/cgroup/x/jobs"));
@@ -207,8 +243,7 @@ fn test_a_folder_that_cannot_be_written_is_named_in_the_error() {
     let refused = RunLock::take(&folder, "http://127.0.0.1:1", &Place::Watch).err();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
     let text = refused.map(|e| e.to_string()).unwrap_or_default();
-    assert!(text.starts_with(&format!("The factory can't write in {}: ", folder.display())), "{text}");
-    assert!(text.ends_with('.'), "{text}");
+    assert_eq!(text, format!("The factory cannot write to {}: permission denied.", folder.join(LOCK_FILE).display()));
 }
 
 #[test]

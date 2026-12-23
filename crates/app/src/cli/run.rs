@@ -49,7 +49,9 @@ fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory
     keep_beating(&lock);
     let f = open_with_agents(&args.runs, place, con)?;
     // The other live orders wait for a person; this one is started below, because the person asked for it.
-    for id in f.pause_after_crash(last)?.iter().filter(|id| **id != args.order) {
+    let paused = f.pause_after_crash(last)?;
+    lock.started();
+    for id in paused.iter().filter(|id| **id != args.order) {
         con.say(waiting_line(id));
     }
     f.engine.recover()?;

@@ -9,7 +9,7 @@ use factory_core::blueprint::Blueprint;
 use factory_core::contracts::{OrderStatus, Settings};
 use factory_core::store::{OrderUpdate, Store};
 use factory_core::tools::ToolRegistry;
-use factory_core::util::plain_path;
+use factory_core::util::{cannot_write, plain_path};
 use factory_engine::Engine;
 use factory_guard::crash::LastEnd;
 use factory_guard::{Guard, Limits, Place, queue};
@@ -35,7 +35,7 @@ impl Factory {
     /// Opens a runs folder; it is made when it is not there. `settings` None: the ones that are saved in it.
     pub fn open(runs_dir: &Path, settings: Option<Settings>, machine: Arc<Machine>, guard: Arc<Guard>) -> Result<Factory> {
         let runs_dir = plain_path(runs_dir);
-        std::fs::create_dir_all(&runs_dir)?;
+        std::fs::create_dir_all(&runs_dir).map_err(|e| cannot_write(&runs_dir, &e))?;
         let store = Arc::new(Store::open(&runs_dir.join("factory.sqlite"))?);
         let blueprint = Arc::new(Blueprint::load(None)?);
         let tools = Arc::new(ToolRegistry::new(&blueprint, None, &runs_dir));
