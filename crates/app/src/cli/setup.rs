@@ -264,3 +264,7 @@ fn relative_path(to: &Path, from: &Path) -> PathBuf {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "setup_tests.rs"]
+mod tests;

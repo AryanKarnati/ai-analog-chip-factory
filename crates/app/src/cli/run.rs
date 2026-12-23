@@ -258,3 +258,7 @@ impl Drop for Stops {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "run_tests.rs"]
+mod tests;
