@@ -131,7 +131,7 @@ impl Engine {
 
     /// Splits one items file with a secret draw (DESIGN 5.5 H). The seed of an earlier split is reused when it still gives
     /// the same hidden items, so a rerun moves nothing.
-    fn seal_items(&self, order_id: &str, d: &TaskDef, file: &str, share_raw: Option<&Value>, approach_dir: Option<&Path>)
+    pub(crate) fn seal_items(&self, order_id: &str, d: &TaskDef, file: &str, share_raw: Option<&Value>, approach_dir: Option<&Path>)
         -> Result<SealSplit> {
         let refuse = |why: String| Error::invalid(format!("The test items could not be sealed: {why}"));
         let Some(src) = inside(approach_dir, file) else {
@@ -210,7 +210,7 @@ fn texts_of(items: &[Value]) -> IndexSet<String> {
 }
 
 /// The same draw as tools/builtin/seal_tests.py, with at least one item on each side: (open, hidden).
-fn split(items: &[Value], seed: i64, share: f64) -> (Vec<Value>, Vec<Value>) {
+pub(crate) fn split(items: &[Value], seed: i64, share: f64) -> (Vec<Value>, Vec<Value>) {
     let n = items.len();
     let n_hidden = ((share * n as f64 + 0.5).floor().max(1.0) as usize).min(n.saturating_sub(1));
     let mut order: Vec<usize> = (0..n).collect();

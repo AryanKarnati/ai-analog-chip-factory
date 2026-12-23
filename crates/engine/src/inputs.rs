@@ -322,7 +322,8 @@ fn is_artifacts_key(key: &str) -> bool {
 
 /// The files of an artifacts value. Anything that is not a file object is left out.
 fn files_of(value: &Value) -> Vec<&Map<String, Value>> {
-    value.get("files").and_then(Value::as_array).map_or_else(Vec::new, |items| items.iter().filter_map(Value::as_object).collect())
+    let items = value.get("files").and_then(Value::as_array);
+    items.map_or_else(Vec::new, |items| items.iter().filter_map(Value::as_object).collect())
 }
 
 /// The files that differ between two artifacts values: (files gone, files added), gone None when empty. None when they
