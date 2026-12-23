@@ -94,7 +94,7 @@ fn test_memory_in_shared_mappings_is_counted_too() {
     );
     let child = KillOnDrop(shared.spawn().expect("spawns"));
     std::thread::sleep(Duration::from_millis(1500));
-    let mem = memory_of(child.0.id() as i32).expect("the process has a status");
+    let mem = status_memory(child.0.id() as i32).expect("the process has a status");
     assert!(mem >= 50 * MB, "shared pages must count: {mem}");
 }
 
@@ -265,7 +265,7 @@ fn test_a_memfd_that_a_program_maps_is_counted_once() {
     let mut child = KillOnDrop(program.spawn().expect("python starts"));
     std::thread::sleep(Duration::from_millis(1500));
     let pid = child.0.id() as i32;
-    let programs = watched_programs(vec![proc_now(pid).expect("alive")]);
+    let programs = watched_programs(vec![proc_now(pid).expect("alive")], 0, 0);
     let mem = programs[0].mem;
     assert!((90 * MB..150 * MB).contains(&mem), "about 100 MB, not twice: {mem}");
     let _ = child.0.kill();
@@ -392,4 +392,111 @@ fn measure_one_look() {
     let full_look = started.elapsed() / runs;
     let processes = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())).count()).unwrap_or(0);
     println!("processes {processes}: one look with a job with a group {with_group:?}; one look over the computer {full_look:?}");
+}
+
+#[test]
+fn test_forked_programs_that_share_pages_are_not_counted_for_each_program() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 256 * MB }, calm_probe());
+    let job = guard.start(Kind::Test, "forked", None, None).expect("starts");
+    let mut program = Command::new("python3");
+    program.arg("-c").arg(
+        r#"import os, time
+data = b'x' * (100 << 20)
+for _ in range(3):
+    if os.fork() == 0:
+        time.sleep(6)
+        os._exit(0)
+time.sleep(6)"#,
+    );
+    job.enter(&mut program);
+    let mut child = KillOnDrop(program.spawn().expect("python starts"));
+    std::thread::sleep(Duration::from_millis(1500));
+    let mut watcher = Watcher::default();
+    for _ in 0..4 {
+        watcher.tick(&guard.shared);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(job.memory_kills(), 0, "100 MB shared by four programs is about 100 MB, under the 256 MB limit");
+    let used = job.rec.used.load(Ordering::Relaxed);
+    assert!(used < 256 * MB, "used: {used}");
+    assert!(still_running(&mut child.0));
+}
+
+#[test]
+fn test_a_memfd_with_one_mapped_page_counts_its_other_blocks() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 256 * MB }, calm_probe());
+    let job = guard.start(Kind::Test, "memfd-page", None, None).expect("starts");
+    let mut program = Command::new("python3");
+    program.arg("-c").arg(
+        "import os, mmap, time\nfd = os.memfd_create('blob')\nfor _ in range(300): os.write(fd, b'x' * (1 << 20))\n\
+         m = mmap.mmap(fd, 4096)\nm[0]\ntime.sleep(6)",
+    );
+    job.enter(&mut program);
+    let mut child = KillOnDrop(program.spawn().expect("python starts"));
+    looks_until(&guard, || job.memory_kills() > 0);
+    assert_eq!(ended_by_signal(&mut child.0), Some(libc::SIGKILL), "299 MB of the file are not mapped, so they count");
+}
+
+#[test]
+fn test_a_program_whose_main_thread_ended_is_stopped_with_its_threads() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 2 * GB }, calm_probe());
+    let job = guard.start(Kind::Test, "threads", None, None).expect("starts");
+    let mut program = Command::new("python3");
+    program.arg("-c").arg(
+        "import ctypes, threading\nlibc = ctypes.CDLL(None)\n\
+         threading.Thread(target=lambda: libc.sleep(60), daemon=True).start()\nlibc.pthread_exit(None)",
+    );
+    job.enter(&mut program);
+    let child = KillOnDrop(program.spawn().expect("python starts"));
+    let pid = child.0.id() as i32;
+    let until = Instant::now() + Duration::from_secs(5);
+    while !read_stat(pid).is_some_and(|s| s.state == 'Z') && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(has_threads(pid), "the main thread ended, another thread runs on");
+    job.stop();
+    let until = Instant::now() + Duration::from_secs(3);
+    while has_threads(pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!has_threads(pid), "the thread that runs on is stopped too");
+}
+
+#[test]
+fn test_cheap_memory_counts_swap_and_precise_memory_is_the_share() {
+    let status = "Name:\tpython\nRssAnon:\t  1000 kB\nRssShmem:\t  200 kB\nVmSwap:\t    50 kB\n";
+    assert_eq!(cheap_memory(status), Some((1000 + 200 + 50) * 1024));
+    let rollup = "Rss: 9 kB\nPss: 300 kB\nPss_Anon:\t 100 kB\nPss_Shmem:\t 20 kB\nSwapPss:\t 5 kB\n";
+    assert_eq!(precise_memory(rollup), Some((100 + 20 + 5) * 1024));
+    assert_eq!(precise_memory("Pss: 300 kB\n"), None, "without the fields the estimate is used");
+}
+
+#[test]
+fn test_resident_pages_of_a_file_come_from_its_mappings() {
+    let text = "7f00-7f10 rw-s 00000000 00:0d 4242 /memfd:blob (deleted)\nRss: 8 kB\nAnonymous: 0 kB\n\
+                7f20-7f30 r--p 00000000 08:02 77 /usr/lib/x\nRss: 4 kB\nAnonymous: 1 kB\n";
+    let pages = file_pages(text);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].0, (libc::makedev(0, 13), 4242));
+    assert_eq!(pages[0].1, 8 * 1024);
+    assert_eq!(pages[1].1, 3 * 1024, "the anonymous pages of a mapping are not the file's");
+}
+
+#[test]
+fn test_a_files_blocks_less_its_resident_pages_and_never_under_zero() {
+    let id = (1, 2);
+    let resident = HashMap::from([(id, 4096)]);
+    let mut counted = HashSet::new();
+    assert_eq!(files_memory(&[(id, 300 * MB)], &resident, &mut counted), 300 * MB - 4096);
+    assert_eq!(files_memory(&[(id, 4096)], &HashMap::from([(id, 8192)]), &mut HashSet::new()), 0);
+    assert_eq!(files_memory(&[(id, 100), (id, 100)], &HashMap::new(), &mut HashSet::new()), 100, "each file once");
+}
+
+#[test]
+fn test_the_precise_memory_is_read_only_near_a_limit() {
+    assert!(!near_limit(80, 100, 0));
+    assert!(near_limit(81, 100, 0));
+    assert!(near_limit(81, 0, 100));
+    assert!(!near_limit(1 << 40, 0, 0), "no limit, nothing to be near");
 }

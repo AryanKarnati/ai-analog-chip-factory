@@ -189,10 +189,8 @@ impl Engine {
     /// {"until": unix time, "reason"} while the order is held, else None.
     pub fn holding(&self, order_id: &str) -> Option<Value> {
         let _lock = self.store.lock();
-        let held = self.kept.lock().holds.get(order_id).filter(|h| h.until > now()).map(|h| {
-            json!({"until": h.until, "reason": h.reason})
-        });
-        held
+        let kept = self.kept.lock();
+        kept.holds.get(order_id).filter(|h| h.until > now()).map(|h| json!({"until": h.until, "reason": h.reason}))
     }
 
     /// Try again now. The doubling of the next hold is kept.

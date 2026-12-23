@@ -198,9 +198,8 @@ fn stop_left_over(path: &Path, folder: &str, inode: (u64, u64)) {
     if !old.is_object() || !left_over_is_ours(&old, folder, inode) {
         return;
     }
-    if let Some(jobs) = old["jobs"].as_str().filter(|j| is_jobs_folder(j)) {
-        let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
-        let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
+    if let Some(jobs) = old["jobs"].as_str().filter(|j| may_kill_group(CGROUP_ROOT, j)) {
+        groups::kill_all(Path::new(jobs));
     }
     if let Some(mark) = old["mark"].as_str().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric())) {
         watch::stop_marked(mark);
@@ -231,10 +230,23 @@ fn process_exists(pid: i64) -> bool {
     pid > 0 && Path::new(&format!("/proc/{pid}")).exists()
 }
 
-/// True for the jobs/ folder of a factory's own scope: under /sys/fs/cgroup, the last part `jobs`, and its parent a scope
-/// named analog-chip-factory-<pid>.scope.
-fn is_jobs_folder(path: &str) -> bool {
-    if !path.starts_with(CGROUP_ROOT) || path.split('/').any(|part| part == "..") {
+/// True when the jobs' group of the note may be killed: it is the jobs/ folder of a factory's own scope (see
+/// `is_jobs_folder_under`), and no process is in that scope's server group. A process there means that the factory of
+/// the note is not the one that died: its pid was taken by another factory after a restart.
+fn may_kill_group(root: &str, jobs: &str) -> bool {
+    is_jobs_folder_under(root, jobs) && !scope_holds_process(Path::new(jobs))
+}
+
+/// True when `<scope>/server/cgroup.procs` lists a process, or cannot be read (then nothing is known, so nothing is killed).
+fn scope_holds_process(jobs: &Path) -> bool {
+    let Some(scope) = jobs.parent() else { return true };
+    fs::read_to_string(scope.join("server").join("cgroup.procs")).map_or(true, |text| !text.trim().is_empty())
+}
+
+/// True for the jobs/ folder of a factory's own scope: under `root` (/sys/fs/cgroup), the last part `jobs`, and its parent a
+/// scope named analog-chip-factory-<pid>.scope.
+fn is_jobs_folder_under(root: &str, path: &str) -> bool {
+    if !path.starts_with(root) || path.split('/').any(|part| part == "..") {
         return false;
     }
     let folder = Path::new(path);

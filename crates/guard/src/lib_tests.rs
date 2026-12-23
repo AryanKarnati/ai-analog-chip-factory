@@ -214,3 +214,26 @@ fn test_the_share_is_taken_from_the_limits_when_a_job_is_let_in() {
     let second = queued.join().unwrap().expect("starts");
     assert_eq!(second.rec.share, GB, "the share is the one of the limits at the start: 1 GB");
 }
+
+#[test]
+fn test_a_program_entered_before_stop_all_cannot_start() {
+    let limits = Limits { total: 4 * GB, per_job: 2 * GB };
+    let jobs = tempfile::tempdir().unwrap();
+    let guards = [guard_with_probe(limits, calm_probe()), guard_with_groups(limits, jobs.path().to_path_buf(), calm_probe())];
+    for guard in guards {
+        let job = guard.start(Kind::Test, "entered", None, None).expect("starts");
+        if let Some(dir) = job.group_dir() {
+            // A plain file stands in for the job's cgroup.procs: joining it is a write, as on a real group.
+            fs::write(dir.join("cgroup.procs"), "").unwrap();
+        }
+        let mut command = Command::new("sleep");
+        command.arg("6");
+        job.enter(&mut command);
+        guard.stop_all();
+        if let Ok(mut child) = command.spawn() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("a program entered before stop_all was started");
+        }
+    }
+}

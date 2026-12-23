@@ -138,6 +138,7 @@ def main() -> int:
         print(f"All {total} tests ran, none failed ({seconds:.0f} s, after {built - began:.0f} s of building).")
         return 0
     print(f"Some tests failed or did not run ({ran} of {total} ran, {seconds:.0f} s).")
+    print("Look above for:", ", ".join(group[0] for group, (ok, _) in zip(groups, results) if not ok))
     return 1
 
 

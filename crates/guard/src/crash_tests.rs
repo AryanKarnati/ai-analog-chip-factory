@@ -156,11 +156,11 @@ fn test_note_names_the_jobs_folder_and_the_mark() {
 fn test_only_the_folder_shape_of_a_factory_scope_is_stopped() {
     let _serial = serial();
     let good = "/sys/fs/cgroup/user.slice/analog-chip-factory-123.scope/jobs";
-    assert!(is_jobs_folder(good));
-    assert!(!is_jobs_folder("/home/aryan/jobs"));
-    assert!(!is_jobs_folder("/sys/fs/cgroup/user.slice/app.scope/jobs"));
-    assert!(!is_jobs_folder("/sys/fs/cgroup/user.slice/analog-chip-factory-1.scope/server"));
-    assert!(!is_jobs_folder("/sys/fs/cgroup/analog-chip-factory-1.scope/../jobs"));
+    assert!(is_jobs_folder_under(CGROUP_ROOT, good));
+    assert!(!is_jobs_folder_under(CGROUP_ROOT, "/home/aryan/jobs"));
+    assert!(!is_jobs_folder_under(CGROUP_ROOT, "/sys/fs/cgroup/user.slice/app.scope/jobs"));
+    assert!(!is_jobs_folder_under(CGROUP_ROOT, "/sys/fs/cgroup/user.slice/analog-chip-factory-1.scope/server"));
+    assert!(!is_jobs_folder_under(CGROUP_ROOT, "/sys/fs/cgroup/analog-chip-factory-1.scope/../jobs"));
 }
 
 /// The sleeping child of the watch test: a program tagged with a mark that an earlier factory wrote into its note.
@@ -311,4 +311,18 @@ fn test_beat_writes_a_newer_time() {
     let second = note_of(dir.path())["seen_at"].as_f64().unwrap();
     assert!(second > first, "the note says the factory is still alive: {first} then {second}");
     drop(lock);
+}
+
+#[test]
+fn test_a_jobs_group_of_a_scope_with_a_process_in_its_server_group_is_not_killed() {
+    let root = tempfile::tempdir().unwrap();
+    let scope = root.path().join("analog-chip-factory-7.scope");
+    let jobs = scope.join("jobs");
+    fs::create_dir_all(scope.join("server")).unwrap();
+    fs::create_dir_all(&jobs).unwrap();
+    let (root_text, jobs_text) = (root.path().to_str().unwrap(), jobs.to_str().unwrap());
+    fs::write(scope.join("server").join("cgroup.procs"), "4242\n").unwrap();
+    assert!(!may_kill_group(root_text, jobs_text), "a scope with a live process belongs to a factory that lives");
+    fs::write(scope.join("server").join("cgroup.procs"), "").unwrap();
+    assert!(may_kill_group(root_text, jobs_text), "an empty scope is the cut off factory's");
 }

@@ -172,7 +172,6 @@ impl TaskLoop {
             decisions: &inp.decisions, problems: problems_in, earlier: earlier.is_some(), rerun: inp.rerun.as_ref(),
             machine: Some(&job.machine), web: job.web, sealed: &sealed_names, minutes: Some(job.settings.agent_timeout_s / 60.0),
             budget_usd: Some(budget), blueprint_raw: Some(&self.blueprint().raw),
-            ..CheckerPrompt::new(&job.task, &job.order, &inp.info, canary)
         });
         let mut call = AgentCall::new("checker", job.oid(), job.tid(), prompt, workdir);
         call.schema = Some(TESTWRITER_SCHEMA.clone());

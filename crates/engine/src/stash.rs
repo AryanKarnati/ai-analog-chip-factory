@@ -12,6 +12,7 @@ use factory_core::util::sha256_hex;
 use factory_core::{Error, Result};
 use indexmap::IndexSet;
 use serde_json::{Map, Value, json};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -72,9 +73,9 @@ impl Engine {
                 self.stash_seals(order_id, d, answer, approach_dir, &mut stash)?;
             }
             for name in artifact_names(d, answer) {
-                if !stash.artifacts.contains_key(&name) {
-                    let copied = self.copy_in(order_id, &d.id, approach_dir, &name)?;
-                    stash.artifacts.insert(name, copied);
+                if let Entry::Vacant(place) = stash.artifacts.entry(name) {
+                    let copied = self.copy_in(order_id, &d.id, approach_dir, place.key())?;
+                    place.insert(copied);
                 }
             }
             if seals {

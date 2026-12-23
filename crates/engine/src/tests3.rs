@@ -502,7 +502,7 @@ fn test_a_wait_that_ends_on_another_day_says_which() {
     let tid = eng.claim(&oid, "loop-01").unwrap().expect("a task");
     let until = util::now() + 3.0 * 86400.0;
     eng.hold(&oid, &tid, "loop-01", "Limit.", Some(until)).unwrap();
-    let msg = events(eng, &oid).into_iter().filter(|e| e.kind == "hold").last().expect("a hold line").message;
+    let msg = events(eng, &oid).into_iter().rfind(|e| e.kind == "hold").expect("a hold line").message;
     let at = chrono::DateTime::from_timestamp(until as i64, 0).unwrap().with_timezone(&chrono::Local);
     assert!(msg.contains(&at.format("%H:%M on %a %d %b").to_string()), "{msg}");
 }
