@@ -921,3 +921,97 @@ fn test_a_run_that_starts_once_all_is_still_is_the_sitting_that_was_owed() {
     let st = kit.state(&oid, "predict-lock").unwrap();
     assert!(st.status == Status::Done && !st.sit_owed);
 }
+
+#[test]
+fn test_foundry_checksums_are_read_whatever_their_capitals() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    manual_foundry_at_gate(&kit, &oid);
+    let signed = json!([{"task": "finish-gdsii", "name": "chip.GDS", "sha256": "ab".repeat(32)},
+                        {"task": "finish-gdsii", "name": "notes.txt", "sha256": "cd".repeat(32)}]);
+    let signature = json!({"signer": "Ada", "note": "", "signed_at": 0.0, "covers": {}, "files": signed});
+    put(&kit, &oid, "orders", "sign-tapeout/signature", signature, "person");
+    let shown = format!("chip.GDS  {}\nnotes.txt  {}", "AB".repeat(32), "CD".repeat(32));
+    kit.foundry_result(&oid, "foundry-accept", true, "ok", Some(&shown), false).unwrap();
+    assert_eq!(latest_value(&kit, &oid, "orders", "foundry-accept/accepted")["checksums"], "all equal the signed ones");
+}
+
+#[test]
+fn test_waiting_label_is_the_signature_label_or_sign() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access"], &[]);
+    let label = |snap: &Value| {
+        let row = snap["waiting"].as_array().unwrap().iter().find(|w| w["task"] == "sign-tapeout").unwrap();
+        row["label"].clone()
+    };
+    assert_eq!(label(&kit.snapshot(&oid, 0).unwrap()), "Sign the tapeout");
+    // a person task with no sign label is labelled Sign
+    let mut d = kit.task_def(&oid, "sign-tapeout").unwrap();
+    d.sign = None;
+    kit.store.update_order_task(&oid, &d).unwrap();
+    kit.forget_graph(&oid);
+    assert_eq!(label(&kit.snapshot(&oid, 0).unwrap()), "Sign");
+}
+
+#[test]
+fn test_order_spec_shows_progress_only_for_an_active_task() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    let mut st = kit.state(&oid, "trace-ops").unwrap();
+    st.progress = Some(0.5);
+    kit.store.save_state(&st).unwrap();
+    let row = |spec: &Value| spec["tasks"].as_array().unwrap().iter().find(|t| t["id"] == "trace-ops").unwrap().clone();
+    let spec = kit.order_spec(&oid).unwrap();
+    assert_eq!(row(&spec)["state"], "ready");
+    assert!(row(&spec)["progress"].is_null());
+    take(&kit, &oid, "trace-ops");
+    let mut st = kit.state(&oid, "trace-ops").unwrap();
+    st.progress = Some(0.25);
+    kit.store.save_state(&st).unwrap();
+    assert_eq!(row(&kit.order_spec(&oid).unwrap())["progress"], 0.25);
+}
+
+#[test]
+fn test_covers_shows_the_newest_council_decision() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    kit.apply_decision(&oid, "define-evals", &json!({"question": "Q", "choice": "A", "argument": "x"})).unwrap();
+    kit.apply_decision(&oid, "define-evals", &json!({"question": "Q2", "choice": "B", "argument": "y"})).unwrap();
+    let covers = kit.covers(&oid, "set-targets").unwrap();
+    let got = covers.iter().find(|c| c["task"] == "define-evals").unwrap();
+    assert_eq!(got["decisions"], 2);
+    assert_eq!(got["decision"]["question"], "Q2");
+    assert_eq!(got["decision"]["choice"], "B");
+}
+
+#[test]
+fn test_snapshot_shows_a_hold_while_the_service_is_away() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    assert!(kit.snapshot(&oid, 0).unwrap()["hold"].is_null());
+    take(&kit, &oid, "trace-ops");
+    let retry = factory_core::util::now() + 600.0;
+    kit.hold(&oid, "trace-ops", "loop-01", "The agent is away.", Some(retry)).unwrap();
+    let hold = kit.snapshot(&oid, 0).unwrap()["hold"].clone();
+    assert_eq!(hold["reason"], "The agent is away.");
+    assert!(hold["until"].as_f64().unwrap() >= retry);
+}
+
+#[test]
+fn a_task_that_another_program_added_is_seen_at_the_next_refresh() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    kit.refresh(&oid).unwrap();
+    assert!(!kit.graph(&oid).unwrap().tasks.contains_key("lab-late"));
+
+    let other = factory_core::store::Store::open(&kit.dir.path().join("f.sqlite")).unwrap();
+    let mut lab = kit.task_def(&oid, "trace-ops").unwrap();
+    lab.id = "lab-late".into();
+    other.add_order_task(&oid, &lab).unwrap();
+    other.save_state(&factory_core::contracts::TaskState::new(&oid, "lab-late")).unwrap();
+
+    kit.refresh(&oid).unwrap();
+    assert!(kit.graph(&oid).unwrap().tasks.contains_key("lab-late"));
+    assert_eq!(kit.state(&oid, "lab-late").unwrap().status, kit.state(&oid, "trace-ops").unwrap().status);
+}

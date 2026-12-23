@@ -431,7 +431,19 @@ impl Engine {
     /// expiry has passed. `refresh_all` always runs the full pass.
     pub fn refresh(&self, order_id: &str) -> Result<()> {
         let _lock = self.store.lock();
+        self.see_others()?;
         if self.is_fresh(order_id) { Ok(()) } else { self.refresh_all(order_id) }
+    }
+
+    /// When another program wrote to the database, what is kept in memory about the orders is worked out again.
+    fn see_others(&self) -> Result<()> {
+        let now = self.store.stamp()?.others;
+        let mut kept = self.kept.lock();
+        if kept.others.replace(now).is_some_and(|before| before != now) {
+            kept.graphs.clear();
+            kept.next_expiry.clear();
+        }
+        Ok(())
     }
 
     fn is_fresh(&self, order_id: &str) -> bool {

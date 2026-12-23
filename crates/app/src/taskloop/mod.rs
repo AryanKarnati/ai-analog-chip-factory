@@ -17,6 +17,16 @@ mod testfirst;
 
 #[cfg(test)]
 mod testkit;
+#[cfg(test)]
+mod tests_councils;
+#[cfg(test)]
+mod tests_basics;
+
+#[cfg(test)]
+mod tests_reruns;
+
+#[cfg(test)]
+mod tests_rules;
 
 use factory_agents::council::{Council, Decide, Question};
 use factory_agents::foundry::{FoundryFactory, make_foundry};
@@ -40,7 +50,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -417,6 +427,8 @@ pub struct TaskLoop {
     pub(crate) tester: Arc<dyn RunTests>,
     /// the cancel signal of every run in flight
     cancels: Mutex<Vec<Arc<Signal>>>,
+    /// what this computer offers the agents (DESIGN §7.4), looked up once and then kept
+    facts: OnceLock<Value>,
 }
 
 impl TaskLoop {
@@ -424,9 +436,10 @@ impl TaskLoop {
                backends: BackendFactory) -> TaskLoop {
         let council = Arc::new(Council::new(engine.store.clone(), runs_dir, backends.clone()));
         let here = machine.clone();
-        let foundry: FoundryFactory = Arc::new(move |name, sim, seed| make_foundry(name, sim, seed, &here));
+        let jobs = guard.clone();
+        let foundry: FoundryFactory = Arc::new(move |name, sim, seed| make_foundry(name, sim, seed, &here, &jobs));
         TaskLoop { engine, tools, runs_dir: runs_dir.to_path_buf(), machine, guard, backends, council, foundry,
-                   tester: Arc::new(Runner), cancels: Mutex::default() }
+                   tester: Arc::new(Runner), cancels: Mutex::default(), facts: OnceLock::new() }
     }
     /// Another council, foundry or test runner: for tests.
     pub fn with_council(self, council: Arc<dyn Decide>) -> TaskLoop {
@@ -499,9 +512,9 @@ impl TaskLoop {
         })
     }
 
-    /// What this computer offers the agents (DESIGN §7.4), with the order's model folder and the memory limit of one agent.
+    /// What this computer offers the agents, with the order's model folder and the memory limit of one agent.
     fn machine_facts(&self, form: &Value, guard: &Guard) -> Value {
-        let mut facts = self.machine.facts();
+        let mut facts = self.facts.get_or_init(|| self.machine.facts()).clone();
         facts["model"] = json!(self.machine.find_model(form));
         let per_job = guard.limits().per_job;
         if per_job > 0 {
@@ -667,8 +680,10 @@ impl TaskLoop {
     pub(crate) fn ask_council(&self, job: &Job, question: &str, options: &[String], extra: Extra) -> Flow<Value> {
         job.run.beat(Some(Step::Council), None)?;
         let context = self.context(job, extra)?;
-        let decision = self.council.decide(&Question { order_id: job.oid(), task_id: job.tid(), question, options, context: &context,
-                                                       seats: &job.settings.council, settings: &job.settings })?;
+        let decision = self.council.decide(&Question {
+            order_id: job.oid(), task_id: job.tid(), question, options, context: &context,
+            seats: &job.settings.council, settings: &job.settings, cancel: Some(job.run.cancel.clone()),
+        })?;
         self.engine.add_spend(job.oid(), job.tid(), decision["cost_usd"].as_f64().unwrap_or(0.0), false)?;
         Ok(decision)
     }

@@ -1,7 +1,12 @@
 //! Tests for testrun.rs (DESIGN.md §5.2). Test files really run, in a subprocess.
 use super::*;
-use factory_guard::Guard;
+use factory_guard::{Guard, Limits, Place};
+use factory_core::util::realpath;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use factory_core::util::Signal;
+use factory_guard::GB;
+use std::time::Duration;
+use factory_guard::MB;
 
 fn bench(timeout_s: f64) -> Bench {
     Bench {
@@ -423,7 +428,7 @@ fn base(tmp: &Path) -> PathBuf {
 }
 
 fn check(b: &Bench, parts: &[Part], base: &Path) -> Vec<String> {
-    check_tests_within(b, parts, base, 30.0)
+    check_tests_within(b, parts, base, 30.0, CHECK_TEXT_S)
 }
 
 #[test]
@@ -462,7 +467,7 @@ fn test_check_tests_reports_a_timeout() {
     let script = format!("import time\ntime.sleep(10)\n{}", pass_script("{}"));
     let tmp = tempfile::tempdir().unwrap();
     let problems = check_tests_within(&bench(30.0), &[part!("open", [("test_slow.py", &script)])],
-                                      &base(tmp.path()), 0.5);
+                                      &base(tmp.path()), 0.5, CHECK_TEXT_S);
     assert_eq!(problems, vec!["test_slow.py did not finish in 0.5 s with nothing made.".to_string()]);
 }
 
@@ -846,4 +851,330 @@ fn test_a_hidden_stop_for_memory_keeps_the_hidden_prefix() {
 fn test_a_case_that_made_py_wrote_stays_when_the_test_was_stopped() {
     let run = Run { json_case: Some("the sum is wrong".into()), ..stopped_run(None) };
     assert_eq!(case_text("test_a.py", &run, false, &Files::new(), 3 * GB), "the sum is wrong");
+}
+
+// ───────────────────────── links, folders and cancelled waits ─────────────────────────
+
+const LINK_OUT: &str = "is a link that leads out of outputs/. Put the file itself there.";
+
+/// Runs one test with one link in outputs/ (name, target) and returns the outcome's case.
+fn case_with_link(name: &str, target: &str) -> Option<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let approach = approach(tmp.path(), &[]);
+    fs::write(approach.join("result.json"), "{}").unwrap();
+    fs::create_dir_all(approach.join("sealed")).unwrap();
+    fs::write(approach.join("sealed").join("item"), "hidden").unwrap();
+    symlink(target, approach.join("outputs").join(name)).unwrap();
+    run(&bench(30.0), &[part!("open", [("test_a.py", &pass_script("{}"))])], &approach, &json!({})).case
+}
+
+#[test]
+fn test_a_link_that_leads_out_of_outputs_is_found_however_it_is_written() {
+    // a link to a folder inside outputs/ is fine; ".." after such a link goes where the link really leads
+    let leaks = [
+        ("x", "d/../result.json"),   // d -> . : ".." is applied to outputs/, not to the text
+        ("y", "chain"),              // chain -> down, down -> ../result.json
+        ("z", "d/../sealed/item"),
+        ("w", "../nowhere"),         // a dangling link that leads out
+    ];
+    for (name, target) in leaks {
+        let tmp = tempfile::tempdir().unwrap();
+        let approach = approach(tmp.path(), &[]);
+        fs::create_dir_all(approach.join("sealed")).unwrap();
+        fs::write(approach.join("sealed").join("item"), "hidden").unwrap();
+        symlink(".", approach.join("outputs").join("d")).unwrap();
+        symlink("down", approach.join("outputs").join("chain")).unwrap();
+        symlink("../result.json", approach.join("outputs").join("down")).unwrap();
+        symlink(target, approach.join("outputs").join(name)).unwrap();
+        let out = run(&bench(30.0), &[part!("open", [("test_a.py", &pass_script("{}"))])], &approach, &json!({}));
+        let case = out.case.unwrap_or_default();
+        assert!(case.starts_with(&format!("outputs/{name} ")) || case.starts_with("outputs/chain ")
+                || case.starts_with("outputs/down ") || case.starts_with("outputs/w "),
+                "{target} at {name}: {case}");
+        assert!(case.ends_with(LINK_OUT), "{case}");
+    }
+    assert_eq!(case_with_link("v", "../../secret").as_deref().map(|c| c.ends_with(LINK_OUT)), Some(true));
+}
+
+#[test]
+fn test_links_that_stay_inside_outputs_are_fine() {
+    // a folder link to itself, and a dangling link that names nothing outside
+    let tmp = tempfile::tempdir().unwrap();
+    let approach = approach(tmp.path(), &[("a.txt", "x")]);
+    symlink(".", approach.join("outputs").join("d")).unwrap();
+    symlink("a.txt", approach.join("outputs").join("ok")).unwrap();
+    symlink("d/a.txt", approach.join("outputs").join("via")).unwrap();
+    symlink("missing.txt", approach.join("outputs").join("gone")).unwrap();
+    let out = run(&bench(30.0), &[part!("open", [("test_a.py", &pass_script("{}"))])], &approach, &json!({}));
+    assert!(out.passed, "{:?}", out.case);
+}
+
+#[test]
+fn test_realpath_is_the_question_the_link_check_asks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let outputs = realpath(&tmp.path().join("o"));
+    fs::create_dir_all(&outputs).unwrap();
+    symlink(".", outputs.join("d")).unwrap();
+    assert_eq!(realpath(&outputs.join("d").join("..")), realpath(&outputs.parent().unwrap()));
+}
+
+#[test]
+fn test_a_locked_folder_of_a_hidden_test_is_removed_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hidden_root = tmp.path().join("hidden-root");
+    let script = "import json, os\nos.mkdir('locked')\nopen('locked/x', 'w').write('x')\n\
+                  os.chmod('locked', 0)\nprint(json.dumps({'pass': True}))\n";
+    let mut b = bench(30.0);
+    b.hidden_root = Some(hidden_root.clone());
+    let out = run(&b, &[part!("hidden", [("test_hidden.py", script)])], &approach(tmp.path(), &[]), &json!({}));
+    assert!(out.passed, "{:?}", out.case);
+    assert_eq!(fs::read_dir(&hidden_root).unwrap().count(), 0);
+}
+
+fn alive_pid(pidfile: &Path) -> bool {
+    fs::read_to_string(pidfile).ok().and_then(|t| t.trim().parse::<i32>().ok()).is_some_and(alive)
+}
+
+/// A real guard in control groups needs a delegated scope: the test runs itself again in one, with the variable set.
+fn in_a_scope(test: &str) -> Option<bool> {
+    if std::env::var_os("TESTRUN_IN_SCOPE").is_some() {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let status = std::process::Command::new("systemd-run")
+        .args(["--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes", "--"]).arg(exe)
+        .args(["--exact", test, "--nocapture"])
+        .env("TESTRUN_IN_SCOPE", "1").env("FACTORY_OWN_PLACE", "1")
+        .status().ok()?;
+    Some(status.success())
+}
+
+#[test]
+fn test_a_child_that_keeps_writing_after_the_test_ended_is_stopped_before_its_folder_goes() {
+    match in_a_scope("testrun::tests::test_a_child_that_keeps_writing_after_the_test_ended_is_stopped_before_its_folder_goes") {
+        Some(ok) => return assert!(ok, "the test failed inside its scope"),
+        None if std::env::var_os("TESTRUN_IN_SCOPE").is_none() => {
+            eprintln!("skipped: systemd-run does not start here");
+            return;
+        }
+        None => {}
+    }
+    let (place, note) = factory_guard::place::settle(&[]);
+    let Place::Groups(_) = place else { panic!("no control groups in the scope: {note:?}") };
+    let tmp = tempfile::tempdir().unwrap();
+    let hidden_root = tmp.path().join("hidden-root");
+    let pidfile = tmp.path().join("child.pid");
+    // the child writes into its folder all the time, and makes that folder again when it is gone
+    let child = "import os, pathlib, sys\nfolder = sys.argv[1]\nwhile True:\n    os.makedirs(folder, exist_ok=True)\n\
+                 \x20   pathlib.Path(folder, 'keep.txt').write_text('x')\n";
+    // the test ends only once the child writes into the folder: the job must stop it while it is still writing
+    let script = [
+        "import json, os, subprocess, sys, pathlib, time".to_string(),
+        format!("p = subprocess.Popen([sys.executable, '-c', {child:?}, os.getcwd()], start_new_session=True,"),
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)".to_string(),
+        format!("pathlib.Path({:?}).write_text(str(p.pid))", pidfile.display().to_string()),
+        "for _ in range(500):".to_string(),
+        "    if pathlib.Path('keep.txt').exists(): break".to_string(),
+        "    time.sleep(0.01)".to_string(),
+        "print(json.dumps({'pass': True}))".to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let guard = Guard::new(Limits { total: 2 * GB, per_job: GB }, Place::Groups(
+        match &place { Place::Groups(dir) => dir.clone(), Place::Watch => unreachable!() }));
+    let mut b = bench(10.0);
+    b.guard = guard;
+    b.hidden_root = Some(hidden_root.clone());
+    let out = run(&b, &[part!("open", [("test_a.py", script)])], &approach(tmp.path(), &[]), &json!({}));
+    assert!(out.passed, "{:?}", out.case);
+    assert!(!alive_pid(&pidfile), "the child still runs after the job ended");
+    assert_eq!(fs::read_dir(&hidden_root).unwrap().count(), 0);
+}
+
+fn holder_guard() -> (Arc<Guard>, factory_guard::Job) {
+    // a total that one test job fits in, but not two
+    let guard = Guard::new(Limits { total: 600 * MB, per_job: 600 * MB }, Place::Watch);
+    let holder = guard.start(Kind::Test, "holder", None, None).expect("the first job starts");
+    (guard, holder)
+}
+
+#[test]
+fn test_a_cancelled_wait_is_not_a_failed_test() {
+    let (guard, _holder) = holder_guard();
+    let cancel = Signal::new();
+    cancel.set();
+    let mut b = bench(30.0);
+    b.guard = guard;
+    b.cancel = Some(Arc::new(cancel));
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(&b, &[part!("open", [("test_a.py", &pass_script("{}"))])], &approach(tmp.path(), &[]), &json!({}));
+    assert!(!out.passed);
+    assert_eq!(out.fault.as_deref(), Some(NOT_RUN));
+    assert_eq!(out.case.as_deref(), Some(NOT_RUN));
+    assert!(out.details.is_empty());
+    assert_eq!(check_tests_within(&b, &[part!("open", [("test_a.py", &pass_script("{}"))])], &base(tmp.path()), 30.0,
+                                  CHECK_TEXT_S), vec![NOT_RUN.to_string()]);
+    assert_eq!(selftest_within(&b, &tmp.path().join("missing.py"), 30.0), Some(NOT_RUN.to_string()));
+}
+
+// memory: a real guard with a small limit (a test takes 300 MB, its job may use 100 MB)
+
+const MEMORY_HOG: &str = "import json, time\na = bytearray(b'x') * (300 * 2 ** 20)\ntime.sleep(30)\n\
+                          print(json.dumps({'pass': True}))\n";
+
+fn small_guard() -> Arc<Guard> {
+    Guard::new(Limits { total: GB, per_job: 100 * MB }, Place::Watch)
+}
+
+#[test]
+fn test_a_test_stopped_for_memory_fails_with_the_memory_text() {
+    let mut b = bench(20.0);
+    b.guard = small_guard();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(&b, &[part!("open", [("test_m.py", MEMORY_HOG)])], &approach(tmp.path(), &[]), &json!({}));
+    assert!(!out.passed);
+    assert_eq!(out.case.as_deref(),
+               Some("test_m.py: the test used more memory than it may (0.1 GB) and was stopped."));
+    assert_eq!(out.details[0]["exit"], json!(-9));
+}
+
+#[test]
+fn test_a_memory_stop_counts_as_a_problem_of_the_check_not_as_a_test_that_can_fail() {
+    let mut b = bench(20.0);
+    b.guard = small_guard();
+    let tmp = tempfile::tempdir().unwrap();
+    let problems = check_tests_within(&b, &[part!("open", [("test_m.py", MEMORY_HOG)])], &base(tmp.path()), 20.0,
+                                      CHECK_TEXT_S);
+    assert_eq!(problems, vec!["test_m.py: the test used more memory than it may (0.1 GB) and was stopped.".to_string()]);
+}
+
+// the reading of the verdict line, as Python reads it
+
+#[test]
+fn test_python_json_reads_nan_infinity_huge_numbers_and_lone_surrogates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases: [(&str, bool, Option<&str>); 4] = [
+        (r#"print('{"pass": true, "metrics": {"snr": NaN}}')"#, true, None),
+        (r#"print('{"pass": false, "metrics": {"x": Infinity}, "case": "too big"}')"#, false, Some("too big")),
+        (r#"print('{"pass": false, "case": "huge", "metrics": {"x": 1e400}}')"#, false, Some("huge")),
+        (r#"print('{"pass": false, "case": "bad \\ud800 here"}')"#, false, Some("bad \u{FFFD} here")),
+    ];
+    for (line, passed, case) in cases {
+        let out = run(&bench(30.0), &[part!("open", [("test_a.py", line)])], &approach(tmp.path(), &[]), &json!({}));
+        assert_eq!(out.passed, passed, "{line}");
+        assert_eq!(out.case.as_deref(), case, "{line}");
+    }
+}
+
+#[test]
+fn test_a_case_is_stripped_the_way_python_strips_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = r#"print('{"pass": false, "case": "\\u001cbad\\u001c"}')"#;
+    let out = run(&bench(30.0), &[part!("open", [("test_a.py", script)])], &approach(tmp.path(), &[]), &json!({}));
+    assert_eq!(out.case.as_deref(), Some("bad"));
+}
+
+// the outcome's fault and the maker's programs in the second sandbox
+
+#[test]
+fn test_run_tests_sets_the_fault_when_the_test_breaks_a_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let approach = approach(tmp.path(), &[("plan.py", "print('loaded')\n")]);
+    let out = run(&bench(30.0), &[part!("open", [("test_a.py", "import os\nos.system('python outputs/plan.py')\n")])],
+                  &approach, &json!({}));
+    assert!(!out.passed);
+    assert_eq!(out.fault.as_deref(),
+               Some("test_a.py: The test starts a program by itself: python outputs/plan.py. Use made.run."));
+}
+
+#[test]
+fn test_a_makers_program_runs_in_the_second_sandbox_under_run_tests() {
+    let machine = Machine::here();
+    if !machine.sandbox_available() {
+        eprintln!("skipped: bubblewrap does not start here");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = tmp.path().join("runs").join("secret.txt");
+    fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    fs::write(&secret, "hidden").unwrap();
+    let probe = format!("try:\n    open({:?}).read()\n    print('can')\nexcept OSError:\n    print('cannot')\n",
+                        secret.display().to_string());
+    let test = "import json, made\n\
+                r = made.run(['python', 'outputs/probe.py'])\n\
+                print(json.dumps({'pass': r.stdout == 'cannot\\n', 'case': r.stdout + r.stderr}))\n";
+    let make = |jailed: bool| {
+        let tmp2 = tempfile::tempdir().unwrap();
+        let approach = approach(tmp2.path(), &[("probe.py", &probe)]);
+        let mut b = bench(30.0);
+        if jailed {
+            return jailed_run(&machine, &b, tmp.path().join("runs"), &approach, test);
+        }
+        b.python = None;
+        run(&b, &[part!("open", [("test_a.py", test)])], &approach, &json!({}))
+    };
+    let free = make(false);
+    assert!(!free.passed, "the secret is readable without the second sandbox");
+    let tight = make(true);
+    assert!(tight.passed, "{:?}", tight.case);
+}
+
+/// The outcome of one test run under the jail that hides `hidden`.
+fn jailed_run(machine: &Arc<Machine>, b: &Bench, hidden: PathBuf, approach: &Path, test: &str) -> TestOutcome {
+    let mut jailed = jailed_bench(machine, &hidden);
+    jailed.guard = Arc::clone(&b.guard);
+    run(&jailed, &[part!("open", [("test_a.py", test)])], approach, &json!({}))
+}
+
+// the check of the texts: its time limit, and the reason it gives when it fails
+
+fn shim(dir: &Path, body: &str) -> String {
+    let path = dir.join("shim-python");
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[test]
+fn test_the_check_of_the_texts_runs_isolated_in_a_time_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = bench(30.0);
+    b.python = Some(shim(tmp.path(), "sleep 100"));
+    let parts = [part!("open", [("test_a.py", &pass_script("{}"))])];
+    assert_eq!(check_tests_within(&b, &parts, &base(tmp.path()), 30.0, 0.5),
+               vec!["The test files could not be checked: it did not finish in 0.5 s.".to_string()]);
+    b.python = Some(shim(tmp.path(), "echo \"$@\" >&2\nexit 1"));
+    let problems = check_tests_within(&b, &parts, &base(tmp.path()), 30.0, CHECK_TEXT_S);
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].starts_with("The test files could not be checked: -I "), "{problems:?}");
+}
+
+#[test]
+fn test_a_failing_check_of_the_texts_gives_the_last_line_of_its_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut b = bench(30.0);
+    b.python = Some(shim(tmp.path(), "echo 'Traceback (most recent call last):' >&2\n\
+                                      echo 'lots of lines' >&2\necho 'ValueError: boom' >&2\nexit 1"));
+    let parts = [part!("open", [("test_a.py", &pass_script("{}"))])];
+    assert_eq!(check_tests_within(&b, &parts, &base(tmp.path()), 30.0, CHECK_TEXT_S),
+               vec!["The test files could not be checked: ValueError: boom.".to_string()]);
+}
+
+#[test]
+fn test_a_child_that_holds_the_pipes_costs_one_grace_not_two() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pidfile = tmp.path().join("holder.pid");
+    // the child starts its own session, so the group kill does not reach it, and it keeps the pipes open
+    let script = format!("import subprocess, sys, pathlib, time\n\
+                          p = subprocess.Popen(['sleep', '30'], start_new_session=True)\n\
+                          pathlib.Path({:?}).write_text(str(p.pid))\n\
+                          time.sleep(30)\n", pidfile.display().to_string());
+    let started = Instant::now();
+    let out = run(&bench(0.5), &[part!("open", [("test_a.py", script)])], &approach(tmp.path(), &[]), &json!({}));
+    let took = started.elapsed();
+    if let Some(pid) = fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse::<i32>().ok()) {
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(!out.passed);
+    assert!(took < Duration::from_secs(15), "took {took:?}: more than one grace");
 }

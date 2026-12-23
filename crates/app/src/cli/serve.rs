@@ -4,6 +4,7 @@ use super::{Console, Serve, open_with_agents};
 use crate::server::{self, App};
 use factory_core::{Error, Result};
 use factory_guard::Place;
+use factory_guard::Limits;
 use factory_guard::crash::RunLock;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     let lock = Arc::new(lock);
     let factory = open_with_agents(&args.runs, place, con)?;
     let paused = factory.pause_after_crash(last)?;
+    lock.started();
     let listener = TcpListener::bind((args.host.as_str(), args.port)).map_err(|e| {
         Error::other(format!("The factory could not open {address} ({e}). Another program may use port {}: close it, or choose \
                               another port with --port.", args.port))
@@ -38,10 +40,9 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     keep_beating(&lock);
     con.say(format!("The factory is on {address}"));
     con.say("Open this address in your browser. Ctrl+C here stops the factory.");
-    con.say(format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped \
-                     alone.", gb(limits.total), gb(limits.per_job)));
+    con.say(memory_line(limits));
     for id in paused {
-        con.say(format!("{id} waits for you: the factory was cut off while it ran. Press Start on its page to go on."));
+        con.say(waiting_line(&id));
     }
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");
@@ -60,7 +61,7 @@ fn allowed_hosts(args: &Serve) -> Result<Vec<String>> {
 }
 
 /// Tells the lock file once a minute that the factory still runs, for as long as the lock is held.
-fn keep_beating(lock: &Arc<RunLock>) {
+pub(super) fn keep_beating(lock: &Arc<RunLock>) {
     let lock = Arc::downgrade(lock);
     std::thread::spawn(move || {
         loop {
@@ -71,8 +72,19 @@ fn keep_beating(lock: &Arc<RunLock>) {
     });
 }
 
-fn gb(bytes: u64) -> f64 {
+pub(super) fn gb(bytes: u64) -> f64 {
     bytes as f64 / factory_guard::GB as f64
+}
+
+/// The memory line of a start: what all agents may use together, and what each may use.
+pub(super) fn memory_line(limits: Limits) -> String {
+    format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped alone.",
+            gb(limits.total), gb(limits.per_job))
+}
+
+/// What a person reads about an order that waits because the last factory did not end by itself.
+pub(super) fn waiting_line(id: &str) -> String {
+    format!("{id} waits for you. Its page says why; press Start there to go on.")
 }
 
 #[cfg(test)]
@@ -143,6 +155,83 @@ mod tests {
         let said = shell(&["serve", "--port", &port, "--runs", runs.to_str().unwrap()]);
         assert!(said.code == 1 && said.err.contains(&format!("Another program may use port {port}")), "{}", said.err);
         let order = f.store.get_order(&id).unwrap().unwrap();
+        assert!(order.status == OrderStatus::Paused && order.note.unwrap_or_default().starts_with(CUT_OFF));
+    }
+
+    /// A runs folder whose last factory was cut off while a live order ran in it. Returns the folder and the order's id.
+    fn cut_off_runs(dir: &std::path::Path) -> (std::path::PathBuf, String) {
+        use crate::factory::Factory;
+        use factory_core::presets::{order_form, settings_preset};
+        let runs = dir.join("runs");
+        let machine = factory_agents::machine::Machine::here();
+        let f = Factory::open(&runs, settings_preset("live"), machine, factory_guard::Guard::off()).unwrap();
+        let id = f.engine.place_order(&order_form(&serde_json::json!({"preset": "pilot"})).unwrap()).unwrap();
+        f.start_order(&id).unwrap();
+        drop(f);
+        let note = r#"{"pid": 1, "address": "x", "started_at": 1.0, "seen_at": 2.0, "clean": false}"#;
+        std::fs::write(runs.join("factory.lock"), note).unwrap();
+        (runs, id)
+    }
+
+    /// Puts garbage where the database was, and returns the database's own bytes to put back later.
+    fn break_database(runs: &std::path::Path) -> Vec<u8> {
+        let db = runs.join("factory.sqlite");
+        let good = std::fs::read(&db).unwrap();
+        for extra in ["factory.sqlite-wal", "factory.sqlite-shm"] {
+            let _ = std::fs::remove_file(runs.join(extra));
+        }
+        std::fs::write(&db, b"this is not a database").unwrap();
+        good
+    }
+
+    fn clean_of(runs: &std::path::Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(runs.join("factory.lock")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["clean"].clone()
+    }
+
+    #[test]
+    fn a_failed_start_forgets_no_crash() {
+        use crate::cli::testkit::factory;
+        use crate::factory::CUT_OFF;
+        use factory_core::contracts::OrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, id) = cut_off_runs(dir.path());
+        // a port of another program: a start that gets past the crash stops at the port, so no test server can hang
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port().to_string();
+        let good = break_database(&runs);
+
+        let said = shell(&["serve", "--port", &port, "--runs", runs.to_str().unwrap()]);
+        assert_eq!(said.code, 1);
+        assert!(!said.err.contains("Another program may use port"), "{}", said.err);
+        assert_eq!(clean_of(&runs), false);
+
+        std::fs::write(runs.join("factory.sqlite"), &good).unwrap();
+        let said = shell(&["serve", "--port", &port, "--runs", runs.to_str().unwrap()]);
+        assert!(said.err.contains(&format!("Another program may use port {port}")), "{}", said.err);
+        let order = factory(&runs).store.get_order(&id).unwrap().unwrap();
+        assert!(order.status == OrderStatus::Paused && order.note.unwrap_or_default().starts_with(CUT_OFF));
+    }
+
+    #[test]
+    fn a_failed_run_start_forgets_no_crash() {
+        use crate::cli::testkit::factory;
+        use crate::factory::CUT_OFF;
+        use factory_core::contracts::OrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, id) = cut_off_runs(dir.path());
+        let good = break_database(&runs);
+
+        let said = shell(&["run", &id, "--runs", runs.to_str().unwrap()]);
+        assert_eq!(said.code, 1);
+        assert_eq!(clean_of(&runs), false);
+
+        // the database is put right; the next run pauses the live order before it looks at the order it was asked for
+        std::fs::write(runs.join("factory.sqlite"), &good).unwrap();
+        let said = shell(&["run", "order-99", "--runs", runs.to_str().unwrap()]);
+        assert_eq!(said.code, 1);
+        assert!(said.err.contains("There is no order named order-99."), "{}", said.err);
+        let order = factory(&runs).store.get_order(&id).unwrap().unwrap();
         assert!(order.status == OrderStatus::Paused && order.note.unwrap_or_default().starts_with(CUT_OFF));
     }
 }

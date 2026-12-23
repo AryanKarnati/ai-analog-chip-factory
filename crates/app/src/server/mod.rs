@@ -19,11 +19,14 @@ use crate::loops::{LoopPool, SUPERVISE, Supervisor};
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
 use axum::http::StatusCode;
+use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, middleware};
 use factory_core::contracts::OrderRow;
+use factory_core::util::outlives_terminal;
 use factory_core::{Error, py};
 use serde_json::{Map, Value, json};
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
@@ -63,10 +66,11 @@ impl App {
         Ok(())
     }
 
-    /// Stops the supervisor and the loops, with the agents in flight.
+    /// Stops the supervisor and the loops, with the agents in flight. Nothing an agent started is left behind.
     pub fn stop(&self) {
         self.supervisor.stop(STOP_WITHIN);
         self.pool.stop(STOP_WITHIN);
+        self.factory.guard.stop_all();
     }
 
     pub fn router(self: &Arc<App>) -> Router {
@@ -76,6 +80,7 @@ impl App {
             .merge(tasks::routes())
             .merge(pages::routes())
             .fallback(|| async { Refusal::new(404, "There is nothing at this address.") })
+            .method_not_allowed_fallback(|| async { Refusal::new(405, "Method Not Allowed") })
             .layer(middleware::from_fn_with_state(self.clone(), gate::guard))
             .with_state(self.clone())
     }
@@ -98,6 +103,7 @@ impl App {
 /// Answers requests until the person stops the factory: Ctrl+C, a stop signal, or the terminal closes. The loops and the agents
 /// have stopped when it returns. A second Ctrl+C ends it at once.
 pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::Result<()> {
+    let stays = outlives_terminal();
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?;
     let served: std::io::Result<()> = runtime.block_on(async {
         listener.set_nonblocking(true)?;
@@ -107,11 +113,14 @@ pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::R
             let _ = stopped.wait_for(|stop| *stop).await;
         };
         let answer = axum::serve(listener, app.router()).with_graceful_shutdown(asked(stopped.clone()));
+        let guard = app.factory.guard.clone();
         tokio::spawn(async move {
-            stop_signal().await;
-            println!("Stopping: the agents at work are stopped, and everything that is finished is kept.");
+            stop_signal(stays).await;
+            // a closed terminal takes no text: `println!` would panic, and the factory would not stop
+            let _ = writeln!(std::io::stdout(), "Stopping: the agents at work are stopped, and everything that is finished is kept.");
             let _ = stop.send(true);
-            stop_signal().await;
+            stop_signal(stays).await;
+            guard.stop_all();
             std::process::exit(130);
         });
         tokio::select! {
@@ -124,9 +133,10 @@ pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::R
     Ok(served?)
 }
 
-/// Comes back when the factory is asked to stop.
-async fn stop_signal() {
-    let kinds = [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()];
+/// Comes back when the factory is asked to stop. A closed terminal asks for it too, unless the factory `stays`.
+async fn stop_signal(stays: bool) {
+    let closed = if stays { SignalKind::terminate() } else { SignalKind::hangup() };
+    let kinds = [SignalKind::interrupt(), SignalKind::terminate(), closed];
     let [Ok(mut a), Ok(mut b), Ok(mut c)] = kinds.map(signal) else {
         return std::future::pending().await;        // no signals here: the default ends the program
     };
@@ -190,13 +200,24 @@ where
     work(app, job).await.map(Json)
 }
 
+/// The media type of a Content-Type header, in lower case, without its parameters.
+fn media_type(value: &axum::http::HeaderValue) -> String {
+    value.to_str().unwrap_or("").split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+}
+
 /// The JSON object a request holds. An empty request counts as `{}` for `Body<true>`, and is refused for `Body<false>`.
 pub(crate) struct Body<const MAY_BE_EMPTY: bool>(pub Map<String, Value>);
 
 impl<S: Send + Sync, const MAY_BE_EMPTY: bool> FromRequest<S> for Body<MAY_BE_EMPTY> {
     type Rejection = Refusal;
     async fn from_request(request: Request, state: &S) -> Result<Self, Refusal> {
+        let not_json = request.headers().get(CONTENT_TYPE).is_some_and(|v| media_type(v) != "application/json");
         let bytes = Bytes::from_request(request, state).await.map_err(|e| Refusal::new(e.status().as_u16(), e.body_text()))?;
+        let has_body = !bytes.iter().all(u8::is_ascii_whitespace);
+        if has_body && not_json {
+            // a second fence against other websites: a form posted from elsewhere is never JSON
+            return Err(Refusal::new(415, "Send JSON (Content-Type: application/json)."));
+        }
         match py::loads(&String::from_utf8_lossy(&bytes)) {
             Ok(Value::Object(map)) => Ok(Body(map)),
             Ok(Value::Null) if MAY_BE_EMPTY => Ok(Body(Map::new())),

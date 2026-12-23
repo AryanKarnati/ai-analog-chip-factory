@@ -33,9 +33,23 @@ fn files_of(value: &Value) -> Vec<Value> {
     }
 }
 
+/// The fields of an order form that are text. A list or an object there is refused, whoever sends the form.
+const TEXT_FIELDS: [&str; 5] = ["name", "model", "decoding", "notes", "model_path"];
+
+/// Refuses a form whose text fields hold a list or an object.
+fn check_text_fields(form: &Value) -> Result<()> {
+    for field in TEXT_FIELDS {
+        if matches!(form.get(field), Some(Value::Array(_) | Value::Object(_))) {
+            return Err(Error::invalid(format!("{field} must be text.")));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     /// Creates an order from the form: every task, the first pages, then refresh. Returns the order id.
     pub fn place_order(&self, form: &Value) -> Result<String> {
+        check_text_fields(form)?;
         self.store.transaction(|| {
             let settings = self.settings();
             let n = self.store.next_order_number()?;
@@ -313,6 +327,7 @@ impl Engine {
     /// Every posted make and lab task is made stale, and one at work restarts, since each read the old order. Person
     /// and outside tasks are left alone: their needs move only when something really changed (DESIGN 5.5 D).
     pub fn change_order(&self, order_id: &str, form: &Value) -> Result<Vec<String>> {
+        check_text_fields(form)?;
         self.change(order_id, || {
             self.refresh(order_id)?;
             let order = self.order(order_id)?;

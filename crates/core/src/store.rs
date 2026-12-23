@@ -22,6 +22,15 @@ struct Inner {
     depth: Cell<u32>,
 }
 
+/// Where the database stands: equal stamps mean that nothing was written in between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// how many rows this program has written
+    pub own: u64,
+    /// changes when another program writes, such as `./run.sh sign` while the website runs
+    pub others: i64,
+}
+
 /// Holds the store's lock. The engine uses it as its own lock, so the two can never wait for each other.
 pub struct Guard<'a>(#[allow(dead_code)] ReentrantMutexGuard<'a, Inner>);
 
@@ -63,7 +72,14 @@ pub struct Find<'a> {
 }
 
 const PRAGMAS: &str = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; \
-    PRAGMA busy_timeout=5000; PRAGMA cache_size=-2000;";
+    PRAGMA cache_size=-2000;";
+
+/// While another program writes, this one asks again every few milliseconds, for 15 seconds or a little more. SQLite's own wait asks
+/// ten times a second, and can miss the short gaps between the writes of a busy factory for seconds.
+fn ask_again(tries: i32) -> bool {
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    tries < 5000
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS orders (
@@ -160,7 +176,8 @@ impl Store {
         Store::setup(Connection::open_in_memory()?)
     }
 
-    fn setup(conn: Connection) -> Result<Store> {
+    fn setup(mut conn: Connection) -> Result<Store> {
+        conn.busy_handler(Some(ask_again))?;
         // with WAL: a power cut can lose the last writes, never the file
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
@@ -170,6 +187,13 @@ impl Store {
     /// Take the lock for longer than one call. The same thread may take it again.
     pub fn lock(&self) -> Guard<'_> {
         Guard(self.inner.lock())
+    }
+
+    /// Cheap (a few microseconds), so that whoever waits for a change need not read everything again and again.
+    pub fn stamp(&self) -> Result<Stamp> {
+        let inner = self.inner.lock();
+        let others = inner.conn.prepare_cached("PRAGMA data_version")?.query_row([], |r| r.get(0))?;
+        Ok(Stamp { own: inner.conn.total_changes(), others })
     }
 
     /// Outermost call: BEGIN IMMEDIATE ... COMMIT (ROLLBACK on error or panic). A nested call is a SAVEPOINT, so a

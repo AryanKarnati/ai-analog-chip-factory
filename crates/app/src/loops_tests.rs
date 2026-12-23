@@ -272,6 +272,111 @@ fn test_stop_cancels_the_task_in_flight_before_joining() {
     assert!(pool.status().is_empty());
 }
 
+/// A task loop that is cancelled only when the call comes while its task runs, as `TaskLoop` is. `at_start` is called when a
+/// task starts.
+#[derive(Default)]
+struct LateTaskLoop {
+    entered: Signal,
+    going_on: Signal,
+    running: Lock<Option<Arc<Signal>>>,
+    ran: Lock<Vec<String>>,
+}
+impl Work for LateTaskLoop {
+    fn run(&self, order_id: &str, _: &str, _: &str) {
+        self.ran.lock().push(order_id.to_string());
+        self.entered.set();
+        self.going_on.wait(10.0);                    // the pool's first call comes in this gap
+        let cancel = Arc::new(Signal::new());
+        *self.running.lock() = Some(cancel.clone());
+        cancel.wait(30.0);
+    }
+    fn cancel_all(&self) {
+        if let Some(cancel) = &*self.running.lock() {
+            cancel.set();
+        }
+        self.going_on.set();
+    }
+}
+
+#[test]
+fn a_task_that_was_taken_just_before_the_stop_is_cancelled_too() {
+    let s = setup();
+    let oid = s.engine.place_order(&json!({"name": "Late order", "model": "tiny"})).unwrap();
+    s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+    let work = Arc::new(LateTaskLoop::default());
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), 1);
+    pool.start();
+    assert!(work.entered.wait(10.0), "the loop never picked up a task");
+    let t0 = Instant::now();
+    pool.stop(Duration::from_secs(20));
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+}
+
+/// A task loop that keeps its task until it is told to go on, and notes what the pool gave it.
+struct HoldingTaskLoop {
+    go_on: Arc<Signal>,
+    calls: Lock<Vec<(String, String)>>,
+}
+impl Work for HoldingTaskLoop {
+    fn run(&self, order_id: &str, _: &str, loop_id: &str) {
+        self.calls.lock().push((order_id.into(), loop_id.into()));
+        self.go_on.wait(30.0);
+    }
+    fn cancel_all(&self) {
+        self.go_on.set();
+    }
+}
+
+fn holding(s: &Setup, orders: usize, size: i64) -> (Vec<String>, Arc<HoldingTaskLoop>, Arc<LoopPool>) {
+    let ids: Vec<String> = (0..orders).map(|_| {
+        let oid = s.engine.place_order(&json!({"name": "Held order", "model": "tiny"})).unwrap();
+        s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+        oid
+    }).collect();
+    let work = Arc::new(HoldingTaskLoop { go_on: Arc::new(Signal::new()), calls: Lock::new(Vec::new()) });
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), size);
+    pool.start();
+    (ids, work, pool)
+}
+
+#[test]
+fn the_loops_take_tasks_from_every_running_order_in_turn() {
+    let s = setup();
+    let (ids, work, pool) = holding(&s, 2, 4);
+    assert!(wait_for(|| work.calls.lock().len() == 4, Duration::from_secs(20)));
+    let served: Vec<String> = work.calls.lock().iter().map(|c| c.0.clone()).collect();
+    pool.stop(Duration::from_secs(10));
+    for id in &ids {
+        assert_eq!(served.iter().filter(|o| *o == id).count(), 2, "{served:?}");
+    }
+}
+
+#[test]
+fn the_status_names_the_task_only_while_the_loop_works_on_it() {
+    let s = setup();
+    let (ids, work, pool) = holding(&s, 1, 1);
+    assert!(wait_for(|| work.calls.lock().len() == 1, Duration::from_secs(20)));
+    assert_eq!(pool.status()[0]["order"], json!(ids[0]));
+    assert!(pool.status()[0]["task"].is_string() && pool.status()[0]["since"].is_f64());
+    s.engine.set_order_status(&ids[0], OrderStatus::Paused, "").unwrap();
+    work.go_on.set();
+    assert!(wait_for(|| pool.status()[0]["task"].is_null(), Duration::from_secs(20)));
+    assert!(pool.status()[0]["order"].is_null() && pool.status()[0]["since"].is_null());
+    pool.stop(Duration::from_secs(10));
+}
+
+#[test]
+fn the_name_of_a_loop_that_still_works_is_not_given_to_a_new_one() {
+    let s = setup();
+    let (_, work, pool) = holding(&s, 1, 2);
+    assert!(wait_for(|| work.calls.lock().len() == 2, Duration::from_secs(20)));
+    pool.resize(1);                                  // loop-02 finishes its task first
+    pool.resize(2);
+    let names: Vec<Value> = pool.status().iter().map(|l| l["loop"].clone()).collect();
+    assert_eq!(names, [json!("loop-01"), json!("loop-03")]);
+    pool.stop(Duration::from_secs(10));
+}
+
 #[test]
 fn test_stop_works_when_the_task_loop_has_no_cancel_all() {
     let s = setup();
@@ -324,4 +429,65 @@ fn test_a_live_order_waits_while_a_job_waits_for_memory() {
     pool.stop(Duration::from_secs(10));
     drop(holder);
     assert!(live_ran, "the live order did not go on when the wait ended");
+}
+
+/// A running order that waits for the agent service until `seconds` from now.
+fn held_order(s: &Setup, seconds: f64) -> String {
+    let oid = s.engine.place_order(&json!({"name": "Held order", "model": "tiny"})).unwrap();
+    s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+    let task = s.engine.claim(&oid, "loop-99").unwrap().unwrap();
+    s.engine.hold(&oid, &task, "loop-99", "The agent is away.", Some(now() + seconds)).unwrap();
+    oid
+}
+
+#[test]
+fn loops_with_nothing_to_do_leave_the_database_alone_until_it_changes() {
+    let s = setup();
+    held_order(&s, 600.0);
+    let work = PostingTaskLoop::new(&s.engine, 0);
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), 4);
+    pool.start();
+    std::thread::sleep(Duration::from_millis(2500));
+    let looks = pool.state.lock().rr;
+    assert!((1..=8).contains(&looks), "4 loops looked {looks} times in 2.5 s");
+
+    // another program starts a second order
+    let second = s.engine.place_order(&json!({"name": "Second order", "model": "tiny"})).unwrap();
+    let other = Store::open(&s._dir.path().join("loops.sqlite")).unwrap();
+    let running = factory_core::store::OrderUpdate { status: Some(OrderStatus::Running), ..Default::default() };
+    other.update_order(&second, running).unwrap();
+    let taken = wait_for(|| work.called().iter().any(|c| c.0 == second), Duration::from_secs(10));
+    pool.stop(Duration::from_secs(10));
+    assert!(taken, "nobody took a task of the order that another program started");
+}
+
+#[test]
+fn the_loops_go_on_by_themselves_when_a_hold_ends() {
+    let s = setup();
+    let oid = held_order(&s, 600.0);
+    let work = PostingTaskLoop::new(&s.engine, 0);
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), work.clone(), 1);
+    pool.start();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(work.called().is_empty(), "a task was taken during the hold");
+    s.engine.clear_hold(&oid).unwrap();              // as when its time is over: nothing is written
+    let went_on = wait_for(|| !work.called().is_empty(), Duration::from_secs(10));
+    pool.stop(Duration::from_secs(10));
+    assert!(went_on, "the hold is over, and nobody went on");
+}
+
+#[test]
+fn a_pool_for_one_order_leaves_the_others_alone() {
+    let s = setup();
+    let ids: Vec<String> = (0..2).map(|_| {
+        let oid = s.engine.place_order(&json!({"name": "One of two", "model": "tiny"})).unwrap();
+        s.engine.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+        oid
+    }).collect();
+    let work = PostingTaskLoop::new(&s.engine, 0);
+    let pool = LoopPool::for_order(s.engine.clone(), Guard::off(), work.clone(), 2, &ids[1]);
+    pool.start();
+    assert!(wait_for(|| work.called().len() >= 6, Duration::from_secs(20)));
+    pool.stop(Duration::from_secs(10));
+    assert!(work.called().iter().all(|c| c.0 == ids[1]), "{:?}", work.called());
 }

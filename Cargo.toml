@@ -5,6 +5,8 @@ members = ["crates/core", "crates/guard", "crates/agents", "crates/engine", "cra
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+# rusqlite asks for this one. An older Rust then says so at once, instead of failing somewhere in the build.
+rust-version = "1.89"
 
 [workspace.dependencies]
 factory-core = { path = "crates/core" }

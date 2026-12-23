@@ -62,6 +62,17 @@ pub fn status(order: &str, f: &Factory, con: &mut Console) -> Result<bool> {
 }
 
 pub fn sign(args: &Sign, f: &Factory, con: &mut Console) -> Result<bool> {
+    sign_with(args, f, con, &|order, task, signer, note, seen, seen_decisions| {
+        f.engine.sign(order, task, signer, note, seen, seen_decisions)
+    })
+}
+
+/// The engine's `sign`: the order, the task, the signer and note, and what the person read (each need's version and the
+/// number of council decisions about it).
+type EngineSign<'a> = dyn Fn(&str, &str, &str, &str, Option<&IndexMap<String, i64>>, Option<&IndexMap<String, i64>>) -> Result<()> + 'a;
+
+/// `sign`, with the engine's call given by the caller (the tests record what it receives).
+fn sign_with(args: &Sign, f: &Factory, con: &mut Console, engine_sign: &EngineSign) -> Result<bool> {
     need_order(f, &args.order)?;
     if !f.engine.task_defs(&args.order)?.contains_key(&args.task) {
         con.complain(format!("There is no task named {} in order {}.", args.task, args.order));
@@ -76,7 +87,7 @@ pub fn sign(args: &Sign, f: &Factory, con: &mut Console) -> Result<bool> {
     }
     let versions: IndexMap<String, i64> = covers.iter().map(|c| (text(c, "task"), int(c, "version"))).collect();
     let decisions: IndexMap<String, i64> = covers.iter().map(|c| (text(c, "task"), int(c, "decisions"))).collect();
-    f.engine.sign(&args.order, &args.task, &args.name, &args.note, Some(&versions), Some(&decisions))?;
+    engine_sign(&args.order, &args.task, &args.name, &args.note, Some(&versions), Some(&decisions))?;
     con.say(format!("{} is signed by {}.", args.task, args.name));
     Ok(true)
 }
@@ -187,10 +198,25 @@ fn field_names(form: &Value) -> Vec<String> {
 /// A number, true or false and a list are read as JSON; anything else stays text. NaN and the infinities stay text too:
 /// read as JSON they would become null without a word.
 fn json_or_text(raw: &str) -> Value {
-    if matches!(raw.trim(), "NaN" | "Infinity" | "-Infinity") {
+    let word = raw.trim();
+    if matches!(word, "NaN" | "Infinity" | "-Infinity") {
         return json!(raw);
     }
-    py::loads(raw).unwrap_or_else(|_| json!(raw))
+    match py::loads(raw) {
+        Ok(Value::Null) if word == "null" => Value::Null,
+        // Python reads a number too large for a float as infinity, and that becomes null here: keep the text instead
+        Ok(value) if !has_null(&value) => value,
+        _ => json!(raw),
+    }
+}
+
+fn has_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.iter().any(has_null),
+        Value::Object(map) => map.values().any(has_null),
+        _ => false,
+    }
 }
 
 fn show_done(oid: &str, f: &Factory, con: &mut Console) -> Result<bool> {

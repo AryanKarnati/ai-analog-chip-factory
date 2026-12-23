@@ -74,3 +74,27 @@ fn test_allowed_hosts_are_added_to_this_computers_names() {
     assert_eq!(site.send("GET", "/api/health", &[("Host", "127.0.0.1:8765")], None).status, 200);
     assert_eq!(site.send("GET", "/api/health", &[("Host", "other.local:8765")], None).status, 403);
 }
+
+#[test]
+fn test_a_write_from_another_site_is_refused_for_every_write_method() {
+    let site = site();
+    let before = site.get("/api/settings").json()["pool_size"].clone();
+    for method in ["PUT", "PATCH", "DELETE"] {
+        let r = site.send(method, "/api/settings", &[("Origin", "http://evil.example")], Some(json!({"pool_size": 3})));
+        assert_eq!(r.status, 403, "{method}");
+        assert_eq!(r.detail(), CROSS_SITE);
+    }
+    assert_eq!(site.get("/api/settings").json()["pool_size"], before);
+}
+
+#[test]
+fn test_origin_must_be_exactly_this_host() {
+    let site = site();
+    let oid = site.order();
+    site.poke(&format!("/api/orders/{oid}/pause"));
+    for origin in ["http://testserver.evil.example", "http://evil.example/testserver", "testserver"] {
+        let r = site.send("POST", &format!("/api/orders/{oid}/start"), &[("Origin", origin)], None);
+        assert_eq!(r.status, 403, "{origin}");
+    }
+    assert_eq!(site.get(&format!("/api/orders/{oid}")).json()["status"], "paused");
+}

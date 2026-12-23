@@ -5,8 +5,7 @@ use crate::contracts::{Attempt, Event, OrderStatus, PAGES, Status, Step, TaskDef
 use indexmap::IndexMap;
 use serde_json::json;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -891,44 +890,7 @@ fn test_one_unreadable_value_does_not_hide_its_page_or_list() {
 
 // ───────────────────────── a database written by Python and by Rust ─────────────────────────
 
-/// Python's view of everything the factory keeps for one order, in the shape Rust serialises. A float that is not
-/// finite reads as null, and a lone half of a surrogate pair reads as the replacement character, as `py::loads` does.
-const PY_SNAPSHOT: &str = r#"
-import json, math, sys
-from dataclasses import asdict
-from pathlib import Path
-from factory.store import Store
-
-PAGES = ["orders", "tests", "library", "requests", "journal", "tools"]
-
-def fix(x):
-    if isinstance(x, float) and (math.isnan(x) or math.isinf(x)):
-        return None
-    if isinstance(x, str):
-        return x.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
-    if isinstance(x, dict):
-        return {fix(k): fix(v) for k, v in x.items()}
-    if isinstance(x, (list, tuple)):
-        return [fix(v) for v in x]
-    return x
-
-def snap(s, oid):
-    entries = {p: [e.to_dict(redact_hidden=False) for e in s.entries(oid, p, include_hidden=True, latest_only=False)]
-               for p in PAGES}
-    return fix({
-        "order": s.get_order(oid),
-        "orders": s.list_orders(),
-        "tasks": [t.to_dict() for t in s.order_tasks(oid)],
-        "states": [st.to_dict() for st in s.list_states(oid)],
-        "entries": entries,
-        "attempts": [asdict(a) for a in s.attempts(oid)],
-        "events": [asdict(e) for e in s.events(oid, 0, 1000)],
-        "council": s.council(oid),
-        "settings": s.get_settings(),
-    })
-"#;
-
-/// Rust's view of the same things, in the same shape.
+/// Rust's view of everything the factory keeps for one order, in the shape of the Python snapshot the recording holds.
 fn snapshot(store: &Store, oid: &str) -> Value {
     let mut entries = Map::new();
     for page in PAGES {
@@ -948,69 +910,98 @@ fn snapshot(store: &Store, oid: &str) -> Value {
     })
 }
 
-/// Runs a Python script with the store of this worktree. False (and a message) when python3 is not installed.
-fn run_python(script: &str, args: &[&Path], cwd: &Path) -> bool {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the repository root");
-    let output = Command::new("python3")
-        .arg("-c")
-        .arg(script)
-        .args(args)
-        .env("PYTHONPATH", &root)
-        .current_dir(cwd)
-        .output();
-    let Ok(output) = output else {
-        eprintln!("SKIPPED: python3 is not installed, so the test with the Python store did not run");
-        return false;
-    };
-    assert!(output.status.success(), "python3 failed:\n{}", String::from_utf8_lossy(&output.stderr));
-    true
+/// Columns that hold the clock (time.time() in Python, now() in Rust). Their values differ from run to run.
+const CLOCK_COLUMNS: [&str; 3] = ["created_at", "started_at", "ended_at"];
+
+/// The text of a JSON value with its clock key ("updated_at") replaced by the word clock, so that the two writers can be
+/// compared with the same text. Only the number after the key changes.
+fn mask_clock_keys(text: &str) -> String {
+    let key = "\"updated_at\"";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(key) {
+        let after = at + key.len();
+        out.push_str(&rest[..after]);
+        let tail = &rest[after..];
+        let value_at = tail.find(|c: char| !(c == ':' || c == ' ')).unwrap_or(tail.len());
+        out.push_str(&tail[..value_at]);
+        let value = &tail[value_at..];
+        let value_len = value.find(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c))).unwrap_or(value.len());
+        out.push_str("clock");
+        rest = &value[value_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
+/// Every table of a database as text, row by row: for each column its sqlite type and its value. A clock value (set, not
+/// NULL) reads as clock on both sides, and the same goes for the clock key inside a task's state.
+fn table_cells(path: &Path) -> BTreeMap<String, Vec<Vec<String>>> {
+    let conn = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let mut tables = BTreeMap::new();
+    for table in names {
+        let columns: Vec<String> = conn
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        let select: Vec<String> = columns.iter().map(|c| format!("typeof(\"{c}\"), \"{c}\"")).collect();
+        let mut stmt = conn.prepare(&format!("SELECT {} FROM \"{table}\" ORDER BY rowid", select.join(", "))).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            let mut cells = Vec::new();
+            for (i, column) in columns.iter().enumerate() {
+                let kind: String = row.get(2 * i).unwrap();
+                let value = match row.get_ref(2 * i + 1).unwrap() {
+                    rusqlite::types::ValueRef::Null => "NULL".to_string(),
+                    rusqlite::types::ValueRef::Integer(n) => n.to_string(),
+                    rusqlite::types::ValueRef::Real(x) => format!("{x:?}"),
+                    rusqlite::types::ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(),
+                    rusqlite::types::ValueRef::Blob(b) => format!("{b:?}"),
+                };
+                let value = if CLOCK_COLUMNS.contains(&column.as_str()) && value != "NULL" {
+                    "clock".to_string()
+                } else if column == "state" && kind == "text" {
+                    mask_clock_keys(&value)
+                } else {
+                    value
+                };
+                cells.push(format!("{kind}|{value}"));
+            }
+            out.push(cells);
+        }
+        tables.insert(table, out);
+    }
+    tables
+}
+
+#[test]
+fn test_mask_clock_keys_replaces_only_the_clock_number() {
+    assert_eq!(mask_clock_keys(r#"{"a": 1, "updated_at": 1700.5, "b": 2}"#), r#"{"a": 1, "updated_at": clock, "b": 2}"#);
+    assert_eq!(mask_clock_keys(r#"{"updated_at":null}"#), r#"{"updated_at":clock}"#);
+    assert_eq!(mask_clock_keys(r#"{"x": 3}"#), r#"{"x": 3}"#);
+}
+
+/// Recorded from the Python factory, commit df2a85f: a database made by Python's Store, and Python's snapshot of it.
 #[test]
 fn test_everything_written_by_python_reads_in_rust_as_python_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("factory.sqlite");
-    let expected = dir.path().join("expected.json");
-    let script = format!(
-        r#"{PY_SNAPSHOT}
-from factory.contracts import Attempt, Event, Status, Step, TaskDef, TaskState
-db, expected = Path(sys.argv[1]), Path(sys.argv[2])
-s = Store(db)
-nan = float("nan")
-s.create_order("py-1", "Made in Python ü", {{"spec": "ü", "n": 1.0, "bad": nan}}, {{"pool_size": 3, "big": 1e16}},
-               [TaskDef(id="a", name="Task a", stage="s", lane="l", flow=(0, 1), kind="make"),
-                TaskDef(id="b", name="Task b", stage="s", lane="l", flow=(0, 1), kind="make", needs=("a",))])
-s.add_order_task("py-1", TaskDef(id="lab-1", name="Lab", stage="s", lane="l", flow=(1, 2), kind="lab", dynamic=True))
-s.save_state(TaskState(order_id="py-1", task_id="a", status=Status.ACTIVE, step=Step.MAKE, tries=2, progress=nan,
-                       lease="loop-1", lease_expires=1000.0, inputs={{"x": 2}}, extra_uses=["lab-1"], note="ü note",
-                       spent_usd=0.25, spent_total_usd=1.5, errors=2, cap_usd=5.0))
-s.save_state(TaskState(order_id="py-1", task_id="b"))
-for key, value in [("tiny", 1e-05), ("huge", 1e+16), ("tenth", 0.1), ("whole_float", 3.0), ("whole", 7),
-                   ("text", "ü"), ("nested", {{"b": [1, 2.5, None], "a": {{"ü": True}}}}), ("nan", nan)]:
-    s.put_entry("py-1", "orders", "py/" + key, value, author="py", rung="model", unit="ü")
-s.put_entry("py-1", "orders", "py/both", 1, author="py")
-s.put_entry("py-1", "orders", "py/both", 1.0, author="py")
-s.put_entry("py-1", "tests", "t/secret", {{"canary": "Z1"}}, author="checker", hidden=True)
-s.put_entry("py-1", "tests", "t/open", {{"canary": "shown"}}, author="checker",
-           inputs=[{{"page": "orders", "key": "py/both", "version": 2}}])
-s._conn.execute(
-    "INSERT INTO entries (order_id, page, key, version, value, author, rung, unit, attempt_id, inputs, hidden, created_at)"
-    " VALUES ('py-1', 'orders', 'py/half', 1, ?, 'py', NULL, NULL, NULL, '[]', 0, 1.0)", ('"\\ud83d x"',))
-a1 = s.start_attempt(Attempt(order_id="py-1", task_id="a", try_n=1, approach=0, role="maker", workdir="/w/1"))
-s.finish_attempt(a1, "fail", 0.75, "ü summary")
-s.add_event(Event(order_id="py-1", kind="claim", message="ü step", task_id="a", loop="loop-1",
-                  data={{"nan": nan, "one": 1, "onef": 1.0}}, ts=12.5))
-s.add_council("py-1", "a", {{"choice": "more budget", "n": 1.0, "bad": nan}})
-s.put_settings({{"pool_size": 3, "ratio": 1.0, "bad": nan}})
-s.update_order("py-1", finished_at=123.5, note="ü")
-expected.write_text(json.dumps(snap(s, "py-1")), encoding="utf-8")
-s.close()
-"#
-    );
-    if !run_python(&script, &[&db, &expected], dir.path()) {
-        return;
-    }
-    let want: Value = serde_json::from_str(&std::fs::read_to_string(&expected).unwrap()).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/written_by_python.sqlite"), &db).unwrap();
+    let want: Value = serde_json::from_str(
+        &std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/store_from_python.json")).unwrap(),
+    )
+    .unwrap();
     let store = Store::open(&db).unwrap();
     let got = snapshot(&store, "py-1");
     assert_eq!(got, want);
@@ -1023,11 +1014,13 @@ s.close()
     assert_eq!(value_of(&got, "py/nan"), Value::Null);
 }
 
+/// Recorded from the Python factory, commit df2a85f: the same calls as this test makes, written by Python's Store into
+/// rust_rows_by_python.sqlite. Compared table by table, column by column, with the sqlite type of each value.
 #[test]
 fn test_everything_written_by_rust_reads_in_python_as_rust_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("factory.sqlite");
-    let expected = dir.path().join("expected.json");
+    let recorded = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/rust_rows_by_python.sqlite");
     let store = Store::open(&db).unwrap();
     store
         .create_order(
@@ -1083,21 +1076,62 @@ fn test_everything_written_by_rust_reads_in_python_as_rust_reads_it() {
     let finish = OrderUpdate { finished_at: Some(Some(123.5)), note: Some("ü".into()), ..Default::default() };
     store.update_order("rs-1", finish).unwrap();
 
-    std::fs::write(&expected, serde_json::to_string(&snapshot(&store, "rs-1")).unwrap()).unwrap();
     drop(store);
 
-    let script = format!(
-        r#"{PY_SNAPSHOT}
-db, expected = Path(sys.argv[1]), Path(sys.argv[2])
-want = json.loads(expected.read_text(encoding="utf-8"))
-got = snap(Store(db), "rs-1")
-a, b = json.dumps(got, sort_keys=True), json.dumps(want, sort_keys=True)
-if a != b:
-    at = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-    print("python reads:", a[max(0, at - 120):at + 120])
-    print("rust wrote:  ", b[max(0, at - 120):at + 120])
-    sys.exit(1)
-"#
-    );
-    run_python(&script, &[&db, &expected], dir.path());
+    let want = table_cells(&recorded);
+    let got = table_cells(&db);
+    assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "the tables");
+    for (table, rows) in &want {
+        let mine = &got[table];
+        assert_eq!(mine.len(), rows.len(), "the rows of {table}");
+        for (i, (row, cells)) in rows.iter().zip(mine).enumerate() {
+            // Python writes NaN as it is, which is not JSON. Rust writes 0.0.
+            let row: Vec<String> = row.iter().map(|cell| cell.replace(r#""progress": NaN"#, r#""progress": 0.0"#)).collect();
+            assert_eq!(*cells, row, "{table}, row {i}");
+        }
+    }
+}
+
+#[test]
+fn the_stamp_changes_with_every_write_here_and_in_another_program() {
+    let (dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let at_first = store.stamp().unwrap();
+    store.get_order("o1").unwrap();
+    assert_eq!(store.stamp().unwrap(), at_first, "reading is no change");
+
+    let note = |text: &str| OrderUpdate { note: Some(text.into()), ..Default::default() };
+    store.update_order("o1", note("mine")).unwrap();
+    let after_mine = store.stamp().unwrap();
+    assert!(after_mine.own != at_first.own && after_mine.others == at_first.others, "{at_first:?} {after_mine:?}");
+
+    let other = Store::open(&dir.path().join("sub").join("factory.sqlite")).unwrap();
+    other.update_order("o1", note("theirs")).unwrap();
+    let after_theirs = store.stamp().unwrap();
+    assert!(after_theirs.own == after_mine.own && after_theirs.others != after_mine.others, "{after_mine:?} {after_theirs:?}");
+    assert_eq!(store.stamp().unwrap(), after_theirs);
+}
+
+#[test]
+fn another_program_gets_its_turn_while_this_one_writes_without_a_pause() {
+    let (dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                store.transaction(|| -> crate::Result<()> {
+                    store.update_order("o1", OrderUpdate { note: Some("busy".into()), ..Default::default() })?;
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(())
+                }).unwrap();
+            }
+        });
+        let other = Store::open(&dir.path().join("sub").join("factory.sqlite"));
+        let wrote = other.and_then(|o| {
+            (0..5).try_for_each(|i| o.update_order("o1", OrderUpdate { note: Some(format!("theirs {i}")), ..Default::default() }))
+        });
+        done.store(true, Ordering::Relaxed);
+        wrote.unwrap();
+    });
 }

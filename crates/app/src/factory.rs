@@ -9,7 +9,7 @@ use factory_core::blueprint::Blueprint;
 use factory_core::contracts::{OrderStatus, Settings};
 use factory_core::store::{OrderUpdate, Store};
 use factory_core::tools::ToolRegistry;
-use factory_core::util::plain_path;
+use factory_core::util::{cannot_write, plain_path};
 use factory_engine::Engine;
 use factory_guard::crash::LastEnd;
 use factory_guard::{Guard, Limits, Place, queue};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 /// How the note begins of an order that was paused because the factory was cut off while it ran.
 pub const CUT_OFF: &str = "The factory was cut off";
+/// How such a note ends. `Factory::start_order` takes a note with this end away.
+const PRESS_START: &str = "Press Start to go on.";
 
 pub struct Factory {
     pub runs_dir: PathBuf,
@@ -33,7 +35,7 @@ impl Factory {
     /// Opens a runs folder; it is made when it is not there. `settings` None: the ones that are saved in it.
     pub fn open(runs_dir: &Path, settings: Option<Settings>, machine: Arc<Machine>, guard: Arc<Guard>) -> Result<Factory> {
         let runs_dir = plain_path(runs_dir);
-        std::fs::create_dir_all(&runs_dir)?;
+        std::fs::create_dir_all(&runs_dir).map_err(|e| cannot_write(&runs_dir, &e))?;
         let store = Arc::new(Store::open(&runs_dir.join("factory.sqlite"))?);
         let blueprint = Arc::new(Blueprint::load(None)?);
         let tools = Arc::new(ToolRegistry::new(&blueprint, None, &runs_dir));
@@ -59,7 +61,7 @@ impl Factory {
     /// Sets an order running. A note that only said why it had been paused goes away.
     pub fn start_order(&self, id: &str) -> Result<()> {
         self.engine.set_order_status(id, OrderStatus::Running, "")?;
-        if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.starts_with(CUT_OFF))) {
+        if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.ends_with(PRESS_START))) {
             self.store.update_order(id, OrderUpdate { note: Some(String::new()), ..OrderUpdate::default() })?;
         }
         Ok(())
@@ -78,12 +80,16 @@ impl Factory {
         });
     }
 
-    /// The last factory in this folder was cut off (a crash, a power cut): every live order that was running waits for a person
-    /// now, because it uses their plan and may have been the reason. Dry runs go on by themselves. Returns the paused orders.
+    /// When the last factory in this folder was cut off (a crash, a power cut), or left no note of how it ended (the Python
+    /// factory never did), every live order that was running waits for a person now: it uses their plan, and it may have been
+    /// the reason. Dry runs go on by themselves. Returns the paused orders.
     pub fn pause_after_crash(&self, last: LastEnd) -> Result<Vec<String>> {
-        let LastEnd::CutOff { last_seen } = last else { return Ok(Vec::new()) };
-        let note = format!("{CUT_OFF} around {} while this order ran, so it waits for you. Every finished task is kept. Press \
-                            Start to go on.", clock(last_seen));
+        let what = match last {
+            LastEnd::Clean => return Ok(Vec::new()),
+            LastEnd::CutOff { last_seen } => format!("{CUT_OFF} around {} while this order ran", clock(last_seen)),
+            LastEnd::NoNote => "This order was running when the factory before this one ended".to_string(),
+        };
+        let note = format!("{what}, so it waits for you. Every finished task is kept. {PRESS_START}");
         let mut paused = Vec::new();
         for id in self.engine.running_orders()? {
             if self.engine.order_settings(&id)?.live() {
@@ -143,6 +149,13 @@ mod tests {
 
         f.start_order(&live).unwrap();
         assert_eq!((status(&live).status, note(&live).as_str()), (OrderStatus::Running, ""));
+
+        // the Python factory left no note at all
+        assert_eq!(f.pause_after_crash(LastEnd::NoNote).unwrap(), [live.clone()]);
+        assert_eq!(note(&live), "This order was running when the factory before this one ended, so it waits for you. Every \
+                                 finished task is kept. Press Start to go on.");
+        f.start_order(&live).unwrap();
+        assert_eq!(note(&live), "");
     }
 
     #[test]

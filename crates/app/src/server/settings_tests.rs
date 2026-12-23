@@ -1,9 +1,10 @@
 //! The settings, health, the memory and the blueprint.
 
-use crate::server::testkit::{site, site_with};
+use crate::server::testkit::{quiet_site, site, site_with};
 use factory_agents::machine::Machine;
 use factory_core::py;
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const MEMORY_SAY: &str = "The memory limits must be 0 (worked out from this computer) or at least 0.5 GB.";
 
@@ -111,7 +112,7 @@ fn test_settings_are_read_the_way_python_reads_them() {
     assert_eq!((s.pool_size, s.approaches, s.cap_usd), (3, 2, 7.0));
     let r = site.put("/api/settings", json!({"approaches": "many"}));
     assert_eq!(r.status, 422);
-    assert!(r.detail().starts_with("The settings could not be read: "), "{}", r.detail());
+    assert_eq!(r.detail(), "approaches must be a whole number.");
     assert_eq!(site.put("/api/settings", json!({"max_tries": 0})).status, 422);
 }
 
@@ -165,4 +166,95 @@ fn test_a_body_that_is_not_an_object_is_422() {
     assert_eq!(site.send("PUT", "/api/settings", &[], None).status, 422);
     let r = site.post("/api/orders", json!([1]));
     assert_eq!((r.status, r.detail().as_str()), (422, "The request must hold one JSON object."));
+}
+
+#[test]
+fn test_a_setting_that_cannot_be_read_is_refused_and_nothing_changes() {
+    let site = site();
+    let cases = [
+        (json!({"autostart": null}), "autostart must be true or false."),
+        (json!({"autostart": 0}), "autostart must be true or false."),
+        (json!({"council": null}), "council must be a list of seats."),
+        (json!({"council": "abc"}), "A council member uses an agent type that is not known: None. The agent types are: dryrun, claude-code, command."),
+        (json!({"maker": {"type": "claude-code", "model": 5}}), "maker.model must be text or nothing."),
+        (json!({"checker": {"type": "dryrun", "family": 3}}), "checker.family must be text."),
+        (json!({"maker": {"type": "dryrun", "effort": 4}}), "maker.effort must be text or nothing."),
+        (json!({"council": [{"type": "dryrun", "family": "x", "command": "ls"}]}), "council.command must be a list of text or nothing."),
+        (json!({"lease_ttl_s": "soon"}), "lease_ttl_s must be a number."),
+        (json!({"lease_ttl_s": true}), "lease_ttl_s must be a number."),
+        (json!({"heartbeat_s": null}), "heartbeat_s must be a number."),
+        (json!({"dryrun_seed": "x"}), "dryrun_seed must be a whole number."),
+        (json!({"dryrun_seed": true}), "dryrun_seed must be a whole number."),
+        (json!({"sandbox_domains": "example.com"}), "sandbox_domains must be a list of text."),
+        (json!({"sandbox_domains": [1]}), "sandbox_domains must be a list of text."),
+    ];
+    for (body, sentence) in cases {
+        let r = site.put("/api/settings", body.clone());
+        assert_eq!((r.status, r.detail().as_str()), (422, sentence), "{body}");
+    }
+    let s = site.eng().settings();
+    assert_eq!((s.autostart, s.council.len(), s.maker.kind.as_str(), s.lease_ttl_s), (true, 3, "dryrun", 900.0));
+    assert_eq!((s.dryrun_seed, s.sandbox_domains.len()), (2026, 0));
+}
+
+#[test]
+fn test_a_refused_body_changes_none_of_its_settings() {
+    let site = site();
+    let r = site.put("/api/settings", json!({"pool_size": 4, "autostart": null}));
+    assert_eq!((r.status, r.detail().as_str()), (422, "autostart must be true or false."));
+    assert_eq!(site.eng().settings().pool_size, 10);
+}
+
+#[test]
+fn test_numbers_given_as_text_that_python_reads_stay_allowed() {
+    let site = site();
+    let body = json!({"lease_ttl_s": "1200", "heartbeat_s": " 5 ", "dryrun_seed": "7", "autostart": false,
+                      "sandbox_domains": ["a.example"]});
+    let r = site.put("/api/settings", body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let s = site.eng().settings();
+    assert_eq!((s.lease_ttl_s, s.heartbeat_s, s.dryrun_seed, s.autostart), (1200.0, 5.0, 7, false));
+    assert_eq!(s.sandbox_domains, vec!["a.example".to_string()]);
+}
+
+#[test]
+fn test_a_body_that_is_not_json_is_415() {
+    let site = site();
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let r = site.send("PUT", "/api/settings", &form, Some(json!({"pool_size": 3})));
+    assert_eq!((r.status, r.detail().as_str()), (415, "Send JSON (Content-Type: application/json)."));
+    assert_eq!(site.eng().settings().pool_size, 10);
+    // a request without a body needs no type
+    assert_eq!(site.send("PUT", "/api/settings", &[("content-type", "text/plain")], None).status, 422);
+    let json_type = [("content-type", "application/json; charset=utf-8")];
+    assert_eq!(site.send("PUT", "/api/settings", &json_type, Some(json!({"pool_size": 3}))).status, 200);
+}
+
+#[test]
+fn test_a_put_changes_the_memory_limit_and_the_loops() {
+    let site = quiet_site(None, Machine::here(), &[]);
+    site.app.pool.start();
+    assert_eq!(site.app.pool.status().len(), 10);
+    let r = site.put("/api/settings", json!({"pool_size": 3, "memory_limit_gb": 4}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(site.app.pool.status().len(), 3, "the loops follow the new number");
+    assert_eq!(site.app.factory.guard.limits().total, 4 * factory_guard::GB);
+    site.app.pool.stop(Duration::from_secs(5));
+}
+
+#[test]
+fn test_stopping_the_factory_stops_the_supervisor() {
+    let site = quiet_site(None, Machine::here(), &[]);
+    site.app.supervisor.start();
+    assert!(site.app.supervisor.running());
+    site.app.stop();
+    assert!(!site.app.supervisor.running());
+}
+
+#[test]
+fn test_every_setting_says_how_it_is_read() {
+    let all = factory_core::contracts::Settings::default().to_value();
+    for key in all.as_object().unwrap().keys() {
+        assert!(super::KINDS.iter().any(|(name, _)| name == key), "{key} is missing in KINDS: a bad value would become its default");
+    }
 }

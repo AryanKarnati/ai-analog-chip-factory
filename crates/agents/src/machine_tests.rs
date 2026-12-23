@@ -81,6 +81,13 @@ fn quote(arg: &str) -> String {
 }
 
 #[test]
+fn the_folders_of_windows_are_not_searched() {
+    let path = "/home/u/bin:/mnt/c/Windows/system32:/usr/bin:/mnt/c/Program Files/x::/mnt/d:/mnt/data/bin:/mnt/wsl/bin:/mnt/";
+    assert_eq!(without_windows(path), "/home/u/bin:/usr/bin::/mnt/data/bin:/mnt/wsl/bin:/mnt/");
+    assert_eq!(without_windows(""), "");
+}
+
+#[test]
 fn test_search_path_puts_the_lab_and_tools_first_when_they_exist() {
     let (_dir, base) = tmp();
     let m = make(&base, &base, &[("PATH", "/usr/bin:/bin")]);

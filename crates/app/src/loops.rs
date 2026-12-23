@@ -2,8 +2,9 @@
 //! leases on open orders. Each loop is a thread; the work itself is `TaskLoop::run`.
 
 use crate::taskloop::TaskLoop;
-use factory_core::Result;
-use factory_core::util::{Signal, now};
+use factory_core::{Error, Result};
+use factory_core::store::Stamp;
+use factory_core::util::{Signal, note, now};
 use factory_engine::Engine;
 use factory_guard::Guard;
 use parking_lot::Mutex;
@@ -17,8 +18,13 @@ use std::time::{Duration, Instant};
 
 /// A loop with nothing to do looks again this often.
 pub const IDLE: Duration = Duration::from_millis(200);
+/// While nothing is written to the database, a pool that found nothing to do looks again this often. Some things come with time
+/// alone, such as the end of a hold.
+const LOOK_ANYWAY: Duration = Duration::from_secs(1);
 /// How often the supervisor refreshes every open order.
 pub const SUPERVISE: Duration = Duration::from_secs(1);
+/// While the pool stops, the agents in flight are cancelled again this often.
+const CANCEL_AGAIN: Duration = Duration::from_millis(100);
 /// A loop error is printed at most once this often for the same text.
 const REPORT_GAP: Duration = Duration::from_secs(60);
 
@@ -42,6 +48,8 @@ pub struct LoopPool {
     engine: Arc<Engine>,
     guard: Arc<Guard>,
     work: Arc<dyn Work>,
+    /// the one order to work on (`./run.sh run`); None: every running order
+    only: Option<String>,
     state: Mutex<PoolState>,
 }
 
@@ -53,8 +61,18 @@ struct PoolState {
     retiring: BTreeMap<String, Rec>,
     /// round-robin cursor over the running orders
     rr: usize,
+    /// the last look at every running order that found nothing to do
+    quiet: Option<Quiet>,
     /// when a loop error text was last printed
     reported: HashMap<String, Instant>,
+}
+
+/// How things stood when no running order had a task to take.
+struct Quiet {
+    stamp: Stamp,
+    /// whether a job waited for memory: live orders were passed over then
+    waiting: bool,
+    at: Instant,
 }
 
 /// One loop thread, as the pool sees it.
@@ -89,16 +107,27 @@ impl Drop for Ended {
 }
 
 impl LoopPool {
+    /// A pool that works on every running order.
     pub fn new(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64) -> Arc<LoopPool> {
+        LoopPool::made(engine, guard, work, size, None)
+    }
+
+    /// A pool that works on one order only, whatever else is running.
+    pub fn for_order(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64, order: &str) -> Arc<LoopPool> {
+        LoopPool::made(engine, guard, work, size, Some(order.into()))
+    }
+
+    fn made(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64, only: Option<String>) -> Arc<LoopPool> {
         let state = PoolState {
             size: size.max(0) as usize,
             running: false,
             loops: BTreeMap::new(),
             retiring: BTreeMap::new(),
             rr: 0,
+            quiet: None,
             reported: HashMap::new(),
         };
-        Arc::new(LoopPool { engine, guard, work, state: Mutex::new(state) })
+        Arc::new(LoopPool { engine, guard, work, only, state: Mutex::new(state) })
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -113,9 +142,6 @@ impl LoopPool {
 
     /// Cancels the agents in flight, asks every loop to stop, then waits up to `timeout` in total.
     pub fn stop(&self, timeout: Duration) {
-        if catch_unwind(AssertUnwindSafe(|| self.work.cancel_all())).is_err() {
-            eprintln!("could not cancel the agents in flight");
-        }
         let everyone: Vec<Rec> = {
             let mut st = self.state.lock();
             st.running = false;
@@ -126,16 +152,30 @@ impl LoopPool {
         for rec in &everyone {
             rec.stop.set();
         }
+        self.cancel_agents();
         let deadline = Instant::now() + timeout;
         for mut rec in everyone {
             let Some(handle) = rec.thread.take() else { continue };
             if handle.thread().id() == std::thread::current().id() {
                 continue;
             }
-            let left = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
-            if rec.ended.wait(left) {
-                let _ = handle.join();
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if rec.ended.wait(left.min(CANCEL_AGAIN).as_secs_f64()) {
+                    let _ = handle.join();
+                    break;
+                }
+                if left.is_zero() {
+                    break;
+                }
+                self.cancel_agents();            // it may have taken a task just after the call before
             }
+        }
+    }
+
+    fn cancel_agents(&self) {
+        if catch_unwind(AssertUnwindSafe(|| self.work.cancel_all())).is_err() {
+            note("could not cancel the agents in flight");
         }
     }
 
@@ -197,7 +237,7 @@ impl LoopPool {
                 true
             }
             Err(e) => {
-                eprintln!("{id} could not start: {e}");
+                note(format!("{id} could not start: {e}"));
                 false
             }
         }
@@ -205,7 +245,10 @@ impl LoopPool {
 
     fn run_loop(&self, id: &str, stop: &Signal, doing: &Mutex<Option<Doing>>) {
         while !stop.is_set() {
-            let (order, task) = match self.pick(id) {
+            // a panic must not end the loop: nothing would start it again
+            let picked = catch_unwind(AssertUnwindSafe(|| self.pick(id)))
+                .unwrap_or_else(|panic| Err(Error::other(panic_text(panic.as_ref()))));
+            let (order, task) = match picked {
                 Ok(Some(picked)) => picked,
                 Ok(None) => {
                     stop.wait(IDLE.as_secs_f64());
@@ -224,20 +267,30 @@ impl LoopPool {
     }
 
     /// The next ready task, from the running orders in turn. A live order waits while a job waits for memory, so the
-    /// other orders are tried instead.
+    /// other orders are tried instead. When there was nothing to do and nothing has been written since, nobody looks: an order
+    /// can wait for days, and a look reads all of its tasks.
     fn pick(&self, loop_id: &str) -> Result<Option<(String, String)>> {
-        let orders = self.engine.running_orders()?;
+        let stamp = self.engine.store.stamp()?;      // before the look, so that a change during it counts
+        let waiting = self.guard.waiting() > 0;
+        let quiet = |q: &Quiet| q.stamp == stamp && q.waiting == waiting && q.at.elapsed() < LOOK_ANYWAY;
+        if self.state.lock().quiet.as_ref().is_some_and(quiet) {
+            return Ok(None);
+        }
+        let mut orders = self.engine.running_orders()?;
+        orders.retain(|id| self.only.as_ref().is_none_or(|only| id == only));
         if orders.is_empty() {
             return Ok(None);
         }
         let start = self.next_cursor(orders.len());
-        let waiting = self.guard.waiting() > 0;
         for order in orders.iter().cycle().skip(start).take(orders.len()) {
             if waiting && self.engine.order_settings(order)?.live() {
                 continue;
             }
-            return Ok(self.engine.claim(order, loop_id)?.map(|task| (order.clone(), task)));
+            if let Some(task) = self.engine.claim(order, loop_id)? {
+                return Ok(Some((order.clone(), task)));
+            }
         }
+        self.state.lock().quiet = Some(Quiet { stamp, waiting, at: Instant::now() });
         Ok(None)
     }
 
@@ -269,7 +322,7 @@ impl LoopPool {
             }
             st.reported.insert(text.to_string(), at);
         }
-        eprintln!("{text}");
+        note(text);
     }
 }
 
@@ -325,13 +378,16 @@ impl Supervisor {
         let spawned = std::thread::Builder::new().name("supervisor".into()).spawn(move || {
             let _ended = Ended(t_ended);
             while !t_stop.is_set() {
-                refresh_open(&engine);
+                // a panic must not end the supervisor: leases would never expire again
+                if let Err(panic) = catch_unwind(AssertUnwindSafe(|| refresh_open(&engine))) {
+                    note(format!("the supervisor hit an error and goes on: {}", panic_text(panic.as_ref())));
+                }
                 t_stop.wait(interval.as_secs_f64());
             }
         });
         match spawned {
             Ok(thread) => *running = Some(Running { stop, ended, thread }),
-            Err(e) => eprintln!("the supervisor could not start: {e}"),
+            Err(e) => note(format!("the supervisor could not start: {e}")),
         }
     }
 
@@ -341,6 +397,11 @@ impl Supervisor {
         if running.thread.thread().id() != std::thread::current().id() && running.ended.wait(timeout.as_secs_f64()) {
             let _ = running.thread.join();
         }
+    }
+
+    /// Whether the supervisor's thread is running (for the server's tests).
+    pub fn running(&self) -> bool {
+        self.running.lock().as_ref().is_some_and(Running::alive)
     }
 
     pub fn tick(&self) {
@@ -357,11 +418,11 @@ impl Running {
 fn refresh_open(engine: &Engine) {
     let ids = match engine.open_orders() {
         Ok(ids) => ids,
-        Err(e) => return eprintln!("could not list the open orders: {e}"),
+        Err(e) => return note(format!("could not list the open orders: {e}")),
     };
     for oid in ids {
         if let Err(e) = engine.refresh(&oid) {
-            eprintln!("refresh failed for {oid}: {e}");
+            note(format!("refresh failed for {oid}: {e}"));
         }
     }
 }

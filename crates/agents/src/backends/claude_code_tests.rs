@@ -1017,13 +1017,29 @@ fn test_run_escaped_child_holding_stdout_does_not_hold_up_the_call() {
     assert!(elapsed < Duration::from_secs(11), "{elapsed:?}");
 }
 
+type Lines = Arc<parking_lot::Mutex<Vec<String>>>;
+
+fn says_it_waits(seen: &Lines) -> bool {
+    seen.lock().iter().any(|t| t.contains("waits for free memory"))
+}
+
+/// Until the wait for memory was said (it is said after three seconds), at most 30 seconds.
+fn until_it_says_so(seen: &Lines) {
+    let t0 = Instant::now();
+    while !says_it_waits(seen) && t0.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn test_run_waits_for_memory_before_the_time_limit_starts() {
     let rig = stub_rig(RESULT_LINE, None);
     let guard = guard_with(600 << 20, 512 << 20);
     let hog = guard.start(Kind::Agent, "hog", None, None).expect("the hog starts");
+    let seen: Lines = Arc::default();
+    let told = seen.clone();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
+        until_it_says_so(&told);
         drop(hog);
     });
     let backend = ClaudeCodeBackend::new(
@@ -1032,13 +1048,12 @@ fn test_run_waits_for_memory_before_the_time_limit_starts() {
         guard,
         rig.machine.clone(),
     );
-    let seen = parking_lot::Mutex::new(Vec::new());
     let listen = |text: &str| seen.lock().push(text.to_string());
     let res = backend.run(&cc_call(&rig.folder("wait"), "maker", 1.0, true, None, None), Some(&listen));
     release.join().expect("release");
     assert!(res.ok, "the time limit started after the wait: {:?}", res.error);
     assert!(res.duration_s < 1.0, "the wait is not in the duration: {}", res.duration_s);
-    assert!(seen.lock().iter().any(|t| t.contains("waits for free memory")));
+    assert!(says_it_waits(&seen));
 }
 
 #[test]
@@ -1083,17 +1098,17 @@ fn test_run_council_seat_is_held_back_only_by_seats() {
         guard,
         rig.machine.clone(),
     );
-    let seen = parking_lot::Mutex::new(Vec::new());
+    let seen: Lines = Arc::default();
     let listen = |text: &str| seen.lock().push(text.to_string());
     let council = cc_call(&rig.folder("seat-council"), "council", 30.0, false, None, None);
     assert!(backend.run(&council, Some(&listen)).ok);
-    assert!(!seen.lock().iter().any(|t| t.contains("waits for free memory")), "a seat waits for no seat");
+    assert!(!says_it_waits(&seen), "a seat waits for no seat");
 
     let cancel = Arc::new(Signal::new());
     let setter = {
-        let cancel = cancel.clone();
+        let (cancel, told) = (cancel.clone(), seen.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
+            until_it_says_so(&told);
             cancel.set();
         })
     };
@@ -1102,7 +1117,7 @@ fn test_run_council_seat_is_held_back_only_by_seats() {
     let res = backend.run(&maker_call, Some(&listen));
     setter.join().expect("setter");
     assert_eq!(res.error.as_deref(), Some("cancelled: the lease was lost"));
-    assert!(seen.lock().iter().any(|t| t.contains("waits for free memory")), "an agent waits");
+    assert!(says_it_waits(&seen), "an agent waits");
     drop(seat);
 }
 

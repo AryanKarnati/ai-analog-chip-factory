@@ -405,27 +405,64 @@ fn test_transcript_tail_matches_reading_everything() {
         std::fs::write(&path, &bytes).unwrap();
         for block in [1u64, 2, 3, 5, 8, 17, 64, 4096] {
             for tail in [1usize, 3, 50] {
-                let got = jsonl_text(Backward::with(&path, block, 1 << 40).unwrap(), tail).unwrap();
+                let got = jsonl_text(&mut Backward::with(&path, block, 1 << 40).unwrap(), tail).unwrap();
                 assert_eq!(got, reference_jsonl(&bytes, tail), "case {case}, block {block}, tail {tail}");
-                let got = plain_text(Backward::with(&path, block, 1 << 40).unwrap(), tail).unwrap();
+                let got = plain_text(&mut Backward::with(&path, block, 1 << 40).unwrap(), tail).unwrap();
                 assert_eq!(got, reference_plain(&bytes, tail), "plain: case {case}, block {block}, tail {tail}");
             }
         }
     }
 }
 
+fn long_file(dir: &std::path::Path, name: &str, content: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
 #[test]
-fn test_a_line_longer_than_five_megabytes_keeps_its_first_bytes() {
+fn test_a_json_line_up_to_16mb_is_parsed_whole() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("transcript.txt");
-    let long = "a".repeat(6 << 20);
-    std::fs::write(&path, format!("{long}\nshort\n")).unwrap();
-    let text = plain_text(Backward::open(&path).unwrap(), 2).unwrap();
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2);
-    assert_eq!(lines[0].len(), 5 << 20);
-    assert!(lines[0].bytes().all(|b| b == b'a'));
-    assert_eq!(lines[1], "short");
+    let text = "c".repeat(10 << 20);
+    let line = json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}).to_string();
+    let path = long_file(dir.path(), "transcript.jsonl", format!("{line}\n").as_bytes());
+    let got = jsonl_text(&mut Backward::open(&path).unwrap(), 1).unwrap();
+    assert_eq!(got, format!("{text}\n"));
+}
+
+#[test]
+fn test_a_longer_json_line_is_shown_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (prefix, suffix) = (r#"{"type":"assistant","text":""#, r#""}"#);
+    let raw = format!("{prefix}{}{suffix}", "d".repeat((17 << 20) - prefix.len() - suffix.len()));
+    assert_eq!(raw.len(), 17 << 20);
+    let path = long_file(dir.path(), "transcript.jsonl", format!("{raw}\n").as_bytes());
+    let got = jsonl_text(&mut Backward::open(&path).unwrap(), 1).unwrap();
+    let shown: String = raw.chars().take(2000).collect();
+    assert_eq!(got, format!("{shown} … (a line of 17 MB)\n"));
+}
+
+#[test]
+fn test_a_text_line_over_1mb_is_cut_and_a_shorter_one_is_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = "b".repeat(2 << 20);
+    let path = long_file(dir.path(), "transcript.txt", format!("{long}\nshort\n").as_bytes());
+    let got = plain_text(&mut Backward::open(&path).unwrap(), 2).unwrap();
+    assert_eq!(got, format!("{} … (a line of 2 MB)\nshort\n", "b".repeat(2000)));
+
+    let exact = "c".repeat(1 << 20);
+    let path = long_file(dir.path(), "exact.txt", format!("{exact}\n").as_bytes());
+    assert_eq!(plain_text(&mut Backward::open(&path).unwrap(), 1).unwrap(), format!("{exact}\n"));
+}
+
+#[test]
+fn test_the_reader_keeps_at_most_16mb_of_a_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = long_file(dir.path(), "transcript.txt", format!("{}\n", "e".repeat(40 << 20)).as_bytes());
+    let line = Backward::open(&path).unwrap().next().unwrap().unwrap();
+    assert_eq!(line.len, 40 << 20);
+    assert_eq!(line.head.len(), 16 << 20);
+    assert!(line.head.iter().all(|&b| b == b'e'));
 }
 
 #[test]
@@ -435,7 +472,7 @@ fn test_reading_stops_at_the_read_limit() {
     std::fs::write(&path, "x\n".repeat(1000)).unwrap();
     let lines: Vec<_> = Backward::with(&path, 16, 100).unwrap().collect::<std::io::Result<Vec<_>>>().unwrap();
     assert!(lines.len() >= 40 && lines.len() < 1000, "{}", lines.len());
-    assert!(lines.iter().all(|l| l == b"x"));
+    assert!(lines.iter().all(|l| l.head == b"x"));
 }
 
 #[test]
@@ -443,7 +480,23 @@ fn test_the_last_lines_are_taken_from_the_end() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("transcript.txt");
     std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
-    assert_eq!(plain_text(Backward::open(&path).unwrap(), 2).unwrap(), "second\nthird\n");
+    assert_eq!(plain_text(&mut Backward::open(&path).unwrap(), 2).unwrap(), "second\nthird\n");
+}
+
+#[test]
+fn test_reading_past_the_limit_says_older_lines_are_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = long_file(dir.path(), "transcript.txt", "x\n".repeat(1000).as_bytes());
+    let got = plain_text(&mut Backward::with(&path, 16, 100).unwrap(), 500).unwrap();
+    let lines: Vec<&str> = got.lines().collect();
+    assert_eq!(lines[0], "(older lines are left out)");
+    assert!(lines.len() > 20 && lines.len() < 500, "{}", lines.len());
+    assert!(lines[1..].iter().all(|l| *l == "x"));
+
+    let enough = plain_text(&mut Backward::with(&path, 16, 100).unwrap(), 5).unwrap();
+    assert_eq!(enough, "x\nx\nx\nx\nx\n");
+    let whole = plain_text(&mut Backward::with(&path, 16, 1 << 40).unwrap(), 2000).unwrap();
+    assert_eq!(whole.lines().count(), 1000);
 }
 
 #[test]

@@ -1,10 +1,11 @@
 """Tests for assets/made.py (DESIGN.md §5.5 Y): how a test runs what a maker made. Everything really runs. The tests
-marked needs_sandbox check what the maker's code can reach; the others hold with and without the sandbox.
+marked needs_jail check what the maker's code can reach; the others hold with and without the sandbox.
 
 The factory runs the tests in Rust (crates/agents/src/testrun.rs). These tests run one test file the same way, with
-run_tests below, so that they test assets/made.py as the factory puts it beside a test. The sandbox prefixes still come
-from factory/machine.py, which is ported separately (see the report of the port)."""
+run_tests below, so that they test assets/made.py as the factory puts it beside a test. The sandbox prefixes come
+from crates/agents/src/machine.rs."""
 import dataclasses
+import importlib.util
 import json
 import os
 import shutil
@@ -19,10 +20,15 @@ import pytest
 ASSETS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ASSETS))
 import made  # noqa: E402  (assets/made.py: it runs beside every test, and imports nothing of the factory)
-from factory import contracts, machine  # noqa: E402
 
-needs_sandbox = pytest.mark.skipif(not machine.sandbox_available(), reason="bubblewrap does not start here")
-SANDBOX = [pytest.param(False, id="free"), pytest.param(True, id="jailed", marks=needs_sandbox)]
+# The values the factory gives the tests (the same as in factory/contracts.py, which these tests do not import).
+CANARY = "FACTORY-CANARY-"
+RUNGS = ("ref", "guess", "model", "spice", "layout")
+PAGES = ("orders", "tests", "library", "requests", "journal", "tools")
+# The jail (bubblewrap) is built by the Rust port and tested there (crates/agents/src/testrun_tests.rs), so the
+# jailed variants of these tests are not run here.
+needs_jail = pytest.mark.skip(reason="the jail is tested in Rust: crates/agents/src/testrun_tests.rs")
+SANDBOX = [pytest.param(False, id="free"), pytest.param(True, id="jailed", marks=needs_jail)]
 SEALED = {"seal-tests-items.json": json.dumps(["A sealed prompt that no maker may read."])}
 START = """import json, os
 import made
@@ -93,7 +99,7 @@ def _last_json_object(stdout: str) -> dict:
 
 
 def _fault(code, said, stderr: str) -> str | None:
-    """What the test itself did wrong (the rules of factory/testrun.py, which the factory keeps for the Rust port)."""
+    """What the test itself did wrong (the rules of crates/agents/src/testrun.rs)."""
     if code == made.FAULT_EXIT:
         marked = [line for line in stderr.splitlines() if line.startswith(made.FAULT_MARK)]
         return marked[-1][len(made.FAULT_MARK):] if marked else "It broke a rule of made.py."
@@ -109,7 +115,7 @@ LAST_LINE = '{"pass": true or false, "metrics": {...}, "case": "what broke"}'
 
 def _gives_away(text: str, files: dict) -> bool:
     lines = {line.strip() for body in files.values() for line in body.splitlines()}
-    return contracts.CANARY in text or any(len(line) >= HIDDEN_LINE_MIN and line in text for line in lines)
+    return CANARY in text or any(len(line) >= HIDDEN_LINE_MIN and line in text for line in lines)
 
 
 def run_tests(parts, approach, answer, timeout_s, *, hidden_root=None, sealed=None, jail=None, python=None):
@@ -152,8 +158,6 @@ def run_tests(parts, approach, answer, timeout_s, *, hidden_root=None, sealed=No
         env.update(FACTORY_RESULT=str(root / "result.json"), PYTHONDONTWRITEBYTECODE="1")
         if hidden:
             env["FACTORY_SEALED"] = str(root / "sealed")
-        if jailed:
-            env["FACTORY_JAIL"] = json.dumps(machine.inner_jail(root, [*WORK, "result.json", "made.py"]))
         prefix = jail(root, work) if jailed else []
         code, out, err, timed_out = _capture([*prefix, python, "made.py", name], root, env, timeout_s)
         for text_folder in {str(root), str(root.resolve())}:
@@ -201,9 +205,7 @@ def judge(tmp_path: Path, test: str, outputs: dict[str, str], *, jailed: bool = 
         (approach / "outputs" / name).symlink_to(target)
     how = {}
     if jailed:
-        needs = machine.test_needs()
-        how = {"python": machine.lab_python(),
-               "jail": lambda root, shown: machine.jail(root, [tmp_path], shown, needs)}
+        pytest.skip("the jail is tested in Rust: crates/agents/src/testrun_tests.rs")
     return run_tests([("hidden" if hidden else "open", {"test_a.py": START + test})], approach, {"numbers": []}, 60,
                      hidden_root=tmp_path / "checker", sealed=SEALED, **how)
 
@@ -317,12 +319,17 @@ def test_what_a_program_leaves_running_is_stopped(tmp_path):
     work = {"leave.py": "import subprocess, sys\n"
                         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nprint(p.pid)\n"}
     out = judge(tmp_path, """
+import time
 pid = int(made.run(["python", "outputs/leave.py"]).stdout)
-try:
-    alive = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
-except OSError:
-    alive = False
-verdict(not alive)
+def alive():
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+until = time.time() + 10
+while alive() and time.time() < until:    # a killed program needs a moment to go on a busy computer
+    time.sleep(0.02)
+verdict(not alive())
 """, work)
     assert out.passed, out.case
 
@@ -355,9 +362,8 @@ verdict(one == {"sum": 7, "pair": [2, 5], "h": "from its own folder"} and [m["su
     assert out.passed, out.case
 
 
-@pytest.mark.skipif(not machine.lab_packages().get("numpy"), reason="the lab Python has no numpy")
+@pytest.mark.skipif(importlib.util.find_spec("numpy") is None, reason="this Python has no numpy")
 def test_numpy_values_travel_as_lists_and_numbers(tmp_path, monkeypatch):
-    monkeypatch.setattr(sys, "executable", machine.lab_python())
     out = judge(tmp_path, """
 import numpy as np
 back = made.call("outputs/lib.py", "double", np.array([1.5, 2.0]), np.float64(2))
@@ -489,7 +495,7 @@ found += [k for k in os.environ if k in ("FACTORY_SEALED", "FACTORY_JAIL")]
 """
 
 
-@needs_sandbox
+@needs_jail
 @pytest.mark.parametrize("test", [
     "r = made.run(['python', 'outputs/look.py'])\nverdict(r.stdout.strip() == '[]', r.stdout + r.stderr)\n",
     "seen = made.call('outputs/look.py', 'look')\nverdict(seen == [], repr(seen))\n",
@@ -502,7 +508,7 @@ def test_the_makers_code_sees_no_test_no_sealed_item_and_no_process_of_the_test(
     assert not judge(tmp_path / "free", test, work, hidden=True).passed
 
 
-@needs_sandbox
+@needs_jail
 def test_the_makers_code_cannot_swap_the_ruler_or_the_inputs(tmp_path):
     work = {"swap.py": "import os\nfor act in (lambda: os.rename('tools', 'old'), lambda: os.rename('inputs', 'old2'),\n"
                        "            lambda: open('tools/ruler.py', 'w'), lambda: os.remove('result.json')):\n"
@@ -570,7 +576,7 @@ verdict(answer["numbers"] and answer["numbers"][0]["value"] < limit, "the number
 def test_a_draft_with_a_word_the_factory_does_not_take_never_passes(tmp_path):
     """A live checker tested for the rung "G". Its makers wrote "G" in the draft, passed there, and then failed in the
     factory, where an answer can only say "guess"."""
-    assert made.WORDS == {"rung": contracts.RUNGS, "page": contracts.PAGES}
+    assert made.WORDS == {"rung": RUNGS, "page": PAGES}
     folder = agent_folder(tmp_path, "open", """
 n = json.load(open(os.environ["FACTORY_RESULT"]))["numbers"][0]
 verdict(n["rung"] == "G" and n["unit"] == "" and n["note"] == "", "the rung is not G")

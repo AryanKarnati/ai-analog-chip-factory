@@ -1,6 +1,6 @@
 //! The queue (3.3): who may start, the books of the running jobs, and the computer's free memory.
 use crate::{groups, watch, Kind, Limits, MB};
-use factory_core::util::{now, token_hex, Signal};
+use factory_core::util::{note, now, token_hex, Signal};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::fs;
@@ -38,6 +38,8 @@ const SHARE_FLOOR: u64 = 512 * MB;
 const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// A waiting job looks for a cancel this often.
 const POLL: Duration = Duration::from_millis(50);
+/// A wait shorter than this is not mentioned: when limits are small, jobs wait for a moment all the time.
+const SAY_AFTER: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(3) };
 
 /// The computer's memory, read from /proc/meminfo.
 pub fn system_memory_probe() -> Probe {
@@ -85,6 +87,8 @@ pub(crate) struct Book {
     next_ticket: u64,
     /// control groups that could not be removed yet
     stale: Vec<PathBuf>,
+    /// set when the factory ends: no job is let in any more
+    pub closed: bool,
 }
 
 pub(crate) struct Waiter {
@@ -211,9 +215,21 @@ impl Shared {
             last_stopped: None,
             next_ticket: 0,
             stale: Vec::new(),
+            closed: false,
         };
         let mark = process_mark().to_string();
         Arc::new(Shared { off, mark, groups, probe, book: Mutex::new(book), changed: Condvar::new() })
+    }
+
+    /// The memory set aside for a job of this kind, from the limits as they are now.
+    fn share_now(book: &Book, kind: Kind) -> u64 {
+        share_of(kind, book.limits.per_job, book.limits.total)
+    }
+
+    /// Ends the admission: no job is let in any more, and the waiting ones stop waiting (the factory is ending).
+    pub fn close(&self) {
+        self.book.lock().closed = true;
+        self.changed.notify_all();
     }
 
     /// True when a job with this share may start now: nothing runs, or it fits in the total and the computer has
@@ -239,28 +255,38 @@ impl Shared {
         cancel: Option<&Signal>,
         on_wait: Option<&dyn Fn(&str)>,
     ) -> Option<Arc<JobRec>> {
+        if cancel.is_some_and(|c| c.is_set()) {
+            return None;
+        }
         let ticket = {
             let mut book = self.book.lock();
+            if book.closed {
+                return None;
+            }
             book.next_ticket += 1;
             book.next_ticket - 1
         };
         let mut queued = Queued { shared: self, ticket, armed: false };
         let mut book = self.book.lock();
-        let share = share_of(kind, book.limits.per_job, book.limits.total);
-        if !book.waiting.is_empty() || !self.fits(&book, share) {
+        if book.closed {
+            return None;
+        }
+        if !book.waiting.is_empty() || !self.fits(&book, Self::share_now(&book, kind)) {
             book.waiting.push_back(Waiter { ticket, label: label.to_string() });
             queued.armed = true;
-            MutexGuard::unlocked(&mut book, || {
+            let say = || {
                 if let Some(say) = on_wait {
                     say(&wait_sentence(label));
                 }
-            });
-            if !self.wait_turn(&mut book, ticket, share, cancel) {
+            };
+            if !self.wait_turn(&mut book, ticket, kind, cancel, &say) {
                 queued.armed = false;
                 return None;
             }
         }
         queued.armed = false;
+        // The share is taken from the limits as they are at admission, not as they were when the job came in line.
+        let share = Self::share_now(&book, kind);
         let id = next_job_number();
         book.stale.retain(|dir| !groups::remove(dir));
         let per_job = book.limits.per_job;
@@ -268,7 +294,7 @@ impl Shared {
             Some(jobs) => match groups::make_job(jobs, id, per_job) {
                 Ok(dir) => Some(dir),
                 Err(err) => {
-                    eprintln!("The guard could not make a group for {label} ({err}), so it watches this job itself.");
+                    note(format!("The guard could not make a group for {label} ({err}), so it watches this job itself."));
                     None
                 }
             },
@@ -288,11 +314,21 @@ impl Shared {
         }
     }
 
-    /// Waits until this ticket is first in the queue and fits. False when cancelled.
-    fn wait_turn(&self, book: &mut MutexGuard<'_, Book>, ticket: u64, share: u64, cancel: Option<&Signal>) -> bool {
+    /// Waits until this ticket is first in the queue and fits. False when cancelled. `say` is called once, without the lock, when
+    /// the wait has lasted SAY_AFTER.
+    fn wait_turn(
+        &self,
+        book: &mut MutexGuard<'_, Book>,
+        ticket: u64,
+        kind: Kind,
+        cancel: Option<&Signal>,
+        say: &dyn Fn(),
+    ) -> bool {
+        let began = Instant::now();
+        let mut said = false;
         let mut looked: Option<Instant> = None;
         loop {
-            if cancel.is_some_and(|c| c.is_set()) {
+            if book.closed || cancel.is_some_and(|c| c.is_set()) {
                 book.waiting.retain(|w| w.ticket != ticket);
                 self.changed.notify_all();
                 return false;
@@ -300,11 +336,17 @@ impl Shared {
             if looked.is_none_or(|at| at.elapsed() >= LOOK_EVERY) {
                 looked = Some(Instant::now());
                 let at_front = book.waiting.front().is_some_and(|w| w.ticket == ticket);
-                if at_front && self.fits(book, share) {
+                if at_front && self.fits(book, Self::share_now(book, kind)) {
                     book.waiting.pop_front();
                     self.changed.notify_all();
                     return true;
                 }
+            }
+            if !said && began.elapsed() >= SAY_AFTER {
+                said = true;
+                MutexGuard::unlocked(book, say);
+                looked = None;                       // much can have happened meanwhile
+                continue;
             }
             let woke = self.changed.wait_for(book, POLL);
             if !woke.timed_out() {

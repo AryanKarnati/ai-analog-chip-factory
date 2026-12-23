@@ -41,3 +41,14 @@ fn test_remove_of_a_missing_group_is_done() {
     let dir = tempfile::tempdir().unwrap();
     assert!(remove(&dir.path().join("never-made")));
 }
+
+#[test]
+fn test_a_job_group_is_limited_to_1024_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    let job = make_job(dir.path(), 12, 200_000_000).unwrap();
+    assert_eq!(fs::read_to_string(job.join("pids.max")).unwrap(), "1024");
+    for file in ["memory.max", "memory.swap.max", "pids.max"] {
+        let _ = fs::remove_file(job.join(file));
+    }
+    assert!(remove(&job));
+}

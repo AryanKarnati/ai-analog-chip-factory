@@ -14,7 +14,7 @@
     'sign-tapeout': 'After signing, the predictions and GDSII files it covers are locked.'
   };
   const STATUS_NAME = { done: 'done', active: 'active', ready: 'ready', blocked: 'blocked', person: 'needs a person' };
-  // The same as factory/presets.py. The blueprint says "several" approaches: three is the least that counts as several.
+  // The same as crates/core/src/presets.rs. The blueprint says "several" approaches: three is the least that counts as several.
   const BLUEPRINT_APPROACHES = 3;
   const FEWER_NOTE = "The blueprint's factory runs 10 loops with several approaches at once. "
     + "Fewer cost less and take longer. Change this in Settings.";
@@ -37,7 +37,7 @@
     ['sky130A', 'Process kit: SKY130', 'The open SKY130 process kit: the rules and devices for one chip process.'],
     ['ihp-sg13g2', 'Process kit: IHP SG13G2', 'The open IHP SG13G2 process kit: the rules and devices the Pilot uses.']
   ];
-  const SANDBOX_TEXT = "Live agents can run shell commands on this machine. Run .venv/bin/python -m factory setup --sandbox so their commands run in Claude Code's sandbox.";
+  const SANDBOX_TEXT = "Live agents can run shell commands on this machine. Run ./run.sh setup --sandbox so their commands run in Claude Code's sandbox.";
   const SANDBOX_OPTS = [['auto', 'auto'], ['required', 'required'], ['off', 'off']];
   const SANDBOX_HELP = [
     ['auto', 'auto: use the sandbox when bubblewrap and socat are installed; otherwise run without it.'],
@@ -46,7 +46,7 @@
   ];
   const BACKENDS = [['dryrun', 'dry run (simulated)'], ['claude-code', 'Claude Code (live)'], ['command', 'another command-line tool']];
   const FOUNDRY = [['dryrun', 'dry run (simulated)'], ['local-precheck', 'local checks only'], ['manual', 'a person records the answer']];
-  // The same values as factory/presets.py. give_up_first is the comma-separated text box.
+  // The same values as crates/core/src/presets.rs. give_up_first is the comma-separated text box.
   const PRESETS = {
     order1: {
       name: 'Order 1 — Llama 3.1 8B', model: 'meta-llama/Llama-3.1-8B', tokens_per_s: 20000, context_len: 131072, users_per_chip: 1,
@@ -64,7 +64,7 @@
     bp: null, settings: null, health: null, orders: [], orderId: null, order: null, spec: null, snap: null,
     lastEvent: 0, events: [], tick: 0, pollErr: false, viewKey: '', page: 'orders', pageKey: '', pageEntries: [],
     pageSearch: '', council: [], filters: { q: '', status: '', stage: '', kind: '' }, drawerId: null, drawerSig: '',
-    lastPageTab: '', personErr: '', loops: [], orderDialog: 'new', foundryDraft: null, foundryErr: ''
+    lastPageTab: '', personErr: '', loops: [], memory: null, orderDialog: 'new', foundryDraft: null, foundryErr: ''
   };
   const LAST = new WeakMap();
 
@@ -341,9 +341,10 @@
     return ask('Start this live order?', html, pf.ready ? 'Start' : 'Start anyway', true);
   }
 
-  // The Start box's lines: the loops, the approaches and the spend limits, in plain sentences (as factory/presets.py).
+  // The Start box's lines: the loops, the approaches and the spend limits, in plain sentences (as crates/core/src/presets.rs).
   function startLines(s) {
-    const lines = [`Loops working at once: ${s.pool_size}. Approaches each try makes: ${s.approaches}.`];
+    const turn = s.approaches_in_turn && s.approaches > 1 ? ', one after another' : '';
+    const lines = [`Loops working at once: ${s.pool_size}. Approaches each try makes: ${s.approaches}${turn}.`];
     if (s.pool_size < ST.bp.pool.loops.length || s.approaches < BLUEPRINT_APPROACHES) lines.push(FEWER_NOTE);
     const limit = s.order_cap_usd > 0 ? money(s.order_cap_usd) : 'no limit (none is set)';
     lines.push(`Each task run may spend ${money(s.cap_usd)}. The whole order may spend ${limit}.`);
@@ -366,6 +367,7 @@
 
   async function loadLoops() {
     try { ST.loops = await api('GET', '/api/loops'); } catch (e) { /* keep the last list */ }
+    try { ST.memory = await api('GET', '/api/memory'); } catch (e) { ST.memory = null; }   // an older server: no card
   }
 
   async function loadSpec() {
@@ -436,7 +438,7 @@
     if (document.visibilityState === 'visible') {
       try { await pollOnce(); }
       catch (e) {
-        if (!ST.pollErr) notice('The factory is not answering. This page keeps trying every second.');
+        if (!ST.pollErr) notice('The factory is not answering. This page keeps trying every second. If you closed it, start it again with ./run.sh in the project folder.');
         ST.pollErr = true;
       }
     }
@@ -474,6 +476,8 @@
             <section class="d-card" aria-labelledby="h-order"><h2 class="d-label" id="h-order">The order</h2><div id="ov-order"></div></section>
             <section class="d-card" aria-labelledby="h-stages"><h2 class="d-label" id="h-stages">Stages</h2><div id="ov-stages"></div></section>
             <section class="d-card" aria-labelledby="h-loops"><h2 class="d-label" id="h-loops">The loops</h2><div id="ov-loops"></div></section>
+            <section class="d-card" id="ov-memory-card" aria-labelledby="h-memory" hidden><h2 class="d-label" id="h-memory"
+              title="The memory the agents and their programs use now, and the most they may use. A program that uses too much is stopped alone, and the agent tries a lighter way.">Memory</h2><div id="ov-memory"></div></section>
           </div>
           <div class="d-stack">
             <section class="d-card" id="ov-people-card" aria-labelledby="h-people"><h2 class="d-label" id="h-people">Needs a person</h2><div class="d-people" id="ov-people"></div></section>
@@ -494,11 +498,13 @@
     put('#ov-banner', overBanner(snap, o));
     const statusWord = { running: 'running', paused: 'paused', parked: 'parked', finished: 'finished' }[o.status] || o.status;
     const limit = snap.order_cap_usd > 0 ? ' of ' + money(snap.order_cap_usd) : '';
+    const agents = o.settings ? [o.settings.maker, o.settings.checker] : [];
+    const onClaude = !!o.live && agents.some(a => a && a.type === 'claude-code');
     put('#ov-order', `<dl class="d-kv">
       <dt title="Running: loops take tasks. Paused: nothing moves until you press Start. Parked: the council stopped it, a person may resume.">Status</dt><dd>${esc(statusWord)}</dd>
       <dt>Model</dt><dd>${esc(form.model || '—')}</dd>
       <dt>Targets</dt><dd>${esc(targets.tokens_per_s ? Number(targets.tokens_per_s).toLocaleString() + ' tokens/s' : 'no speed target')}${targets.context_len ? ', ' + esc(Number(targets.context_len).toLocaleString()) + ' tokens of context' : ''}${targets.users_per_chip ? ', ' + esc(targets.users_per_chip) + ' user(s) per chip' : ''}</dd>
-      <dt title="Money the AI agents have spent on this order so far, out of its limit, if it has one.">AI agents have spent</dt><dd class="num">${esc(money(snap.spent_usd))}${esc(limit)}</dd>
+      <dt title="Money the AI agents have spent on this order so far, out of its limit, if it has one.">AI agents have spent</dt><dd class="num">${esc(money(snap.spent_usd))}${esc(limit)}${onClaude ? '<br><span class="d-muted">An estimate. With a Claude plan you get no bill: it counts towards your plan\'s usage limits.</span>' : ''}</dd>
       ${form.budget_usd ? `<dt title="What making this chip may cost: masks or a shuttle seat, wafers, packaging, test and licences.">Chip budget</dt><dd class="num">${esc(money(form.budget_usd))}</dd>` : ''}
       <dt title="Tasks posted and not stale, out of all tasks in this order.">Tasks done</dt><dd class="num">${done} of ${total}</dd>
     </dl>
@@ -518,6 +524,7 @@
     const ids = (ST.loops || []).map(l => l.loop);
     (snap.leases || []).forEach(x => { if (x.loop && ids.indexOf(x.loop) < 0) ids.push(x.loop); });
     ids.sort();
+    const idleWord = o.status === 'running' ? 'idle, waiting for a ready task' : `idle: this order is ${o.status}`;
     // Idle loops in a row are identical, so they collapse into one line: "loop-01 … loop-10: idle, waiting for a ready task".
     const rowsL = [];
     let idleRun = null;
@@ -534,8 +541,8 @@
     const rows = rowsL.map(r => {
       if (r.idle) {
         const a = r.idle[0], b = r.idle[r.idle.length - 1];
-        if (a === b) return `<li><span class="d-loop-id">${esc(a)}</span><span class="d-muted">idle, waiting for a ready task</span><span></span></li>`;
-        return `<li class="d-loop-run"><span class="d-loop-id">${esc(a)} … ${esc(b)}:</span> <span class="d-muted">idle, waiting for a ready task</span></li>`;
+        if (a === b) return `<li><span class="d-loop-id">${esc(a)}</span><span class="d-muted">${esc(idleWord)}</span><span></span></li>`;
+        return `<li class="d-loop-run"><span class="d-loop-id">${esc(a)} … ${esc(b)}:</span> <span class="d-muted">${esc(idleWord)}</span></li>`;
       }
       const x = r.lease;
       // The foundry holds its task on its own lease (not on a loop): it reads as the foundry, waiting for its answer.
@@ -547,6 +554,9 @@
         <span class="d-bar" role="img" aria-label="${pct(x.progress)} done"><i style="width:${pct(x.progress)}"></i></span></li>`;
     }).join('') || '<li class="d-empty">No loops are listed yet. Start the order to put them to work.</li>';
     put('#ov-loops', `<ul class="d-loops">${rows}</ul>`);
+    const mem = memoryHTML(ST.memory, !!o.live);
+    $('#ov-memory-card').hidden = !mem;
+    put('#ov-memory', mem);
     put('#ov-people', peopleHTML());
     const ev = ST.events.slice(-15).reverse();
     put('#ov-events', ev.length
@@ -557,6 +567,44 @@
   // What a stage has spent: "$1.20 of $40" with a cap, "$1.20" without one.
   function stageSpend(x) {
     return x.cap != null ? `${money(x.spent)} of $${Number(x.cap.toFixed(2))}` : money(x.spent);
+  }
+
+  /* ---------- memory (GET /api/memory) ---------- */
+  const gb = x => Number(x || 0).toFixed(1);
+  // What a running program uses is never nothing, so "0.0" would look wrong.
+  const gbUsed = x => (gb(x) === '0.0' ? 'under 0.1' : gb(x));
+  // A task's name when the label is a task id; any other label (a loop, a test) is shown as it is.
+  function taskLabel(label) {
+    const t = ST.spec ? (ST.spec.tasks || []).find(x => x.id === label) : null;
+    return t ? t.name : String(label);
+  }
+  // The memory card on Overview. Empty when there is nothing to say: no card, an older server, a dry run.
+  function memoryHTML(m, live) {
+    if (!m || m.mode === 'off' || !live) return '';
+    const parts = [];
+    const share = m.total_gb > 0 ? Math.min(100, Math.round(100 * m.used_gb / m.total_gb)) : 0;
+    parts.push(`<p>${esc(`Agents use ${(m.running || []).length ? gbUsed(m.used_gb) : gb(m.used_gb)} of ${gb(m.total_gb)} GB. Each agent may use up to ${gb(m.per_agent_gb)} GB.`)}</p>
+        <div class="d-bar" role="img" aria-label="${share}% of the memory for agents in use"><i style="width:${share}%"></i></div>`);
+    if (m.mode === 'watching') {
+      parts.push('<p class="d-muted">This computer cannot limit a program\'s memory by itself, so the factory watches the programs and stops one that takes too much.</p>');
+    }
+    const running = m.running || [];
+    parts.push(running.length
+      ? `<ul class="d-mem">${running.map(r => `<li><span>${esc(taskLabel(r.label))}</span>
+          <span class="d-muted">${esc(`${gbUsed(r.used_gb)} GB now, ${gbUsed(r.peak_gb)} GB at most so far`)}</span></li>`).join('')}</ul>`
+      : '<p class="d-empty">No agent is running.</p>');
+    if ((m.waiting || []).length) {
+      const names = [...new Set(m.waiting.map(taskLabel))];   // the seats of one council wait under one name
+      parts.push(`<p>${esc(`Waiting for free memory: ${names.join(', ')}. ${names.length === 1 ? 'It starts by itself.' : 'They start by themselves.'}`)}</p>`);
+    }
+    const n = m.stopped || 0;
+    if (n > 0) {
+      const last = m.last_stopped;
+      const who = last ? ` (${taskLabel(last.label)}, ${hhmm(last.at)})` : '';
+      const head = n === 1 ? '1 program was stopped because it used' : `${n} programs were stopped because they used`;
+      parts.push(`<p>${esc(`${head} too much memory${who}. The agent carries on and tries a lighter way.`)}</p>`);
+    }
+    return parts.join('');
   }
 
   // The banners on Overview: finished, parked (with the reason and a Resume button) and waiting on a hold.
@@ -578,6 +626,9 @@
     if (o.status === 'parked') {
       parts.push(`<div class="d-banner d-banner-warn" role="status"><p><b>Parked.</b> ${esc(o.note || 'A person must look at this order.')}</p>
         <div class="d-person-act"><button class="btn person" type="button" data-act="resume">Resume</button></div></div>`);
+    }
+    if (o.status === 'paused' && o.note) {
+      parts.push(`<div class="d-banner d-banner-warn" role="status"><p><b>Paused.</b> ${esc(o.note)}</p></div>`);
     }
     if (snap.hold) {
       parts.push(`<div class="d-banner d-banner-warn" role="status"><p><b>Waiting:</b> ${esc(snap.hold.reason)} Goes on at ${esc(hhmm(snap.hold.until))}.</p>
@@ -1154,6 +1205,18 @@
     return lines.join(' ');
   }
 
+  // What "automatic" means for the memory fields on this computer: shown only when both fields are 0.
+  function automaticText(s) {
+    const m = ST.memory;
+    if (!m || Number(s.memory_limit_gb || 0) !== 0 || Number(s.agent_memory_gb || 0) !== 0) return '';
+    return `Automatic is ${gb(m.total_gb)} GB for all and ${gb(m.per_agent_gb)} GB per agent on this computer.`;
+  }
+
+  function approachesTitle(inTurn) {
+    return inTurn ? 'Unlike approaches, made one after another. The first that passes is posted.'
+      : 'Unlike approaches made at once; the first that passes is posted.';
+  }
+
   function opts(list, cur) {
     return list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`).join('');
   }
@@ -1167,31 +1230,54 @@
     </div></fieldset>`;
   }
 
+  // One group of the settings fields: a fieldset like the Maker and Checker ones. `tail` goes under the grid.
+  function settingsGroup(label, grid, tail) {
+    return `<fieldset class="d-presets"><legend class="d-label">${esc(label)}</legend><div class="d-grid">${grid}</div>${tail || ''}</fieldset>`;
+  }
+
+  // The settings fields in four groups, then the agents (Maker, Checker, council seats) and the open-order checkbox.
+  function settingsFieldsHTML(s) {
+    const seats = (s.council || []).map((c, i) => agentFields('council-' + i, 'Council seat ' + (i + 1), c)).join('');
+    const work = settingsGroup('Work', `
+      <label class="field"><span>Loops</span><input name="pool_size" type="number" min="1" max="10" value="${esc(s.pool_size)}" title="How many maker loops work at once (the blueprint has 10)."><span class="d-muted">How many maker loops work at once. The blueprint has 10.</span></label>
+      <label class="field"><span>Approaches per task</span><input name="approaches" type="number" min="1" max="4" value="${esc(s.approaches)}" title="${esc(approachesTitle(!!s.approaches_in_turn))}"><span class="d-muted">Unlike approaches for each task. The first that passes is posted.</span></label>
+      <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."><span class="d-muted">Tries before the council decides.</span></label>
+      <label class="d-check" title="The next approach is only made when this one does not pass its test."><input type="checkbox" name="approaches_in_turn"${s.approaches_in_turn ? ' checked' : ''}> Make approaches one after another (uses less money and memory)</label>
+      <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>`);
+    const spending = settingsGroup('Spending', `
+      <label class="field"><span>Limit per order (US dollars)</span><input name="order_cap_usd" type="number" min="0" step="1" value="${esc(s.order_cap_usd || 0)}" title="The most the AI agents may spend on one order. At the limit the order parks for a person."><span class="d-muted">0 = none.</span></label>
+      <label class="field"><span>Cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."><span class="d-muted">The most one task may spend.</span></label>`,
+      "<p class=\"d-muted\">With a Claude plan you get no bill for the agents. The dollars are an estimate of their work, which counts towards your plan's usage limits.</p>");
+    const memory = settingsGroup('Memory of this computer', `
+      <label class="field"><span>Memory for all agents</span><input name="memory_limit_gb" type="number" min="0" step="0.5" value="${esc(s.memory_limit_gb || 0)}" title="The most memory all agents and their programs may use together. A program that takes more is stopped alone; agents that do not fit wait."><span class="d-muted">GB. 0 = automatic.</span></label>
+      <label class="field"><span>Memory per agent</span><input name="agent_memory_gb" type="number" min="0" step="0.5" value="${esc(s.agent_memory_gb || 0)}" title="The most memory one agent may use, with every program it starts. A program that takes more is stopped alone; agents that do not fit wait."><span class="d-muted">GB. 0 = automatic.</span></label>`,
+      '<p class="d-muted" id="memory-auto"></p>');
+    const sandboxHelp = s.sandbox !== undefined
+      ? `<ul class="d-sandbox-help" aria-label="What each sandbox setting does">${SANDBOX_HELP.map(([v, t]) => `<li><b class="mono">${esc(v)}</b>: ${esc(t.slice(v.length + 2))}</li>`).join('')}</ul>`
+      : '';
+    const safety = settingsGroup('Safety and foundry', `
+      ${s.sandbox !== undefined ? `<label class="field"><span>Sandbox</span><select name="sandbox" title="How live agents' shell commands are run">${opts(SANDBOX_OPTS, s.sandbox)}</select></label>` : ''}
+      <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>`, sandboxHelp);
+    return `${work}${spending}${memory}${safety}
+        ${agentFields('maker', 'Maker (writes the design)', s.maker)}
+        ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
+        ${seats}
+        <div id="also-order" class="d-check" hidden><label class="d-check"><input type="checkbox" name="also_order"> <span id="also-order-name"></span></label></div>`;
+  }
+
   async function loadSettingsForm(first) {
     try {
       ST.settings = await api('GET', '/api/settings');
       const s = ST.settings;
       if (first || !$('#settings-fields').dataset.ready) {
-        const seats = (s.council || []).map((c, i) => agentFields('council-' + i, 'Council seat ' + (i + 1), c)).join('');
         $('#settings-fields').dataset.ready = '1';
-        put('#settings-fields', `<div class="d-grid">
-          <label class="field"><span>Loops (pool size)</span><input name="pool_size" type="number" min="1" max="10" value="${esc(s.pool_size)}" title="How many maker loops work at once (the blueprint has 10)."></label>
-          <label class="field"><span>Approaches per task</span><input name="approaches" type="number" min="1" max="4" value="${esc(s.approaches)}" title="Unlike approaches made at once; the first that passes is posted."></label>
-          <label class="field"><span>Max tries</span><input name="max_tries" type="number" min="1" max="10" value="${esc(s.max_tries)}" title="Tries before the council decides."></label>
-          <label class="field"><span>AI spend limit per order (US dollars, 0 = none)</span><input name="order_cap_usd" type="number" min="0" step="1" value="${esc(s.order_cap_usd || 0)}" title="The most the AI agents may spend on one order. At the limit the order parks for a person."></label>
-          <label class="field"><span>Spend cap per task (US dollars)</span><input name="cap_usd" type="number" min="0.5" step="0.5" value="${esc(s.cap_usd)}" title="Most money one task may spend before the council decides."></label>
-          <label class="field"><span>Foundry adapter</span><select name="foundry">${opts(FOUNDRY, s.foundry)}</select></label>
-          ${s.sandbox !== undefined ? `<label class="field"><span>Sandbox</span><select name="sandbox" title="How live agents' shell commands are run">${opts(SANDBOX_OPTS, s.sandbox)}</select></label>` : ''}
-          <label class="d-check"><input type="checkbox" name="autostart"${s.autostart ? ' checked' : ''}> Start loops as soon as an order is placed</label>
-        </div>
-        ${s.sandbox !== undefined ? `<ul class="d-sandbox-help" aria-label="What each sandbox setting does">${SANDBOX_HELP.map(([v, t]) => `<li><b class="mono">${esc(v)}</b>: ${esc(t.slice(v.length + 2))}</li>`).join('')}</ul>` : ''}
-        ${agentFields('maker', 'Maker (writes the design)', s.maker)}
-        ${agentFields('checker', 'Checker (writes the test first, from another family)', s.checker)}
-        ${seats}
-        <div id="also-order" class="d-check" hidden><label class="d-check"><input type="checkbox" name="also_order"> <span id="also-order-name"></span></label></div>`);
+        put('#settings-fields', settingsFieldsHTML(s));
       }
       put('#mode-now', `New orders run as: <b>${esc(modeText(s))}</b>.`);
       put('#family-note', esc(familyNote(s)));
+      put('#memory-auto', esc(automaticText(s)));
+      const ap = $('#settings-fields').querySelector('[name="approaches"]');
+      if (ap) ap.title = approachesTitle(!!s.approaches_in_turn);
       put('#health', healthHTML(ST.health));
       updateAlsoOrder();
       loadReadyLive();
@@ -1255,12 +1341,21 @@
     const sbx = root.querySelector('[name="sandbox"]');
     const cap = Number(val('order_cap_usd'));
     if (!isFinite(cap) || cap < 0) throw new Error('The AI spend limit per order must be a number, 0 or more.');
+    const memory = (n, label) => {
+      const x = Number(val(n));
+      if (val(n) === '' || !isFinite(x) || x < 0) throw new Error(label + ' must be a number, 0 or more.');
+      return x;
+    };
+    const turn = root.querySelector('[name="approaches_in_turn"]');
     return {
       ...(sbx ? { sandbox: sbx.value } : {}),
       order_cap_usd: cap,
       pool_size: Math.round(num('pool_size', 'Loops')), approaches: Math.round(num('approaches', 'Approaches')),
       max_tries: Math.round(num('max_tries', 'Max tries')), cap_usd: num('cap_usd', 'Spend cap'),
       foundry: val('foundry'), autostart: !!(cb && cb.checked),
+      memory_limit_gb: memory('memory_limit_gb', 'Memory for all agents together'),
+      agent_memory_gb: memory('agent_memory_gb', 'Memory per agent'),
+      approaches_in_turn: !!(turn && turn.checked),
       maker: agent('maker', s.maker), checker: agent('checker', s.checker), council: seats
     };
   }

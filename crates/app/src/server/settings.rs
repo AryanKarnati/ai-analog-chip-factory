@@ -18,6 +18,7 @@ const AGENT_TYPES: [&str; 3] = ["dryrun", "claude-code", "command"];
 const FOUNDRIES: [&str; 3] = ["dryrun", "local-precheck", "manual"];
 const POOL_MIN: i64 = 1;
 const POOL_MAX: i64 = 32;
+const TURNS_SAY: &str = "Say whether approaches are made one after another (true or false).";
 const MEMORY_SAY: &str = "The memory limits must be 0 (worked out from this computer) or at least 0.5 GB.";
 
 /// GET /api/health, /api/memory, /api/blueprint, /api/settings; PUT /api/settings; POST /api/settings/preset/{mode}
@@ -77,8 +78,51 @@ async fn apply_preset(State(app): State<Arc<App>>, Path(mode): Path<String>) -> 
     .await
 }
 
+/// How a setting that a body gives is read: a number, a whole number, true or false, text, a list of text, a list of seats, or
+/// an agent. Every setting of `Settings` is here, so a body can never change one that it did not clearly say.
+#[derive(Clone, Copy)]
+enum Kind {
+    Number,
+    Whole,
+    Flag,
+    /// approaches_in_turn: its own sentence
+    Turns,
+    /// a memory limit: its own sentence
+    Memory,
+    Words,
+    Texts,
+    Seats,
+    Agent,
+}
+
+const KINDS: [(&str, Kind); 23] = [
+    ("pool_size", Kind::Whole),
+    ("approaches", Kind::Whole),
+    ("max_tries", Kind::Whole),
+    ("cap_usd", Kind::Number),
+    ("lease_ttl_s", Kind::Number),
+    ("heartbeat_s", Kind::Number),
+    ("agent_timeout_s", Kind::Number),
+    ("test_timeout_s", Kind::Number),
+    ("autostart", Kind::Flag),
+    ("maker", Kind::Agent),
+    ("checker", Kind::Agent),
+    ("council", Kind::Seats),
+    ("foundry", Kind::Words),
+    ("dryrun_speed", Kind::Number),
+    ("dryrun_seed", Kind::Whole),
+    ("dryrun_request_rate", Kind::Number),
+    ("dryrun_cost_usd", Kind::Number),
+    ("sandbox", Kind::Words),
+    ("sandbox_domains", Kind::Texts),
+    ("order_cap_usd", Kind::Number),
+    ("approaches_in_turn", Kind::Turns),
+    ("memory_limit_gb", Kind::Memory),
+    ("agent_memory_gb", Kind::Memory),
+];
+
 /// The settings after a partial body is merged into `current`. Shared by the factory's and an order's settings. 422 with a plain
-/// sentence for the first thing that is wrong.
+/// sentence for the first thing that is wrong: a value that cannot be read is refused, never replaced by a default.
 pub fn merged_settings(current: &Settings, body: &Map<String, Value>) -> Reply<Settings> {
     let mut doc = match current.to_value() {
         Value::Object(map) => map,
@@ -86,15 +130,18 @@ pub fn merged_settings(current: &Settings, body: &Map<String, Value>) -> Reply<S
     };
     for (key, value) in body {
         if doc.contains_key(key) {
-            doc.insert(key.clone(), value.clone());   // maker, checker and council are replaced whole when given
+            doc.insert(key.clone(), value.clone());
         }
     }
     check_settings(&doc)?;
-    let pool = int_field(&doc, "pool_size")?;
-    let approaches = int_field(&doc, "approaches")?;
-    let max_tries = int_field(&doc, "max_tries")?;
-    let cap = float_field(&doc, "cap_usd")?;
-    let order_cap = float_field(&doc, "order_cap_usd")?;
+    for (key, _) in body {
+        if let Some((_, kind)) = KINDS.iter().find(|(name, _)| name == key) {
+            read_setting(&mut doc, key, *kind)?;
+        }
+    }
+    let approaches = field(&doc, "approaches").as_i64().unwrap_or(0);
+    let max_tries = field(&doc, "max_tries").as_i64().unwrap_or(0);
+    let cap = field(&doc, "cap_usd").as_f64().unwrap_or(0.0);
     if approaches < 1 || max_tries < 1 || !(cap > 0.0 && cap < f64::INFINITY) {
         return Err(Refusal::new(422, "Loops, approaches and max tries must be 1 or more, and the spend cap above zero."));
     }
@@ -104,14 +151,118 @@ pub fn merged_settings(current: &Settings, body: &Map<String, Value>) -> Reply<S
         return Err(Refusal::new(422, "The memory of one agent can't be more than the memory of all agents together."));
     }
     if !field(&doc, "approaches_in_turn").is_boolean() {
-        return Err(Refusal::new(422, "Say whether approaches are made one after another (true or false)."));
+        return Err(Refusal::new(422, TURNS_SAY));
     }
-    doc.insert("pool_size".into(), json!(pool));
-    doc.insert("approaches".into(), json!(approaches));
-    doc.insert("max_tries".into(), json!(max_tries));
-    doc.insert("cap_usd".into(), json!(cap));
-    doc.insert("order_cap_usd".into(), json!(order_cap));
-    Ok(Settings::from_value(&Value::Object(doc)))
+    let read = Settings::from_value(&Value::Object(doc.clone()));
+    confirm_read(body, &doc, &read)?;
+    Ok(read)
+}
+
+/// Reads one setting that a body gives into the document, in the form it is stored in, or refuses it with a sentence that
+/// names the key.
+fn read_setting(doc: &mut Map<String, Value>, key: &str, kind: Kind) -> Reply<()> {
+    let value = field(doc, key).clone();
+    let read = match kind {
+        Kind::Number => match number_of(&value) {
+            Some(n) => json!(n),
+            None => return Err(refuse(key, "a number.")),
+        },
+        Kind::Memory => match number_of(&value).filter(|gb| *gb == 0.0 || *gb >= 0.5) {
+            Some(gb) => json!(gb),
+            None => return Err(Refusal::new(422, MEMORY_SAY)),
+        },
+        Kind::Turns => match value.as_bool() {
+            Some(flag) => json!(flag),
+            None => return Err(Refusal::new(422, TURNS_SAY)),
+        },
+        Kind::Whole => match whole_of(&value) {
+            Some(n) => json!(n),
+            None => return Err(refuse(key, "a whole number.")),
+        },
+        Kind::Flag => match value.as_bool() {
+            Some(flag) => json!(flag),
+            None => return Err(refuse(key, "true or false.")),
+        },
+        Kind::Words => match value.as_str() {
+            Some(text) => json!(text),
+            None => return Err(refuse(key, "text.")),
+        },
+        Kind::Texts => match value.as_array() {
+            Some(items) if items.iter().all(Value::is_string) => value,
+            _ => return Err(refuse(key, "a list of text.")),
+        },
+        Kind::Seats => {
+            let Some(seats) = value.as_array() else { return Err(refuse(key, "a list of seats.")) };
+            for seat in seats {
+                let Some(cfg) = seat.as_object() else { return Err(refuse(key, "a list of seats.")) };
+                check_agent_fields(cfg, key)?;
+            }
+            return Ok(());
+        }
+        Kind::Agent => {
+            let Some(cfg) = value.as_object() else { return Err(refuse(key, "an agent: an object with a type.")) };
+            check_agent_fields(cfg, key)?;
+            return Ok(());
+        }
+    };
+    doc.insert(key.to_string(), read);
+    Ok(())
+}
+
+/// The fields of an agent that a body gives must hold what they take. A field the body leaves out keeps its default.
+fn check_agent_fields(cfg: &Map<String, Value>, path: &str) -> Reply<()> {
+    let text_or_nothing = |key: &str| cfg.get(key).is_none_or(|v| v.is_null() || v.is_string());
+    if !text_or_nothing("model") {
+        return Err(refuse(&format!("{path}.model"), "text or nothing."));
+    }
+    if cfg.get("family").is_some_and(|v| !v.is_string()) {
+        return Err(refuse(&format!("{path}.family"), "text."));
+    }
+    if !text_or_nothing("effort") {
+        return Err(refuse(&format!("{path}.effort"), "text or nothing."));
+    }
+    let command_ok = cfg.get("command").is_none_or(|v| {
+        v.is_null() || v.as_array().is_some_and(|items| items.iter().all(Value::is_string))
+    });
+    if !command_ok {
+        return Err(refuse(&format!("{path}.command"), "a list of text or nothing."));
+    }
+    Ok(())
+}
+
+/// The read settings must hold each given key as the body said it. A key that is not a plain value (an agent, a list of
+/// seats) is checked by its own reading above.
+fn confirm_read(body: &Map<String, Value>, doc: &Map<String, Value>, read: &Settings) -> Reply<()> {
+    let back = read.to_value();
+    for key in body.keys() {
+        let plain = KINDS.iter().any(|(name, kind)| name == key && !matches!(kind, Kind::Agent | Kind::Seats));
+        if plain && back.get(key) != doc.get(key) {
+            return Err(refuse(key, "a value the factory can read."));
+        }
+    }
+    Ok(())
+}
+
+/// A number from JSON or from text that holds one (Python's float() took "5" too). Not a flag, and not infinity.
+fn number_of(value: &Value) -> Option<f64> {
+    let n = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    };
+    n.filter(|f| f.is_finite())
+}
+
+/// A whole number from JSON or from text (Python's int() took "3" and 2.7 as 2). Not a flag.
+fn whole_of(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(_) => None,
+        other => py_int(other),
+    }
+}
+
+fn refuse(key: &str, takes: &str) -> Refusal {
+    Refusal::new(422, format!("{key} must be {takes}"))
 }
 
 /// The settings with `p5_ok` and `council_families` added.
@@ -204,18 +355,6 @@ fn py_float(value: &Value) -> Option<f64> {
         Value::String(text) => text.trim().parse().ok(),
         _ => None,
     }
-}
-
-fn unreadable(key: &str, want: &str) -> Refusal {
-    Refusal::new(422, format!("The settings could not be read: {key} must be {want}."))
-}
-
-fn int_field(doc: &Map<String, Value>, key: &str) -> Reply<i64> {
-    py_int(field(doc, key)).ok_or_else(|| unreadable(key, "a whole number"))
-}
-
-fn float_field(doc: &Map<String, Value>, key: &str) -> Reply<f64> {
-    py_float(field(doc, key)).ok_or_else(|| unreadable(key, "a number"))
 }
 
 /// A memory limit in GB: 0 (worked out from this computer) or at least 0.5.

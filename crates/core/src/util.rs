@@ -3,15 +3,40 @@
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The error for a file or folder the factory cannot write, in words a person can act on.
+pub fn cannot_write(path: &std::path::Path, err: &std::io::Error) -> crate::Error {
+    let reason = match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "a file is in its way".to_string(),
+        _ => err.to_string(),
+    };
+    crate::Error::other(format!("The factory cannot write to {}: {reason}.", path.display()))
+}
+
 /// The unix time in seconds, as Python's `time.time()`.
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// One line for the person at the terminal. When the terminal is closed nothing happens: `eprintln!` would panic then.
+pub fn note(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// True when whoever started the factory said that it goes on after its terminal is closed (`nohup`). Ask before anything
+/// catches the signal.
+pub fn outlives_terminal() -> bool {
+    // SAFETY: without a new action, sigaction only reads the present one into `now`, which is large enough for it.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut now) == 0 && now.sa_sigaction == libc::SIG_IGN
+    }
 }
 
 /// A flag that one thread sets and others see or wait for (Python's `threading.Event`). It is never cleared.

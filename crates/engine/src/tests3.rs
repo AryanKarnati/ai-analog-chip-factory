@@ -1030,3 +1030,23 @@ fn test_the_blueprints_lab_tasks_answer_their_requests_too() {
     }
     assert!(val(eng, &oid, "requests", "Q-18")["tasks"].as_array().is_some_and(|t| !t.is_empty()));
 }
+
+#[test]
+fn test_fallback_hint_starts_with_the_runner_up_the_decision_names() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    kit.apply_council(&oid, "trace-ops", &json!({"choice": "the fallback", "argument": "arg", "runner_up": "X"})).unwrap();
+    assert_eq!(state(&kit, &oid, "trace-ops").approach_hint.as_deref(), Some("The fallback is: X. arg"));
+}
+
+#[test]
+fn test_council_reopen_skips_outside_tasks() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access", "sign-tapeout"], &[]);
+    assert_eq!(state(&kit, &oid, "foundry-accept").result_version, 1);
+    let record = json!({"choice": "another approach", "argument": "a", "reopen": ["foundry-accept"]});
+    kit.apply_council(&oid, "trace-ops", &record).unwrap();
+    assert!(!state(&kit, &oid, "foundry-accept").stale);
+    assert!(state(&kit, &oid, "foundry-accept").reopened.is_empty());
+}

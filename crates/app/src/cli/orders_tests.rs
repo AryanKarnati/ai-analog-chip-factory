@@ -2,8 +2,10 @@
 //! posted the way a maker posts it, and a person task is signed when its needs are done.
 
 use super::*;
-use crate::cli::testkit::{factory, parse, shell};
+use crate::cli::Command;
+use crate::cli::testkit::{args, factory, parse, shell};
 use crate::factory::Factory;
+use indexmap::IndexMap;
 use factory_core::contracts::{FOUNDRY_LEASE, Status};
 use factory_core::store::Put;
 use serde_json::json;
@@ -105,18 +107,30 @@ fn test_sign_unknown_task() {
 fn test_sign_shows_each_covered_task_and_passes_those_versions() {
     let dir = tempfile::tempdir().unwrap();
     let runs = dir.path().join("runs");
-    let r = runs.to_str().unwrap();
-    let oid = place_pilot(r);
+    place_pilot(runs.to_str().unwrap());
     // the person task waits for survey-prior: a maker posts it for real, then the person signs
     let f = factory(&runs);
-    post_one(&f, &oid, "survey-prior", &dir.path().join("maker"));
-    drop(f);
-
-    let said = shell(&["sign", "order-1", "sign-access", "--as", "Ana", "--runs", r]);
-    assert_eq!(said.code, 0, "{}", said.err);
-    let lines: Vec<&str> = said.out.lines().collect();
-    assert_eq!(lines[0], "Survey prior chips, shortlist processes: version 1, 1 file", "{}", said.out);
+    post_one(&f, "order-1", "survey-prior", &dir.path().join("maker"));
+    let Command::Sign(a) = args(&["sign", "order-1", "sign-access", "--as", "Ana", "--runs", "unused"]) else {
+        panic!("not sign")
+    };
+    // the engine's call is recorded, then it runs for real
+    let passed = std::cell::RefCell::new(Vec::new());
+    let record = |order: &str, task: &str, signer: &str, note: &str, seen: Option<&IndexMap<String, i64>>,
+                  decisions: Option<&IndexMap<String, i64>>| {
+        passed.borrow_mut().push((seen.cloned(), decisions.cloned()));
+        f.engine.sign(order, task, signer, note, seen, decisions)
+    };
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut con = Console { out: &mut out, err: &mut err, machine: factory_agents::machine::Machine::here() };
+    assert!(sign_with(&a, &f, &mut con, &record).unwrap());
+    let said = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines[0], "Survey prior chips, shortlist processes: version 1, 1 file", "{said}");
     assert_eq!(lines.last().copied(), Some("sign-access is signed by Ana."));
+    let versions: IndexMap<String, i64> = [("survey-prior".to_string(), 1)].into_iter().collect();
+    let decisions: IndexMap<String, i64> = [("survey-prior".to_string(), 0)].into_iter().collect();
+    assert_eq!(*passed.borrow(), vec![(Some(versions), Some(decisions))]);
 }
 
 #[test]
@@ -315,4 +329,31 @@ fn test_cli_registry_resolves_maker_built_tools_under_the_runs_folder() {
     let out = f.tools.materialize("order-1", &f.store, &dest, std::slice::from_ref(&name)).unwrap();
     assert_eq!(out.index[&name]["status"], "ready");
     assert_eq!(out.index[&name]["path"], built.to_string_lossy().as_ref());
+}
+
+#[test]
+fn test_change_refuses_a_number_too_large_for_a_float_and_a_list_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let r = runs.to_str().unwrap();
+    let oid = place_pilot(r);
+    let before = factory(&runs).store.get_order(&oid).unwrap().unwrap().form;
+    for set in ["budget_usd=1e999", "budget_usd=-1e999", "targets.tokens_per_s=1e999", "name={\"a\":1}", "name=[1,2]"] {
+        let said = shell(&["change", "order-1", "--set", set, "--runs", r]);
+        assert_eq!(said.code, 1, "{set}: {}", said.out);
+    }
+    let said = shell(&["change", "order-1", "--set", "name={\"a\":1}", "--runs", r]);
+    assert_eq!(said.err.trim(), "name must be text.");
+    let after = factory(&runs).store.get_order(&oid).unwrap().unwrap().form;
+    assert_eq!(after, before);
+}
+
+#[test]
+fn test_a_runs_path_that_is_a_file_is_named_in_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("runs");
+    std::fs::write(&file, b"not a folder").unwrap();
+    let said = shell(&["order", "--preset", "pilot", "--runs", file.to_str().unwrap()]);
+    assert_eq!(said.code, 1);
+    assert_eq!(said.err.trim(), format!("The factory cannot write to {}: a file is in its way.", file.display()));
 }
