@@ -284,3 +284,7 @@ fn text(v: &Value, key: &str) -> String {
 fn int(v: &Value, key: &str) -> i64 {
     v[key].as_i64().unwrap_or_default()
 }
+
+#[cfg(test)]
+#[path = "orders_tests.rs"]
+mod tests;
