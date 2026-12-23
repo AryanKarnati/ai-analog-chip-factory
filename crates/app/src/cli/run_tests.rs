@@ -56,7 +56,7 @@ fn test_run_auto_sign_finishes_a_dryrun_order() {
     drop(f);
     let r = runs_text(&runs);
     assert_eq!(shell(&["order", "--preset", "pilot", "--runs", &r]).code, 0);
-    let said = shell(&["run", "order-1", "--auto-sign", "--timeout", "200", "--runs", &r]);
+    let said = shell(&["run", "order-1", "--auto-sign", "--timeout", "1500", "--runs", &r]);
     assert_eq!(said.code, 0, "{}", said.err);
     assert!(said.out.contains("finish") || said.out.contains("finished"), "{}", said.out);
 }

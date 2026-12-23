@@ -319,12 +319,17 @@ def test_what_a_program_leaves_running_is_stopped(tmp_path):
     work = {"leave.py": "import subprocess, sys\n"
                         "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\nprint(p.pid)\n"}
     out = judge(tmp_path, """
+import time
 pid = int(made.run(["python", "outputs/leave.py"]).stdout)
-try:
-    alive = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
-except OSError:
-    alive = False
-verdict(not alive)
+def alive():
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+until = time.time() + 10
+while alive() and time.time() < until:    # a killed program needs a moment to go on a busy computer
+    time.sleep(0.02)
+verdict(not alive())
 """, work)
     assert out.passed, out.case
 
