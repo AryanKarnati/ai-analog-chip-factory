@@ -21,8 +21,17 @@ const CHECKER_TRANSCRIPT: &str = "Checker transcripts are not shown: they hold t
 const READ_LIMIT: u64 = 64 << 20;
 /// The bytes read at a time.
 const BLOCK: u64 = 256 << 10;
-/// A line longer than this is cut: its first bytes are kept.
-const LINE_LIMIT: usize = 5 << 20;
+/// The first bytes of a line that are kept. A longer line keeps these and its whole length.
+const LINE_KEEP: usize = 16 << 20;
+/// A stream-json line up to this long is parsed whole; a longer one is shown cut.
+const JSON_LINE: u64 = 16 << 20;
+/// A text line up to this long is shown whole; a longer one is shown cut.
+const TEXT_LINE: u64 = 1 << 20;
+/// How many characters of a cut line are shown.
+const CUT_CHARS: usize = 2000;
+/// The most text one answer holds: older lines are left out when it is full.
+const OUTPUT_LIMIT: usize = 32 << 20;
+const LEFT_OUT: &str = "(older lines are left out)";
 
 /// GET /api/orders/{oid}/attempts/{aid}/transcript?tail=n: the last lines of a try, as plain readable lines.
 pub async fn transcript(
@@ -49,11 +58,11 @@ fn transcript_answer(app: &App, oid: &str, aid: i64, tail: usize) -> Reply<Respo
     let folder = attempt_folder(&attempt.workdir, &app.factory.runs_dir, oid)
         .ok_or_else(|| Refusal::new(404, "There is no transcript for this try yet."))?;
     let text = if folder.join("transcript.jsonl").is_file() {
-        let lines = Backward::open(&folder.join("transcript.jsonl"))?;
-        jsonl_text(lines, tail)?
+        let mut lines = Backward::open(&folder.join("transcript.jsonl"))?;
+        jsonl_text(&mut lines, tail)?
     } else {
-        let lines = Backward::open(&folder.join("transcript.txt"))?;
-        plain_text(lines, tail)?
+        let mut lines = Backward::open(&folder.join("transcript.txt"))?;
+        plain_text(&mut lines, tail)?
     };
     Ok(([(CONTENT_TYPE, "text/plain; charset=utf-8")], text).into_response())
 }
@@ -71,31 +80,61 @@ fn attempt_folder(workdir: &str, runs: &FsPath, oid: &str) -> Option<PathBuf> {
 }
 
 /// The last `tail` lines of a text transcript, joined.
-pub(crate) fn plain_text(lines: Backward, tail: usize) -> Reply<String> {
-    let mut picked = Vec::new();
-    for line in lines {
-        if picked.len() >= tail {
-            break;
-        }
-        picked.push(String::from_utf8_lossy(&line?).into_owned());
-    }
-    picked.reverse();
-    Ok(with_final_break(&picked.join("\n")))
+pub(crate) fn plain_text(lines: &mut Backward, tail: usize) -> Reply<String> {
+    let shown = |line: &Line| vec![shown_text(line, TEXT_LINE)];
+    last_shown(lines, tail, &shown)
 }
 
 /// The last `tail` rendered lines of a stream-json transcript, joined.
-pub(crate) fn jsonl_text(lines: Backward, tail: usize) -> Reply<String> {
+pub(crate) fn jsonl_text(lines: &mut Backward, tail: usize) -> Reply<String> {
+    let shown = |line: &Line| if line.len > JSON_LINE { vec![cut(line)] } else { render_line(py::strip(&lossy(&line.head))) };
+    last_shown(lines, tail, &shown)
+}
+
+/// The newest `tail` shown lines, oldest first. When the reading limit or the output limit stopped the search before enough
+/// lines were found, the answer starts with a line that says so.
+fn last_shown(lines: &mut Backward, tail: usize, shown: &dyn Fn(&Line) -> Vec<String>) -> Reply<String> {
     let mut newest_first: Vec<String> = Vec::new();
-    for line in lines {
+    let mut size = 0;
+    let mut left_out = false;
+    loop {
         if newest_first.len() >= tail {
             break;
         }
-        let text = String::from_utf8_lossy(&line?).into_owned();
-        newest_first.extend(render_line(py::strip(&text)).into_iter().rev());
+        if size >= OUTPUT_LIMIT {
+            left_out = true;
+            break;
+        }
+        let Some(line) = lines.next() else {
+            left_out = lines.cut;
+            break;
+        };
+        let items = shown(&line?);
+        size += items.iter().map(String::len).sum::<usize>();
+        newest_first.extend(items.into_iter().rev());
     }
     newest_first.truncate(tail);
     newest_first.reverse();
+    if left_out {
+        newest_first.insert(0, LEFT_OUT.to_string());
+    }
     Ok(with_final_break(&newest_first.join("\n")))
+}
+
+fn lossy(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A line too long to show whole: its first characters, and how many megabytes it is.
+fn cut(line: &Line) -> String {
+    let head = &line.head[..line.head.len().min(CUT_CHARS * 4)];
+    let mb = line.len.div_ceil(1 << 20);
+    format!("{} … (a line of {mb} MB)", py::head(&lossy(head), CUT_CHARS))
+}
+
+/// A text line as it is shown: whole when it is short enough, else cut.
+fn shown_text(line: &Line, whole_up_to: u64) -> String {
+    if line.len > whole_up_to { cut(line) } else { lossy(&line.head) }
 }
 
 fn with_final_break(text: &str) -> String {
@@ -175,8 +214,14 @@ fn is_continuation(byte: u8) -> bool {
     (0x80..=0xbf).contains(&byte)
 }
 
+/// A line of a transcript: its first bytes (at most LINE_KEEP) and its whole length.
+pub(crate) struct Line {
+    pub(crate) head: Vec<u8>,
+    pub(crate) len: u64,
+}
+
 /// The lines of a file, the last one first. It reads from the end in blocks, at most READ_LIMIT bytes in all, and it never
-/// holds more than LINE_LIMIT bytes of one line.
+/// holds more than LINE_KEEP bytes of one line.
 pub(crate) struct Backward {
     file: File,
     /// the bytes before this offset are not read yet
@@ -184,10 +229,13 @@ pub(crate) struct Backward {
     read: u64,
     block: u64,
     limit: u64,
-    /// the bytes of the line being read that come after `offset`: its start is not read yet
+    /// the first bytes of the line being read that come after `offset`, and its length
     tail: Vec<u8>,
+    tail_len: u64,
     /// complete lines, the one nearest the end first
-    ready: VecDeque<Vec<u8>>,
+    ready: VecDeque<Line>,
+    /// the reading stopped at the limit before the start of the file
+    pub(crate) cut: bool,
     /// the segment after the file's last break has not been seen: an empty one is no line
     at_end: bool,
     /// the start of the file has been reached and its line handed out
@@ -210,19 +258,21 @@ impl Backward {
             block,
             limit,
             tail: Vec::new(),
+            tail_len: 0,
             ready: VecDeque::new(),
+            cut: false,
             at_end: true,
             ended: size == 0,
         })
     }
 
-    fn emit(&mut self, mut line: Vec<u8>) {
+    fn emit(&mut self, mut head: Vec<u8>, len: u64) {
         let was_end = std::mem::replace(&mut self.at_end, false);
-        if was_end && line.is_empty() {
+        if was_end && len == 0 {
             return;
         }
-        line.truncate(LINE_LIMIT);
-        self.ready.push_back(line);
+        head.truncate(LINE_KEEP);
+        self.ready.push_back(Line { head, len });
     }
 
     /// Reads the block before `offset`. It starts where no break or character is cut, then takes the lines it completes.
@@ -244,8 +294,9 @@ impl Backward {
 
         let found = breaks(&block);
         if found.is_empty() {
+            self.tail_len += block.len() as u64;
             block.append(&mut self.tail);
-            block.truncate(LINE_LIMIT);
+            block.truncate(LINE_KEEP);
             self.tail = block;
             return Ok(());
         }
@@ -257,15 +308,17 @@ impl Backward {
         }
         segments.push((from, block.len()));
         let (last_from, last_to) = segments[segments.len() - 1];
+        let last_len = (last_to - last_from) as u64 + std::mem::take(&mut self.tail_len);
         let mut last = block[last_from..last_to].to_vec();
         last.append(&mut self.tail);
-        self.emit(last);
+        self.emit(last, last_len);
         for &(from, to) in segments[1..segments.len() - 1].iter().rev() {
-            self.emit(block[from..to].to_vec());
+            self.emit(block[from..to].to_vec(), (to - from) as u64);
         }
         let (first_from, first_to) = segments[0];
         self.tail = block[first_from..first_to].to_vec();
-        self.tail.truncate(LINE_LIMIT);
+        self.tail.truncate(LINE_KEEP);
+        self.tail_len = (first_to - first_from) as u64;
         Ok(())
     }
 
@@ -278,9 +331,9 @@ impl Backward {
 }
 
 impl Iterator for Backward {
-    type Item = io::Result<Vec<u8>>;
+    type Item = io::Result<Line>;
 
-    fn next(&mut self) -> Option<io::Result<Vec<u8>>> {
+    fn next(&mut self) -> Option<io::Result<Line>> {
         loop {
             if let Some(line) = self.ready.pop_front() {
                 return Some(Ok(line));
@@ -291,10 +344,12 @@ impl Iterator for Backward {
                 }
                 self.ended = true;
                 let first = std::mem::take(&mut self.tail);
-                self.emit(first);
+                let len = std::mem::take(&mut self.tail_len);
+                self.emit(first, len);
                 continue;
             }
             if self.read >= self.limit {
+                self.cut = true;
                 return None;
             }
             if let Err(e) = self.fill() {
