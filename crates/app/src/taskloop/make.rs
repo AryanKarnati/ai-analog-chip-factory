@@ -99,7 +99,7 @@ impl TaskLoop {
             task: &job.task, order: &job.order, info: &inp.info, tools_index: &inp.tools_index, cases: &inp.cases,
             approach: ap.index, approach_hint: inp.hint.as_deref(), decisions: &decisions, rerun: inp.rerun.as_ref(),
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
-            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
+            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget), in_turn: job.settings.approaches_in_turn,
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
         });
         files::write(&ap.folder.join("TASK.md"), &prompt)?;
