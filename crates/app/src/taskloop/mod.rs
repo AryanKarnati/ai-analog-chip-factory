@@ -424,7 +424,8 @@ impl TaskLoop {
                backends: BackendFactory) -> TaskLoop {
         let council = Arc::new(Council::new(engine.store.clone(), runs_dir, backends.clone()));
         let here = machine.clone();
-        let foundry: FoundryFactory = Arc::new(move |name, sim, seed| make_foundry(name, sim, seed, &here));
+        let jobs = guard.clone();
+        let foundry: FoundryFactory = Arc::new(move |name, sim, seed| make_foundry(name, sim, seed, &here, &jobs));
         TaskLoop { engine, tools, runs_dir: runs_dir.to_path_buf(), machine, guard, backends, council, foundry,
                    tester: Arc::new(Runner), cancels: Mutex::default() }
     }
@@ -667,8 +668,10 @@ impl TaskLoop {
     pub(crate) fn ask_council(&self, job: &Job, question: &str, options: &[String], extra: Extra) -> Flow<Value> {
         job.run.beat(Some(Step::Council), None)?;
         let context = self.context(job, extra)?;
-        let decision = self.council.decide(&Question { order_id: job.oid(), task_id: job.tid(), question, options, context: &context,
-                                                       seats: &job.settings.council, settings: &job.settings })?;
+        let decision = self.council.decide(&Question {
+            order_id: job.oid(), task_id: job.tid(), question, options, context: &context,
+            seats: &job.settings.council, settings: &job.settings, cancel: Some(job.run.cancel.clone()),
+        })?;
         self.engine.add_spend(job.oid(), job.tid(), decision["cost_usd"].as_f64().unwrap_or(0.0), false)?;
         Ok(decision)
     }

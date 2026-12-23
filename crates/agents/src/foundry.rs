@@ -4,7 +4,8 @@
 //! read.
 //!
 //! - dryrun: checks the manifest; may reject once at random on attempt 1 (sim["fail"]["outside"]).
-//! - local-precheck: checks the manifest and runs precheck_gds.py on every GDSII file (.gds, .gds2).
+//! - local-precheck: checks the manifest and runs precheck_gds.py on every GDSII file (.gds, .gds2). The program runs as a
+//!   job of the memory guard, and a file that needs more memory than one program may use is an error, not a rejection.
 //! - manual: nothing is sent; a person records the foundry's answer later.
 
 use crate::machine::Machine;
@@ -12,13 +13,15 @@ use factory_core::py;
 use factory_core::pyrandom::Random;
 use factory_core::util::sha256_file;
 use factory_core::{Error, Result};
+use factory_guard::{GB, Guard, Job, Kind};
 use serde_json::{Map, Value};
 use std::fs;
-use std::io::Read;
-use std::os::unix::process::CommandExt;
+use std::io::{self, Read};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,19 +47,20 @@ pub trait Foundry: Send + Sync {
     fn submit(&self, order_id: &str, bundle_dir: &Path, attempt: i64) -> Result<FoundryAnswer>;
 }
 
-/// Makes the adapter a setting names, as `make_foundry` with the computer filled in. The task loop's tests put their own here.
+/// Makes the adapter for one name. Tests hand in their own.
 pub type FoundryFactory = Arc<dyn Fn(&str, Option<&Value>, i64) -> Result<Box<dyn Foundry>> + Send + Sync>;
 
-/// Problems with the bundle's manifest, in plain words. Empty when every file matches.
-pub fn manifest_findings(bundle_dir: &Path) -> Vec<String> {
+/// Problems with the bundle's manifest, in plain words. Empty when every file matches. Error when a file exists but
+/// cannot be read.
+pub fn manifest_findings(bundle_dir: &Path) -> Result<Vec<String>> {
     let manifest = bundle_dir.join("manifest.json");
     if !manifest.is_file() {
-        return vec!["there is no manifest.json in the bundle".into()];
+        return Ok(vec!["there is no manifest.json in the bundle".into()]);
     }
-    let listed = match read_manifest(&manifest) {
+    let listed = match read_manifest(&manifest)? {
         Ok(Value::Object(map)) => map,
-        Ok(_) => return vec!["manifest.json must map each file to its sha256".into()],
-        Err(why) => return vec![format!("manifest.json is not valid JSON ({why})")],
+        Ok(_) => return Ok(vec!["manifest.json must map each file to its sha256".into()]),
+        Err(why) => return Ok(vec![format!("manifest.json is not valid JSON ({why})")]),
     };
     let mut problems: Vec<String> = Vec::new();
     let mut keys: Vec<(&String, &Value)> = listed.iter().collect();
@@ -71,39 +75,61 @@ pub fn manifest_findings(bundle_dir: &Path) -> Vec<String> {
             problems.push(format!("{rel} is a symlink, which is not allowed"));
         } else if !path.is_file() {
             problems.push(format!("{rel} is listed in the manifest but missing from the bundle"));
-        } else if !checksum_matches(&path, expected) {
+        } else if !checksum_matches(&path, expected)? {
             problems.push(format!("{rel} does not match its checksum in the manifest"));
         }
     }
-    for path in entries(bundle_dir) {
+    for path in entries(bundle_dir)? {
         if path.is_dir() && !is_symlink(&path) {
             continue;
         }
-        let rel = relative_text(bundle_dir, &path);
-        if UNLISTED_OK.contains(&rel.as_str()) && !is_symlink(&path) {
+        let (rel, utf8) = relative_text(bundle_dir, &path);
+        if utf8 && UNLISTED_OK.contains(&rel.as_str()) && !is_symlink(&path) {
             continue;
         }
-        if !listed.contains_key(&rel) {
+        // a name that is not UTF-8 can never be in the manifest
+        if !utf8 || !listed.contains_key(&rel) {
             problems.push(format!("{rel} is in the bundle but not listed in the manifest"));
         }
     }
-    problems
+    Ok(problems)
 }
 
-fn read_manifest(manifest: &Path) -> std::result::Result<Value, String> {
-    let text = fs::read_to_string(manifest).map_err(|e| e.to_string())?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
+/// The OS's words for an error, without the code at the end.
+fn os_text(e: &io::Error) -> String {
+    let text = e.to_string();
+    match text.find(" (os error") {
+        Some(i) => text[..i].to_string(),
+        None => text,
+    }
+}
+
+/// The bytes of a file. An error when it exists and cannot be read.
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(|e| Error::other(format!("{} could not be read ({})", file_name(path), os_text(&e))))
+}
+
+/// The manifest as JSON: Ok with the value, or Err with the reason it is not JSON. Error when it cannot be read.
+fn read_manifest(manifest: &Path) -> Result<std::result::Result<Value, String>> {
+    let bytes = read_file(manifest)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Err("the text is not UTF-8".into()));
+    };
+    Ok(py::loads(&text).map_err(|e| e.to_string()))
 }
 
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-fn checksum_matches(path: &Path, expected: &Value) -> bool {
-    match (expected.as_str(), sha256_file(path)) {
-        (Some(want), Ok(got)) => want == got,
-        _ => false,
-    }
+/// Python's check: the recorded checksum must equal the file's lowercase hex digest. An unlisted or non-text checksum
+/// never matches.
+fn checksum_matches(path: &Path, expected: &Value) -> Result<bool> {
+    let Some(want) = expected.as_str() else {
+        return Ok(false);
+    };
+    let got = sha256_file(path).map_err(|e| Error::other(format!("{} could not be read ({})", file_name(path), os_text(&e))))?;
+    Ok(want == got)
 }
 
 /// A manifest key must be a relative path inside the bundle: no absolute path, no '..'.
@@ -121,33 +147,44 @@ fn unsafe_key(rel: &str) -> Option<String> {
     None
 }
 
-/// Every entry under the folder, sorted by path. It does not look inside symbolic links.
-fn entries(root: &Path) -> Vec<PathBuf> {
+/// Every entry under the folder, sorted by path. It does not look inside symbolic links. Error when a folder cannot be
+/// read.
+fn entries(root: &Path) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        let Ok(read) = fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in read.flatten() {
+        let read = fs::read_dir(&folder)
+            .map_err(|e| Error::other(format!("{} could not be read ({})", file_name(&folder), os_text(&e))))?;
+        for entry in read {
+            let entry = entry.map_err(|e| Error::other(format!("a file could not be read ({})", os_text(&e))))?;
             let path = entry.path();
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let file_type = entry
+                .file_type()
+                .map_err(|e| Error::other(format!("{} could not be read ({})", file_name(&path), os_text(&e))))?;
+            if file_type.is_dir() {
                 folders.push(path.clone());
             }
             found.push(path);
         }
     }
     found.sort();
-    found
+    Ok(found)
 }
 
-/// The path inside the bundle, with '/' between the parts (what the manifest uses).
-fn relative_text(bundle: &Path, path: &Path) -> String {
+/// The path inside the bundle, with '/' between the parts (what the manifest uses), and whether every part is UTF-8.
+/// A part that is not UTF-8 shows its lossy text.
+fn relative_text(bundle: &Path, path: &Path) -> (String, bool) {
     let rel = path.strip_prefix(bundle).unwrap_or(path);
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut utf8 = true;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| {
+            let part = c.as_os_str();
+            utf8 &= part.to_str().is_some();
+            part.to_string_lossy().into_owned()
+        })
+        .collect();
+    (parts.join("/"), utf8)
 }
 
 fn file_name(path: &Path) -> String {
@@ -194,7 +231,7 @@ impl Foundry for DryRunFoundry {
     }
 
     fn submit(&self, order_id: &str, bundle_dir: &Path, attempt: i64) -> Result<FoundryAnswer> {
-        let problems = manifest_findings(bundle_dir);
+        let problems = manifest_findings(bundle_dir)?;
         if !problems.is_empty() {
             return Ok(rejected(&problems));
         }
@@ -216,9 +253,10 @@ impl Foundry for DryRunFoundry {
     }
 }
 
-/// Checks the manifest and runs precheck_gds.py on every GDSII file in the bundle.
+/// Checks the manifest and runs precheck_gds.py on every GDSII file in the bundle, each as a job of the memory guard.
 pub struct LocalPrecheckFoundry {
     machine: Arc<Machine>,
+    guard: Arc<Guard>,
     timeout: Duration,
 }
 
@@ -228,7 +266,7 @@ impl Foundry for LocalPrecheckFoundry {
     }
 
     fn submit(&self, _order_id: &str, bundle_dir: &Path, _attempt: i64) -> Result<FoundryAnswer> {
-        let layout: Vec<PathBuf> = entries(bundle_dir)
+        let layout: Vec<PathBuf> = entries(bundle_dir)?
             .into_iter()
             .filter(|p| p.is_file() && LAYOUT_SUFFIXES.contains(&suffix_of(&file_name(p)).as_str()))
             .collect();
@@ -238,7 +276,7 @@ impl Foundry for LocalPrecheckFoundry {
                 report: NO_GDS_REPORT.into(),
             });
         }
-        let mut problems = manifest_findings(bundle_dir);
+        let mut problems = manifest_findings(bundle_dir)?;
         let mut skipped: Vec<String> = Vec::new();
         for path in &layout {
             let name = file_name(path);
@@ -246,7 +284,7 @@ impl Foundry for LocalPrecheckFoundry {
                 skipped.push(format!("{name}: OASIS files are not checked locally"));
                 continue;
             }
-            let (problem, notes) = precheck_one(&self.machine, path, self.timeout);
+            let (problem, notes) = self.precheck_one(path)?;
             problems.extend(problem);
             skipped.extend(notes);
         }
@@ -269,6 +307,43 @@ impl Foundry for LocalPrecheckFoundry {
     }
 }
 
+impl LocalPrecheckFoundry {
+    /// Runs precheck_gds.py on one file, as a job of the guard. Returns (a problem or None, notes about the checks that
+    /// were skipped). Error when the guard stopped the program for using too much memory.
+    fn precheck_one(&self, path: &Path) -> Result<(Option<String>, Vec<String>)> {
+        let name = file_name(path);
+        let Some(job) = self.guard.start(Kind::Test, "precheck", None, None) else {
+            return Err(Error::other(format!("{name}: the precheck could not start")));
+        };
+        let script = self.machine.root.join(PRECHECK_SCRIPT);
+        let args = [
+            script.to_string_lossy().into_owned(),
+            "--gds".into(),
+            path.to_string_lossy().into_owned(),
+        ];
+        let kills = job.memory_kills();
+        let got = match capture(&job, &self.machine, &self.machine.lab_python(), &args, self.timeout) {
+            Ok(got) => got,
+            Err(e) => {
+                return Ok((
+                    Some(format!("{name}: the precheck could not run ({})", os_text(&e))),
+                    Vec::new(),
+                ));
+            }
+        };
+        if job.memory_kills() > kills && matches!(got.exit, Some(-9) | Some(137)) {
+            return Err(Error::other(format!(
+                "{name}: the precheck needed more memory than one program may use here ({:.1} GB).",
+                job.limit() as f64 / GB as f64
+            )));
+        }
+        if got.timed_out {
+            return Ok((Some(format!("{name}: the precheck timed out")), Vec::new()));
+        }
+        Ok(read_result(&name, &got.stdout))
+    }
+}
+
 /// Nothing is sent. A person uploads the bundle and records the answer.
 pub struct ManualFoundry;
 
@@ -285,94 +360,116 @@ impl Foundry for ManualFoundry {
     }
 }
 
-enum RunError {
-    TimedOut,
-    CouldNotRun(String),
+/// What a finished precheck program left: its exit code, what it printed, and whether the time limit stopped it.
+struct Captured {
+    exit: Option<i64>,
+    stdout: Vec<u8>,
+    timed_out: bool,
 }
 
-/// The OS's words for an error, without the code at the end.
-fn os_text(e: &std::io::Error) -> String {
-    let text = e.to_string();
-    match text.find(" (os error") {
-        Some(i) => text[..i].to_string(),
-        None => text,
-    }
-}
-
-/// Runs a program with the machine's environment and returns its stdout. The program and everything it starts are
-/// killed when the time is over.
-fn run_capture(machine: &Machine, program: &str, args: &[String], timeout: Duration) -> std::result::Result<String, RunError> {
+/// Runs a program as a job of the guard, in its own process group, with the machine's environment. The output and the
+/// exit must both come by the deadline. Otherwise the group is killed and the answer is a time limit: the output of a
+/// grandchild that holds the pipe is not waited for.
+fn capture(job: &Job, machine: &Machine, program: &str, args: &[String], timeout: Duration) -> io::Result<Captured> {
     let program = machine.which(program).unwrap_or_else(|| program.to_string());
-    let mut child = Command::new(&program)
+    let mut command = Command::new(&program);
+    command
         .args(args)
         .env_clear()
         .envs(&machine.env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| RunError::CouldNotRun(os_text(&e)))?;
-    let mut stdout = child.stdout.take();
-    let reader = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(out) = stdout.as_mut() {
-            let _ = out.read_to_end(&mut buf);
-        }
-        buf
-    });
+        .process_group(0);
+    job.enter(&mut command);
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let out = bytes_of(child.stdout.take());
     let deadline = Instant::now() + timeout;
+    if let Ok(stdout) = out.recv_timeout(left(deadline)) {
+        if let Some(status) = wait_until(&mut child, deadline)? {
+            return Ok(Captured {
+                exit: exit_code(&status),
+                stdout,
+                timed_out: false,
+            });
+        }
+    }
+    kill_group(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(Captured {
+        exit: None,
+        stdout: Vec::new(),
+        timed_out: true,
+    })
+}
+
+/// Reads a pipe to its end on a thread of its own; the bytes come through the channel.
+fn bytes_of<R: Read + Send + 'static>(pipe: Option<R>) -> Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+/// Waits for the child until the deadline. None when it is still running then.
+fn wait_until(child: &mut std::process::Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
     loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(e) => return Err(RunError::CouldNotRun(os_text(&e))),
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
         if Instant::now() >= deadline {
-            kill_group(child.id());
-            let _ = child.wait();
-            let _ = reader.join();
-            return Err(RunError::TimedOut);
+            return Ok(None);
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(5));
     }
-    let out = reader.join().unwrap_or_default();
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Kills the process group that the child leads (the child was started as its own group).
+/// The exit code, or minus the signal that ended the program.
+fn exit_code(status: &ExitStatus) -> Option<i64> {
+    status
+        .code()
+        .map(i64::from)
+        .or_else(|| status.signal().map(|s| -i64::from(s)))
+}
+
+/// Kills the process group, so the programs the precheck started die with it. Nothing to do when it is gone.
 fn kill_group(pid: u32) {
-    // SAFETY: killpg only sends a signal; a group that has already ended is an error that is ignored.
-    unsafe {
-        libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: killpg only sends a signal; a group that is gone gives ESRCH, which is ignored
+        unsafe {
+            libc::killpg(pid, libc::SIGKILL);
+        }
     }
 }
 
-/// Runs precheck_gds.py on one file. Returns (a problem or None, notes about the checks that were skipped).
-fn precheck_one(machine: &Machine, path: &Path, timeout: Duration) -> (Option<String>, Vec<String>) {
-    let name = file_name(path);
-    let script = machine.root.join(PRECHECK_SCRIPT);
-    let args = [
-        script.to_string_lossy().into_owned(),
-        "--gds".into(),
-        path.to_string_lossy().into_owned(),
-    ];
-    let text = match run_capture(machine, &machine.lab_python(), &args, timeout) {
-        Ok(text) => text,
-        Err(RunError::TimedOut) => return (Some(format!("{name}: the precheck timed out")), Vec::new()),
-        Err(RunError::CouldNotRun(why)) => {
-            return (Some(format!("{name}: the precheck could not run ({why})")), Vec::new());
-        }
+/// What precheck_gds.py printed, as the file's problem and the notes about its skipped checks.
+fn read_result(name: &str, out: &[u8]) -> (Option<String>, Vec<String>) {
+    let no_result = || (Some(format!("{name}: the precheck gave no result")), Vec::new());
+    let Ok(text) = std::str::from_utf8(out) else {
+        return no_result();
     };
-    let result: Map<String, Value> = match serde_json::from_str(&text) {
-        Ok(Value::Object(map)) => map,
-        _ => return (Some(format!("{name}: the precheck gave no result")), Vec::new()),
+    let Ok(Value::Object(result)) = py::loads(text) else {
+        return no_result();
     };
-    let checks: Vec<&Map<String, Value>> = result
-        .get("checks")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_object).collect())
-        .unwrap_or_default();
+    let checks: Vec<&Map<String, Value>> = match result.get("checks") {
+        None => Vec::new(),
+        Some(v) if !py::truthy(v) => Vec::new(),
+        Some(Value::Array(items)) => items.iter().filter_map(Value::as_object).collect(),
+        // Python iterates a text or an object and finds no check in it
+        Some(Value::String(_)) | Some(Value::Object(_)) => Vec::new(),
+        Some(_) => return no_result(),
+    };
     let text_of = |c: &Map<String, Value>, key: &str| py::str_of(c.get(key).unwrap_or(&Value::Null));
     if !result.get("ok").is_some_and(py::truthy) {
         let bad: Vec<String> = checks
@@ -395,12 +492,20 @@ fn precheck_one(machine: &Machine, path: &Path, timeout: Duration) -> (Option<St
     (None, notes)
 }
 
-/// Makes the adapter called name, from the blueprint's sim part and the dry run's seed. Error::Invalid for an unknown name.
-pub fn make_foundry(name: &str, sim: Option<&Value>, seed: i64, machine: &Arc<Machine>) -> Result<Box<dyn Foundry>> {
+/// Makes the adapter called name, from the blueprint's sim part and the dry run's seed. The local precheck runs its
+/// programs as jobs of `guard`. Error::Invalid for an unknown name.
+pub fn make_foundry(
+    name: &str,
+    sim: Option<&Value>,
+    seed: i64,
+    machine: &Arc<Machine>,
+    guard: &Arc<Guard>,
+) -> Result<Box<dyn Foundry>> {
     match name {
         "dryrun" => Ok(Box::new(DryRunFoundry { sim: sim.cloned(), seed })),
         "local-precheck" => Ok(Box::new(LocalPrecheckFoundry {
             machine: machine.clone(),
+            guard: guard.clone(),
             timeout: PRECHECK_TIMEOUT,
         })),
         "manual" => Ok(Box::new(ManualFoundry)),

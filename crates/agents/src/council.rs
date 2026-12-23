@@ -25,6 +25,7 @@ use factory_core::contracts::{
 use factory_core::py;
 use factory_core::pyrandom::Random;
 use factory_core::store::Store;
+use factory_core::util::Signal;
 use factory_core::{Error, Result};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
@@ -49,6 +50,8 @@ pub struct Question<'a> {
     pub context: &'a str,
     pub seats: &'a [AgentConfig],
     pub settings: &'a Settings,
+    /// set by the lease keeper when the run is cancelled or its lease is lost: the council stops and records nothing
+    pub cancel: Option<Arc<Signal>>,
 }
 
 /// What the task loop needs from a council. Tests hand in their own.
@@ -129,6 +132,14 @@ fn text_of(value: Option<&Value>) -> String {
     }
 }
 
+/// Error::LeaseLost when the run was cancelled: a council stops between its steps and records no decision.
+fn check_cancel(q: &Question) -> Result<()> {
+    match &q.cancel {
+        Some(signal) if signal.is_set() => Err(Error::LeaseLost("the council was cancelled".into())),
+        _ => Ok(()),
+    }
+}
+
 /// The data of a call that returned ok with an object answer.
 fn usable_data(res: Option<&AgentResult>) -> Option<&Map<String, Value>> {
     res.filter(|r| r.ok).and_then(|r| r.data.as_ref()).and_then(Value::as_object)
@@ -166,7 +177,7 @@ fn label(index: usize) -> String {
 /// Maps a seat's choice onto one of the options: exact (case-insensitive), then the longest option named inside the
 /// choice, then the first option that contains the choice. None when no option matches.
 fn pick_option(choice: &str, options: &[String]) -> Option<String> {
-    let c = choice.trim().to_lowercase();
+    let c = py::strip(choice).to_lowercase();
     if c.is_empty() {
         return None;
     }
@@ -303,6 +314,7 @@ impl Council {
         );
         call.schema = Some((*COUNCIL_ANSWER_SCHEMA).clone());
         call.timeout_s = q.settings.agent_timeout_s;
+        call.cancel = q.cancel.clone();
         call.meta = meta(json!({"council_step": "answer", "options": q.options, "seat": i + 1, "round": round.round}));
         let (res, cost) = self.call(&round.seats[i], q.settings, &call);
         let mut answer = Answer {
@@ -319,7 +331,7 @@ impl Council {
             if let Some(choice) = pick_option(&text_of(data.get("choice")), q.options) {
                 answer.second = second_of(data.get("second"), q.options, &choice);
                 answer.argument = text_of(data.get("argument"));
-                answer.against = text_of(data.get("against")).trim().to_string();
+                answer.against = py::strip(&text_of(data.get("against"))).to_string();
                 answer.choice = Some(choice);
                 answer.failed = false;
             }
@@ -363,13 +375,14 @@ impl Council {
         );
         call.schema = Some((*COUNCIL_RANK_SCHEMA).clone());
         call.timeout_s = q.settings.agent_timeout_s;
+        call.cancel = q.cancel.clone();
         call.meta = meta(json!({"council_step": "rank", "labels": other_labels, "seat": s + 1, "round": round.round}));
         let (res, cost) = self.call(&round.seats[s], q.settings, &call);
         let Some(data) = usable_data(res.as_ref()) else {
             return Ok((None, None, cost));
         };
         let given: Vec<String> = match data.get("ranking") {
-            Some(Value::Array(items)) => items.iter().map(|x| py::str_of(x).trim().to_uppercase()).collect(),
+            Some(Value::Array(items)) => items.iter().map(|x| py::strip(&py::str_of(x)).to_uppercase()).collect(),
             _ => Vec::new(),
         };
         let mut ranking: Vec<String> = Vec::new();
@@ -412,6 +425,7 @@ impl Council {
         );
         call.schema = Some((*COUNCIL_VOTE_SCHEMA).clone());
         call.timeout_s = q.settings.agent_timeout_s;
+        call.cancel = q.cancel.clone();
         call.meta = meta(json!({"council_step": "vote", "options": q.options, "seat": s + 1, "round": round.round}));
         let (res, cost) = self.call(&round.seats[s], q.settings, &call);
         let outage = outage_of(res.as_ref());
@@ -499,11 +513,12 @@ impl Decide for Council {
             round: round_no,
         };
 
+        check_cancel(q)?;
         // Step 1: each seat answers alone.
         let replies = in_parallel(n, |i| self.answer_seat(&round, i))
             .into_iter()
             .collect::<Result<Vec<_>>>()?;
-        let mut cost_usd = replies.iter().fold(0.0, |sum, (_, cost, _)| sum + cost);
+        let mut cost_usd = py::sum(replies.iter().map(|(_, cost, _)| *cost));
         let mut unavailable: BTreeMap<usize, Outage> = BTreeMap::new();
         let mut answers: Vec<Answer> = Vec::with_capacity(n);
         for (i, (answer, _, res)) in replies.into_iter().enumerate() {
@@ -530,11 +545,13 @@ impl Decide for Council {
             .collect();
         let mut rankings: IndexMap<String, Vec<String>> = IndexMap::new();
 
+        check_cancel(q)?;
         wait_if_out_of_service(&unavailable, valid.len(), n, cost_usd)?;
         if !quorum(valid.len(), n) {
             return self.no_quorum(q, &by_label, &rankings, &[], cost_usd);
         }
 
+        check_cancel(q)?;
         // Step 2: each answering seat ranks the other answering seats' answers.
         let ranked = in_parallel(n, |s| self.rank_seat(&round, s, &answers, &valid_labels, &shown))
             .into_iter()
@@ -555,6 +572,7 @@ impl Decide for Council {
             }
         }
 
+        check_cancel(q)?;
         // Step 3: every answering seat votes.
         let voted = in_parallel(n, |s| self.vote_seat(&round, s, &answers, &shown, &rankings))
             .into_iter()
@@ -567,6 +585,7 @@ impl Decide for Council {
             }
             votes.extend(vote);
         }
+        check_cancel(q)?;
         wait_if_out_of_service(&unavailable, votes.len(), n, cost_usd)?;
         if !quorum(votes.len(), n) {
             return self.no_quorum(q, &by_label, &rankings, &votes, cost_usd);
