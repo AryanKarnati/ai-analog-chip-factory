@@ -18,6 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("source"); ap.add_argument("work")
 ap.add_argument("--port", type=int, default=18100)
 ap.add_argument("--only", default="get,bad,settings,orders")
+ap.add_argument("--restore", action="store_true", help="after the start, put the source's rows back (recover undoes leases)")
 args = ap.parse_args()
 T0 = time.time()
 src, work = Path(args.source).resolve(), Path(args.work).resolve()
@@ -35,11 +36,26 @@ def make_copy(dest):
     db.commit(); db.close()
 
 
+def backup(a, b):
+    x, y = sqlite3.connect(a), sqlite3.connect(b)
+    x.backup(y); x.close(); y.close()
+
+
 class Server:
     def __init__(self, name, cmd, port):
         self.name, self.port = name, port
         self.runs = work / f"runs_{name}"
         make_copy(self.runs)
+        if args.restore:
+            # a lease that ran out since the moment was taken would be freed, so each one is given more time
+            db = sqlite3.connect(self.runs / "factory.sqlite")
+            for rowid, text in db.execute("select rowid, state from task_states").fetchall():
+                state = json.loads(text)
+                if state.get("lease_expires"):
+                    state["lease_expires"] = T0 + 800
+                    db.execute("update task_states set state=? where rowid=?", (json.dumps(state), rowid))
+            db.commit(); db.close()
+            backup(self.runs / "factory.sqlite", self.runs / "moment.sqlite")
         env = dict(os.environ, CLAUDE_CODE_BIN="/bin/false")
         self.log = open(work / f"{name}.log", "wb")
         self.proc = subprocess.Popen([*cmd, "serve", "--port", str(port), "--runs", str(self.runs)], cwd=ROOT, env=env,
@@ -47,6 +63,9 @@ class Server:
         for _ in range(200):
             try:
                 socket.create_connection(("127.0.0.1", port), 0.2).close()
+                if args.restore:
+                    self.req("GET", "/api/loops")      # answered only when the start (and its recover) is over
+                    backup(self.runs / "moment.sqlite", self.runs / "factory.sqlite")
                 return
             except OSError:
                 time.sleep(0.1)
@@ -193,12 +212,15 @@ PAGES = None
 
 
 def get_walk():
-    for t in ["/", "/live/graph.html", "/blueprint/", "/api/health", "/api/blueprint", "/api/settings", "/api/orders",
+    for t in ([] if args.restore else ["/", "/live/graph.html", "/blueprint/", "/api/health", "/api/blueprint", "/api/settings", "/api/orders",
               "/api/preflight", "/api/preflight?order=", "/api/loops", "/api/memory", "/favicon.ico", "/docs", "/openapi.json",
               "/redoc", "/blueprint", "/web", "/web/", "/blueprint-src/", "/api", "/api/", "/api/orders/", "/api/settings/",
-              "/live/graph.html/"]:
+              "/live/graph.html/"]):
         both("GET", t)
-    for base, mount in ((ROOT / "web", "/web/"), (ROOT / "parallel/src", "/blueprint-src/")):
+    if args.restore:
+        for t in ["/api/orders", "/api/settings", "/api/loops", "/api/preflight"]:
+            both("GET", t)
+    for base, mount in (() if args.restore else ((ROOT / "web", "/web/"), (ROOT / "parallel/src", "/blueprint-src/"))):
         for p in sorted(base.rglob("*")):
             rel = p.relative_to(base).as_posix()
             both("GET", mount + urllib.parse.quote(rel))
@@ -209,7 +231,7 @@ def get_walk():
         for t in ["", "/spec", "/snapshot", "/tasks", "/rungs", "/council", "/bundle"]:
             both("GET", base + t)
         both("GET", f"/api/preflight?order={oid}")
-        for after in ["0", "5", "200", "999999", "-1", "-999999999999999999999999", "99999999999999999999999", "abc", "",
+        for after in ["0", "5", "200", "999999"] if args.restore else ["0", "5", "200", "999999", "-1", "-999999999999999999999999", "99999999999999999999999", "abc", "",
                       "1.5", "1.0", "1e3", "%2B5", "%205%20", "1_000", "0x10", "%D9%A5", "007", "-0", "true", "5&after=7"]:
             both("GET", f"{base}/snapshot?after={after}")
         tasks = [t["def"]["id"] for t in plain(PYS, base + "/tasks")]
@@ -217,7 +239,7 @@ def get_walk():
             both("GET", f"{base}/tasks/{q(tid)}")
             both("GET", f"{base}/covers/{q(tid)}")
         for page in [r[0] for r in db.execute("select distinct page from entries where order_id=?", (oid,))] + ["nope"]:
-            for query in ["", "?versions=1", "?versions=0", "?versions=-1", "?versions=true", "?versions=false", "?versions=yes",
+            for query in ["", "?versions=1", "?prefix=trace"] if args.restore else ["", "?versions=1", "?versions=0", "?versions=-1", "?versions=true", "?versions=false", "?versions=yes",
                           "?versions=", "?versions=abc", "?versions=2.0", "?prefix=", "?prefix=trace", "?prefix=%25",
                           "?prefix=_", "?prefix=trace-ops%2F&versions=1", "?prefix=TRACE", "?prefix=%E2%9C%93", "?prefix=a+b"]:
                 both("GET", f"{base}/pages/{page}{query}")
@@ -227,7 +249,7 @@ def get_walk():
         ids = [r[0] for r in db.execute("select id from attempts where order_id=?", (oid,))]
         for aid in ids:
             both("GET", f"{base}/attempts/{aid}/transcript")
-        for aid in ids[:8] + ids[-8:]:
+        for aid in [] if args.restore else ids[:8] + ids[-8:]:
             for tail in ["1", "2", "0", "-5", "100000", "100001", "99999999999999999999999", "abc", "", "1.0", "%2B3", "1_0"]:
                 both("GET", f"{base}/attempts/{aid}/transcript?tail={tail}")
         pages = PYS.runs / oid / "pages"
@@ -491,9 +513,14 @@ try:
     only = args.only.split(",")
     orders = [o["id"] for o in plain(PYS, "/api/orders")]
     orders.sort()
+    if args.restore:
+        for server in (PYS, RSS):
+            c = plain(server, f"/api/orders/{orders[0]}/snapshot?after=999999999")["counts"]
+            print(" ", server.name, "sees", c, flush=True)
     if "get" in only:
         get_walk(); print("get walk done", COUNT[0], flush=True)
-        odd_files(orders[0]); print("odd files done", COUNT[0], flush=True)
+        if not args.restore:
+            odd_files(orders[0]); print("odd files done", COUNT[0], flush=True)
     if "bad" in only:
         bad(orders); print("refusals done", COUNT[0], flush=True)
     if "settings" in only:
