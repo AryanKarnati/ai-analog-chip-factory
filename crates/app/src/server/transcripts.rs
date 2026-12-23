@@ -210,8 +210,10 @@ fn break_at(rest: &[u8]) -> Option<usize> {
     }
 }
 
-fn is_continuation(byte: u8) -> bool {
-    (0x80..=0xbf).contains(&byte)
+/// True when a line break starts before `at` and runs past it, so a block that starts at `at` would split it. `bytes` holds
+/// the bytes around `at`.
+fn straddles(bytes: &[u8], at: usize) -> bool {
+    (1..=2).any(|back| at >= back && break_at(&bytes[at - back..]).is_some_and(|len| len > back))
 }
 
 /// A line of a transcript: its first bytes (at most LINE_KEEP) and its whole length.
@@ -275,20 +277,9 @@ impl Backward {
         self.ready.push_back(Line { head, len });
     }
 
-    /// Reads the block before `offset`. It starts where no break or character is cut, then takes the lines it completes.
+    /// Reads the block before `offset`. It starts at a safe cut (see `next_block`), then takes the lines it completes.
     fn fill(&mut self) -> io::Result<()> {
-        let mut start = self.offset.saturating_sub(self.block);
-        let mut block = self.read_span(start, self.offset)?;
-        loop {
-            let cut = matches!(block.first(), Some(&b) if is_continuation(b) || b == b'\n');
-            if start == 0 || !cut {
-                break;
-            }
-            start -= 1;
-            let mut before = self.read_span(start, start + 1)?;
-            before.append(&mut block);
-            block = before;
-        }
+        let (start, mut block) = self.next_block()?;
         self.read += self.offset - start;
         self.offset = start;
 
@@ -320,6 +311,26 @@ impl Backward {
         self.tail.truncate(LINE_KEEP);
         self.tail_len = (first_to - first_from) as u64;
         Ok(())
+    }
+
+    /// The bytes from the last safe cut before `offset` to `offset`, and where they start. A cut is safe when no line break
+    /// starts before it and runs past it (`straddles`). The bytes are read in one block of `self.block` bytes; when none of
+    /// them is a safe cut, the block is made bigger. The bytes before the cut are read again by the next call, so the reading
+    /// costs about as much as the bytes it takes.
+    fn next_block(&mut self) -> io::Result<(u64, Vec<u8>)> {
+        let mut size = self.block.max(3);
+        loop {
+            let from = self.offset.saturating_sub(size);
+            // two bytes before `from` are read too: a break that starts there may run into the block
+            let look = from.saturating_sub(2);
+            let mut bytes = self.read_span(look, self.offset)?;
+            let cut = (from..self.offset).find(|&at| !straddles(&bytes, (at - look) as usize));
+            if let Some(at) = cut {
+                bytes.drain(..(at - look) as usize);
+                return Ok((at, bytes));
+            }
+            size = size.saturating_mul(2);
+        }
     }
 
     fn read_span(&mut self, from: u64, to: u64) -> io::Result<Vec<u8>> {
@@ -389,3 +400,7 @@ pub(crate) fn py_splitlines(text: &str) -> Vec<&str> {
 pub(crate) fn render_all(lines: &[&str]) -> Vec<String> {
     lines.iter().flat_map(|raw| render_line(py::strip(raw))).collect()
 }
+
+#[cfg(test)]
+#[path = "transcripts_tests.rs"]
+mod tests;

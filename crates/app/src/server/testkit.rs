@@ -105,8 +105,22 @@ impl Site {
             }
             None => Body::empty(),
         };
+        self.call(request.body(body).unwrap())
+    }
+    /// A JSON request whose body is the text given, as it is (so that it may hold what a JSON value cannot, such as NaN).
+    pub fn send_text(&self, method: &str, path: &str, text: &str) -> Said {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "testserver")
+            .header("content-type", "application/json")
+            .body(Body::from(text.to_string()))
+            .unwrap();
+        self.call(request)
+    }
+    fn call(&self, request: Request<Body>) -> Said {
         self.runtime.block_on(async {
-            let answer = self.app.router().oneshot(request.body(body).unwrap()).await.unwrap();
+            let answer = self.app.router().oneshot(request).await.unwrap();
             let (status, headers) = (answer.status().as_u16(), answer.headers().clone());
             Said { status, headers, body: answer.into_body().collect().await.unwrap().to_bytes().to_vec() }
         })

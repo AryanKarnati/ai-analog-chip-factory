@@ -1,5 +1,7 @@
 //! Orders: placing, changing, starting and pausing them, their settings, their snapshot, the bundle and the preflight.
 
+use super::zip_folder;
+use chrono::{Datelike, Timelike};
 use crate::server::testkit::{Site, quiet_site, site, site_with};
 use crate::factory::Factory;
 use factory_agents::machine::Machine;
@@ -14,7 +16,7 @@ use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const NO_BUNDLE: &str = "There is no bundle yet. It is made after the tapeout signature.";
 
@@ -389,3 +391,73 @@ fn test_an_order_form_that_is_not_an_object_is_422() {
     let r = site.put(&format!("/api/orders/{oid}/form"), json!(null));
     assert_eq!(r.status, 422);
 }
+
+#[test]
+fn test_a_nan_or_infinity_in_an_order_or_the_settings_is_400_with_a_sentence() {
+    let site = site();
+    let oid = site.order();
+    let sentence = "A number in the request is NaN or Infinity, which is not allowed.";
+    let bodies = [r#"{"preset": "pilot", "budget_usd": NaN}"#, r#"{"budget_usd": Infinity}"#, r#"{"budget_usd": -Infinity}"#];
+    for body in bodies {
+        let r = site.send_text("POST", "/api/orders", body);
+        assert_eq!((r.status, r.detail().as_str()), (400, sentence), "{body}");
+        let r = site.send_text("PUT", &format!("/api/orders/{oid}/form"), body);
+        assert_eq!((r.status, r.detail().as_str()), (400, sentence), "{body}");
+        let r = site.send_text("PUT", &format!("/api/orders/{oid}/settings"), body);
+        assert_eq!((r.status, r.detail().as_str()), (400, sentence), "{body}");
+    }
+    let r = site.send_text("PUT", "/api/settings", r#"{"cap_usd": 1e400}"#);
+    assert_eq!((r.status, r.detail().as_str()), (400, sentence));
+    let r = site.send_text("POST", "/api/orders", r#"{"preset": "pilot", "name": "NaN and Infinity in a text"}"#);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let made = r.json()["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(site.get(&format!("/api/orders/{made}")).json()["name"], "NaN and Infinity in a text");
+}
+
+#[test]
+fn test_a_body_over_32_mb_is_413_with_a_sentence_and_3_mb_is_read() {
+    let site = site();
+    let big = format!(r#"{{"note": "{}"}}"#, "a".repeat(3 << 20));
+    let r = site.send_text("PUT", "/api/settings", &big);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let huge = format!(r#"{{"note": "{}"}}"#, "a".repeat(33 << 20));
+    let r = site.send_text("PUT", "/api/settings", &huge);
+    assert_eq!((r.status, r.detail().as_str()), (413, "The request is larger than 32 MB."), "{}", r.text());
+    assert_eq!(r.json().as_object().map(|o| o.len()), Some(1));
+}
+
+#[test]
+fn test_each_file_of_the_bundle_keeps_its_time_and_its_permission_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("bundle-1");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let (private, program) = (folder.join("chip.gds"), folder.join("sub").join("run.sh"));
+    std::fs::write(&private, "gds").unwrap();
+    std::fs::write(&program, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let when = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options().write(true).open(&private).unwrap().set_modified(when).unwrap();
+
+    let dest = dir.path().join("out.zip");
+    zip_folder(&folder, &dest).unwrap();
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+    let entry = zip.by_name("chip.gds").unwrap();
+    assert_eq!(entry.unix_mode().map(|m| m & 0o777), Some(0o600));
+    let local: chrono::DateTime<chrono::Local> = when.into();
+    let stored = entry.last_modified().unwrap();
+    let got = (stored.year(), stored.month(), stored.day(), stored.hour(), stored.minute(), stored.second());
+    let want = (
+        local.year() as u16,
+        local.month() as u8,
+        local.day() as u8,
+        local.hour() as u8,
+        local.minute() as u8,
+        local.second() as u8,
+    );
+    assert_eq!(got, want);
+    drop(entry);
+    let entry = zip.by_name("sub/run.sh").unwrap();
+    assert_eq!(entry.unix_mode().map(|m| m & 0o777), Some(0o755));
+}
+

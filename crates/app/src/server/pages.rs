@@ -165,8 +165,9 @@ impl Stream for Pieces {
     }
 }
 
-/// The content type Python's `mimetypes` gives for the file's name, as Starlette sends it: a file it does not know is text. An
-/// encoding suffix (.gz, .bz2, .xz, .br) is looked past: "a.tar.gz" is a tar.
+/// The content type Python's `mimetypes` gives for the file's name. A file it does not know is sent as bytes
+/// (`application/octet-stream`), so that a browser saves it rather than shows it, except the text files of the factory's tools
+/// (netlists, logs, HDL), which are text. An encoding suffix (.gz, .bz2, .xz, .br) is looked past: "a.tar.gz" is a tar.
 fn content_type_of(path: &FsPath) -> &'static str {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let inner = ["gz", "bz2", "xz", "br"]
@@ -203,7 +204,12 @@ fn content_type_of(path: &FsPath) -> &'static str {
         "wasm" => "application/wasm",
         "mp4" => "video/mp4",
         "woff2" => "font/woff2",
-        _ => "text/plain",
+        "sh" => "text/x-sh",
+        "tex" => "text/x-tex",
+        "rst" => "text/prs.fallenstein.rst",
+        "jsonld" => "application/ld+json",
+        "txt" | "log" | "sp" | "cir" | "spice" | "v" | "sv" | "toml" | "jsonl" | "lef" | "def" | "lib" => "text/plain",
+        _ => "application/octet-stream",
     }
 }
 
