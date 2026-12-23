@@ -65,7 +65,7 @@ fn runs_again_names_one_or_more_tasks() {
 }
 
 #[test]
-fn joined_reads_a_list_as_English() {
+fn joined_reads_a_list_as_english() {
     assert_eq!(joined(&[]), "");
     assert_eq!(joined(&["a".to_string()]), "a");
     assert_eq!(joined(&["a".to_string(), "b".to_string()]), "a and b");
