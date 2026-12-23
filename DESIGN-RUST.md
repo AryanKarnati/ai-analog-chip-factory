@@ -86,7 +86,9 @@ One lock: the engine uses the store's lock as its own, so the two can never wait
 - A job may start when nothing runs, or when what is set aside plus its own share fits in `total` **and** the computer
   really has half of its share free on top of the floor (3.4).
 - First come, first served. A job that waits says so once: `<label> waits for free memory. It starts by itself.`
-- A cancelled wait ends at once and leaves the line, and so does a wait that ends by a panic.
+- A cancelled wait ends at once and leaves the line, and so does a wait that ends by a panic. A job whose cancel is already
+  set is never let in; after `Guard::stop_all()` no job is let in.
+- The share of a job is taken from the limits at the moment it is let in.
 - `total` is never under 512 MB (and never more than the computer has); `per_job` is never under 256 MB.
 
 The number of loops and approaches can therefore be anything: what does not fit waits.
@@ -99,11 +101,17 @@ One thread looks every half second.
   memory, twice in a row, it stops the largest program of the largest job. This also covers memory that other programs use.
 - **Without control groups:** it also measures each job (every program started by it, found through `/proc`), and stops the
   largest program of a job over `per_job`, or of the largest job when all together are over `total`.
-- A program's memory is its anonymous pages and its shared pages (`RssAnon` + `RssShmem`). A job's programs are found by the
+- A program's memory is its anonymous pages and its shared pages (`RssAnon` + `RssShmem`), plus the blocks of the files it
+  holds open in `/memfd:` and `/dev/shm` (each file once per job, and not again for a file it maps, whose pages are counted
+  already). A job's programs are found by the
   pids its commands wrote to a pipe, their descendants, every program that carries the job's tag (`FACTORY_JOB`, so a double
   fork is still found), and those seen at the last look.
-- Stopping a job without control groups: its programs get `SIGSTOP` round by round until a look finds no new one (at most 10
-  rounds), then `SIGKILL`. `Guard::stop_all` stops every running job this way (or with `cgroup.kill`).
+- Stopping a job without control groups: its programs get `SIGSTOP` round by round until three looks in a row, 2 ms apart,
+  find no new one (at most 10 rounds and 200 ms), then `SIGKILL` for each program found and for each process group of
+  them (never the factory's own group), then one look more that kills whatever started meanwhile. Stopping is the same for
+  a job and for the programs an earlier factory left behind. A pid is signalled only when its start time is still the
+  one seen. `Guard::stop_all` stops every running job this way (or with `cgroup.kill`), and no job is let in after it.
+- The look reads `/proc` only when a job without a control group is running; a job with a group is measured by its group.
 
 ### 3.5 What is shown
 
@@ -121,8 +129,10 @@ since the factory started. Sizes are GB (1024³ bytes) with one decimal.
 ### 3.6 After a crash (`crash`)
 
 `runs/factory.lock` is locked while a factory works in the folder, so two can never work on the same orders. It holds
-`{"pid", "address", "started_at", "seen_at", "clean"}`; `seen_at` is renewed once a minute, `clean` becomes true when the
-factory stops as it should. When the factory starts and finds `clean` false, the last one was cut off. Then every **live**
+`{"pid", "address", "started_at", "seen_at", "clean", "jobs", "mark", "folder", "inode", "pid_started"}`; `seen_at` is
+renewed once a minute, `clean` becomes true when the factory stops as it should. A cut off factory's programs are stopped
+only when the note is its own: the same folder and lock file, and its process gone (an old note without those fields counts
+only when its pid is gone). When the factory starts and finds `clean` false, the last one was cut off. Then every **live**
 order that was running is paused, with a note that says so, and waits for a person to press Start. A dry run goes on by
 itself. After a normal stop, all orders go on by themselves, as before. A folder without the file (its last factory was
 the one in Python) is treated like one that was cut off.
@@ -132,6 +142,11 @@ programs). When the note of a cut off factory is found, the lock is held and fir
 jobs' group (only when the folder has the shape of a factory scope), then every program of this user with its mark. An
 empty or unreadable note is a cut off factory. A panic is no clean end. The note is written from the start, then cut to its
 length, so a cut in between never leaves it empty.
+
+### 3.7 Known limits of the guard
+
+- Without control groups, a file in `/dev/shm` that a job leaves behind stays charged to the jobs' group after the job ends:
+  it is counted until someone removes it. The sandbox gives each command its own `/dev/shm`, so this happens only without it.
 
 ## 4. Other rules that keep memory and the plan's allowance low
 

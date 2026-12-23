@@ -132,6 +132,9 @@ impl Guard {
         cancel: Option<&Signal>,
         on_wait: Option<&dyn Fn(&str)>,
     ) -> Option<Job> {
+        if self.shared.book.lock().closed {
+            return None;
+        }
         if self.shared.off {
             let rec = Arc::new(JobRec::new(0, label, kind, 0, 0, None));
             return Some(Job { rec, shared: self.shared.clone() });
@@ -156,6 +159,7 @@ impl Guard {
 
     /// Stops every program of every running job at once (a second Ctrl+C).
     pub fn stop_all(&self) {
+        self.shared.close();
         if self.shared.off {
             return;
         }
@@ -377,4 +381,16 @@ mod tests;
 #[cfg(test)]
 pub(crate) fn guard_with_probe(limits: Limits, probe: queue::Probe) -> Arc<Guard> {
     Arc::new(Guard { shared: Shared::new(limits, None, probe, false) })
+}
+
+/// A guard whose jobs get control groups in `jobs` (a plain folder in the tests).
+#[cfg(test)]
+pub(crate) fn guard_with_groups(limits: Limits, jobs: PathBuf, probe: queue::Probe) -> Arc<Guard> {
+    Arc::new(Guard { shared: Shared::new(limits, Some(jobs), probe, false) })
+}
+
+/// A computer with plenty of free memory.
+#[cfg(test)]
+pub(crate) fn calm_probe() -> queue::Probe {
+    Arc::new(|| Some(queue::Meminfo { total: 8 * GB, available: 6 * GB }))
 }

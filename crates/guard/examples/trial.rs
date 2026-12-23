@@ -174,7 +174,7 @@ fn left_over(guard: &Arc<Guard>, place: Place, cleared: bool) -> Value {
     let (mut child, pid) = spawn_in(&job, script);
     let jobs = job.group_dir().and_then(|g| g.parent().map(|p| p.display().to_string()));
     let dir = tempfile::tempdir().expect("a folder");
-    let note = json!({"pid": 1, "address": "http://left", "started_at": 1.0, "seen_at": 1.0, "clean": false,
+    let note = json!({"pid": 999_999_999, "address": "http://left", "started_at": 1.0, "seen_at": 1.0, "clean": false,
                       "jobs": jobs, "mark": guard.mark()});
     std::fs::write(dir.path().join("factory.lock"), note.to_string()).expect("the note");
     let cut_off = match RunLock::take(dir.path(), "http://new", &place) {

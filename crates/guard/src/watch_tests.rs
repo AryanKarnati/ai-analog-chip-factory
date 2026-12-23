@@ -1,6 +1,7 @@
 use super::*;
 use crate::queue::{Meminfo, Probe};
-use crate::{guard_with_probe, Kind, Limits, GB, MB};
+use crate::{calm_probe, guard_with_probe, Kind, Limits, GB, MB};
+use std::cell::Cell;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
@@ -9,7 +10,7 @@ use std::time::Duration;
 /// A python3 program that holds `mb` megabytes and waits.
 fn holding(mb: u64) -> Command {
     let mut command = Command::new("python3");
-    command.arg("-c").arg(format!("import time; x = bytearray(b'x') * ({mb} << 20); time.sleep(60)"));
+    command.arg("-c").arg(format!("import time; x = bytearray(b'x') * ({mb} << 20); time.sleep(6)"));
     command
 }
 
@@ -89,10 +90,278 @@ fn test_memory_in_shared_mappings_is_counted_too() {
     let mut shared = Command::new("python3");
     shared.arg("-c").arg(
         "import mmap, time; m = mmap.mmap(-1, 60 << 20, flags=mmap.MAP_SHARED | mmap.MAP_ANONYMOUS); \
-         m.write(b'x' * (60 << 20)); time.sleep(30)",
+         m.write(b'x' * (60 << 20)); time.sleep(6)",
     );
     let child = KillOnDrop(shared.spawn().expect("spawns"));
     std::thread::sleep(Duration::from_millis(1500));
-    let mem = memory_of_pid(child.0.id() as i32).expect("the process has a status");
+    let mem = memory_of(child.0.id() as i32).expect("the process has a status");
     assert!(mem >= 50 * MB, "shared pages must count: {mem}");
+}
+
+/// Looks at the jobs (as the watch does every half second) until `done` says so, for at most 10 seconds.
+fn looks_until(guard: &crate::Guard, mut done: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut watcher = Watcher::default();
+    while !done() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        watcher.tick(&guard.shared);
+    }
+}
+
+/// How many programs of a job are alive now, counted by their tag.
+fn tagged_alive(mark: &str, job: u64) -> usize {
+    scan(mark).jobs.values().filter(|id| **id == job).count()
+}
+
+/// How many of the children ended by a signal (after a short wait for them).
+fn killed_by_signal(children: &mut [KillOnDrop]) -> usize {
+    std::thread::sleep(Duration::from_millis(300));
+    children.iter_mut().filter_map(|c| c.0.try_wait().ok().flatten()).filter(|s| s.signal().is_some()).count()
+}
+
+fn sleeping(seconds: u32) -> Command {
+    let mut command = Command::new("sleep");
+    command.arg(seconds.to_string());
+    command
+}
+
+#[test]
+fn test_stop_all_ends_a_shell_that_forks_and_exits_in_a_loop() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 2 * GB }, calm_probe());
+    let job = guard.start(Kind::Test, "forker", None, None).expect("starts");
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg("while :; do (sleep 5 &); done");
+    job.enter(&mut shell);
+    let mut root = KillOnDrop(shell.spawn().expect("sh starts"));
+    std::thread::sleep(Duration::from_millis(300));
+    let id = job.rec.id;
+    assert!(tagged_alive(&guard.mark(), id) > 1, "the loop has started programs");
+    guard.stop_all();
+    assert_eq!(tagged_alive(&guard.mark(), id), 0, "no program of the job is left");
+    assert_eq!(ended_by_signal(&mut root.0), Some(libc::SIGKILL));
+}
+
+#[test]
+fn test_stop_marked_ends_a_shell_loop_left_by_an_earlier_factory() {
+    let mark = "5eed5eed5eed5eed";
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg("while :; do sleep 5 & sleep 0.004; done").env(TAG, format!("{mark}-7"));
+    let mut root = KillOnDrop(shell.spawn().expect("sh starts"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(tagged_alive(mark, 7) > 1, "the loop has started programs");
+    stop_marked(mark);
+    assert_eq!(tagged_alive(mark, 7), 0, "no program with the mark is left");
+    assert_eq!(ended_by_signal(&mut root.0), Some(libc::SIGKILL));
+}
+
+#[test]
+fn test_a_program_found_is_stopped_before_it_is_killed() {
+    let mut child = KillOnDrop(sleeping(6).spawn().expect("sleep starts"));
+    let pid = child.0.id() as i32;
+    let mut first = proc_now(pid);
+    let mut states = Vec::new();
+    let mut find = || {
+        states.push(read_stat(pid).map(|s| s.state));
+        first.take().into_iter().collect::<Vec<Proc>>()
+    };
+    stop_found(&mut find);
+    assert!(states.contains(&Some('T')), "the program was stopped first: {states:?}");
+    assert_eq!(ended_by_signal(&mut child.0), Some(libc::SIGKILL));
+}
+
+#[test]
+fn test_a_pid_that_is_another_program_now_is_not_signalled() {
+    let mut child = KillOnDrop(sleeping(6).spawn().expect("sleep starts"));
+    let real = proc_now(child.0.id() as i32).expect("alive");
+    let other = Proc { start: real.start + 1, ..real };
+    assert!(!signal_if_same(other, libc::SIGKILL));
+    assert!(still_running(&mut child.0), "the other program is kept");
+}
+
+#[test]
+fn test_stop_looks_again_while_new_programs_appear() {
+    // Each of the first three looks finds a program that was not there before: the stop must look on, round after round.
+    let mut started: Vec<KillOnDrop> = Vec::new();
+    let mut fresh_programs = 0;
+    let mut find = || {
+        if fresh_programs < 3 {
+            fresh_programs += 1;
+            let child = sleeping(6).spawn().expect("sleep starts");
+            let pid = child.id() as i32;
+            started.push(KillOnDrop(child));
+            return proc_now(pid).into_iter().collect::<Vec<Proc>>();
+        }
+        Vec::new()
+    };
+    stop_found(&mut find);
+    assert!(ROUNDS.with(Cell::get) >= 3, "one round for each new program: {}", ROUNDS.with(Cell::get));
+    for child in started.iter_mut() {
+        assert_eq!(ended_by_signal(&mut child.0), Some(libc::SIGKILL), "every program found is killed");
+    }
+}
+
+#[test]
+fn test_a_program_seen_at_the_last_look_is_stopped_after_its_parent_ended() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 2 * GB }, calm_probe());
+    let job = guard.start(Kind::Test, "orphan", None, None).expect("starts");
+    let mut shell = Command::new("sh");
+    shell.arg("-c").arg("env -i sleep 6 & sleep 6");
+    job.enter(&mut shell);
+    let mut root = shell.spawn().expect("sh starts");
+    let root_pid = root.id() as i32;
+    std::thread::sleep(Duration::from_millis(300));
+    Watcher::default().tick(&guard.shared);
+    let seen: Vec<Proc> = job.rec.watch.lock().seen.clone();
+    let mark = guard.mark();
+    let orphan = seen.iter().copied().find(|p| p.pid != root_pid && tagged_job(p.pid, &mark).is_none());
+    let orphan = orphan.expect("the untagged program is seen at the look");
+    // SAFETY: the pid is the shell this test started; it is killed and reaped here.
+    unsafe { libc::kill(root_pid, libc::SIGKILL) };
+    let _ = root.wait();
+    std::thread::sleep(Duration::from_millis(100));
+    job.stop();
+    let gone = read_stat(orphan.pid).is_none_or(|s| s.start != orphan.start || s.state == 'Z');
+    assert!(gone, "the program that was seen is still stopped");
+}
+
+#[test]
+fn test_only_the_tag_of_this_factory_counts() {
+    let mut child = KillOnDrop(
+        sleeping(6).env(TAG, "0123456789abcdef-4").spawn().expect("sleep starts"),
+    );
+    let pid = child.0.id() as i32;
+    // The environment of a process that was just started may still be the parent's for a moment.
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while tagged_job(pid, "0123456789abcdef").is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(tagged_job(pid, "0123456789abcdef"), Some(4));
+    assert_eq!(tagged_job(pid, queue::process_mark()), None, "a tag of another factory is not ours");
+    let _ = child.0.kill();
+}
+
+#[test]
+fn test_memory_in_a_memfd_counts_for_a_job_without_a_group() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 256 * MB }, calm_probe());
+    let job = guard.start(Kind::Test, "memfd", None, None).expect("starts");
+    let mut program = Command::new("python3");
+    program.arg("-c").arg(
+        "import os, time\nfd = os.memfd_create('blob')\nfor _ in range(300): os.write(fd, b'x' * (1 << 20))\ntime.sleep(6)",
+    );
+    job.enter(&mut program);
+    let mut child = KillOnDrop(program.spawn().expect("python starts"));
+    looks_until(&guard, || job.memory_kills() > 0);
+    assert_eq!(ended_by_signal(&mut child.0), Some(libc::SIGKILL), "300 MB in a memfd is over the 256 MB limit");
+}
+
+#[test]
+fn test_a_memfd_that_a_program_maps_is_counted_once() {
+    let mut program = Command::new("python3");
+    program.arg("-c").arg(
+        "import os, mmap, time\nfd = os.memfd_create('blob')\nos.ftruncate(fd, 100 << 20)\n\
+         m = mmap.mmap(fd, 100 << 20)\nchunk = b'x' * (1 << 20)\nfor i in range(100): m[i << 20:(i + 1) << 20] = chunk\n\
+         time.sleep(6)",
+    );
+    let mut child = KillOnDrop(program.spawn().expect("python starts"));
+    std::thread::sleep(Duration::from_millis(1500));
+    let pid = child.0.id() as i32;
+    let programs = watched_programs(vec![proc_now(pid).expect("alive")]);
+    let mem = programs[0].mem;
+    assert!(mem >= 90 * MB && mem < 150 * MB, "about 100 MB, not twice: {mem}");
+    let _ = child.0.kill();
+}
+
+#[test]
+fn test_a_job_over_its_limit_loses_programs_until_it_is_under() {
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 100 * MB }, calm_probe());
+    let job = guard.start(Kind::Test, "many", None, None).expect("starts");
+    let mut kids = Vec::new();
+    for _ in 0..4 {
+        let mut program = holding(40);
+        job.enter(&mut program);
+        kids.push(KillOnDrop(program.spawn().expect("python starts")));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    Watcher::default().tick(&guard.shared);
+    assert_eq!(killed_by_signal(&mut kids), 2, "160 MB over 100 MB: two programs stop, 80 MB is left");
+    assert_eq!(job.memory_kills(), 2);
+}
+
+#[test]
+fn test_the_total_is_kept_by_stopping_programs_until_it_is_under() {
+    let guard = guard_with_probe(Limits { total: 300 * MB, per_job: GB }, calm_probe());
+    let job = guard.start(Kind::Test, "pair", None, None).expect("starts");
+    let mut kids = Vec::new();
+    for _ in 0..2 {
+        let mut program = holding(160);
+        job.enter(&mut program);
+        kids.push(KillOnDrop(program.spawn().expect("python starts")));
+    }
+    looks_until(&guard, || job.memory_kills() > 0);
+    assert_eq!(killed_by_signal(&mut kids), 1, "320 MB over the 300 MB total: one program stops");
+    assert_eq!(job.memory_kills(), 1);
+}
+
+#[test]
+fn test_a_panic_in_a_look_is_noted_once_and_the_watch_goes_on() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let failing = fail.clone();
+    let probe: Probe = Arc::new(move || {
+        if failing.load(Ordering::SeqCst) {
+            panic!("the probe fails");
+        }
+        Some(Meminfo { total: 8 * GB, available: 6 * GB })
+    });
+    let guard = guard_with_probe(Limits { total: 4 * GB, per_job: 2 * GB }, probe);
+    let mut watcher = Watcher::default();
+    let mut noted = false;
+    assert!(watcher.look(&guard.shared, &mut noted), "the panic is caught and noted");
+    fail.store(false, Ordering::SeqCst);
+    assert!(!watcher.look(&guard.shared, &mut noted), "the next look runs");
+    fail.store(true, Ordering::SeqCst);
+    assert!(!watcher.look(&guard.shared, &mut noted), "a second panic is not noted again");
+    assert!(noted);
+}
+
+#[test]
+fn test_a_look_reads_the_process_table_only_for_jobs_without_a_group() {
+    let limits = Limits { total: 4 * GB, per_job: 2 * GB };
+    let jobs = tempfile::tempdir().unwrap();
+    let grouped = crate::guard_with_groups(limits, jobs.path().to_path_buf(), calm_probe());
+    let _job = grouped.start(Kind::Test, "grouped", None, None).expect("starts");
+    let mut watcher = Watcher::default();
+    let before = SCANS.with(Cell::get);
+    watcher.tick(&grouped.shared);
+    assert_eq!(SCANS.with(Cell::get), before, "a job with a group needs no look over the computer");
+
+    let plain = guard_with_probe(limits, calm_probe());
+    let _other = plain.start(Kind::Test, "plain", None, None).expect("starts");
+    let before = SCANS.with(Cell::get);
+    watcher.tick(&plain.shared);
+    assert!(SCANS.with(Cell::get) > before, "a job without a group is looked for");
+}
+
+/// Prints what one look costs, with a job that has a group: the look as it is, and a full look over the computer
+/// (what every look cost before). Run with --ignored --nocapture.
+#[test]
+#[ignore]
+fn measure_one_look() {
+    let limits = Limits { total: 4 * GB, per_job: 2 * GB };
+    let jobs = tempfile::tempdir().unwrap();
+    let grouped = crate::guard_with_groups(limits, jobs.path().to_path_buf(), calm_probe());
+    let _job = grouped.start(Kind::Test, "grouped", None, None).expect("starts");
+    let mut watcher = Watcher::default();
+    let runs = 200;
+    let started = std::time::Instant::now();
+    for _ in 0..runs {
+        watcher.tick(&grouped.shared);
+    }
+    let with_group = started.elapsed() / runs;
+    let started = std::time::Instant::now();
+    for _ in 0..runs {
+        let _ = scan(&grouped.shared.mark);
+    }
+    let full_look = started.elapsed() / runs;
+    let processes = fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())).count()).unwrap_or(0);
+    println!("processes {processes}: one look with a job with a group {with_group:?}; one look over the computer {full_look:?}");
 }
