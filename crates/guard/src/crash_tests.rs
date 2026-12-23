@@ -130,7 +130,7 @@ fn test_only_the_folder_shape_of_a_factory_scope_is_stopped() {
 fn tagged_sleep(tag: &str) -> Child {
     Command::new("sh")
         .arg("-c")
-        .arg("sleep 60")
+        .arg("exec sleep 60")
         .env(watch::TAG, tag)
         .spawn()
         .expect("sh starts")
