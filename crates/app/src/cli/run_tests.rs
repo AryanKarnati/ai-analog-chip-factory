@@ -3,10 +3,12 @@
 
 use super::*;
 use super::super::Command;
+use super::super::serve::waiting_for_start;
 use super::super::testkit::{args, factory, fake_computer, shell, shell_on, with_console};
 use crate::factory::CUT_OFF;
 use factory_agents::machine::Machine;
 use factory_core::contracts::{OrderStatus, Settings};
+use factory_core::Error;
 use factory_core::presets::{order_form, settings_preset};
 use factory_core::store::Store;
 use factory_guard::crash::RunLock;
@@ -25,8 +27,13 @@ impl Work for Idle {
 
 /// `run` of the line with loops that do nothing. Gives back the result and what was printed (out, err).
 fn run_idle(machine: &Arc<Machine>, line: &[&str]) -> (Result<bool>, String, String) {
+    run_checked(machine, line, &check_here)
+}
+
+/// `run_idle` with the check of this computer chosen by the test.
+fn run_checked(machine: &Arc<Machine>, line: &[&str], check: &dyn Fn(&Factory, &str) -> Result<()>) -> (Result<bool>, String, String) {
     let Command::Run(run) = args(line) else { panic!("not run") };
-    with_console(machine, |con| run_as(&run, Place::Watch, con, &|_| -> Arc<dyn Work> { Arc::new(Idle) }))
+    with_console(machine, |con| run_as(&run, Place::Watch, con, &|_| -> Arc<dyn Work> { Arc::new(Idle) }, check))
 }
 
 /// Follows the order of `line` through the snapshots that `snapshot` gives, with nothing to sign and no stop.
@@ -110,12 +117,17 @@ fn test_auto_sign_signs_each_waiting_person_task_and_nothing_else() {
 
 #[test]
 fn test_a_second_run_in_the_same_folder_is_refused_with_the_address_of_the_first_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let runs = dir.path().join("runs");
-    let (_first, _) = RunLock::take(&runs, "http://127.0.0.1:8765/", &Place::Watch).unwrap();
-    let said = shell(&["run", "order-1", "--runs", &runs_text(&runs)]);
-    assert_eq!(said.code, 1);
-    assert!(said.err.contains("http://127.0.0.1:8765/"), "{}", said.err);
+    for (address, advice) in [
+        ("http://127.0.0.1:8765/", "Use its website, or stop it first."),
+        ("./run.sh run order-2", "Stop it first, or wait until it has finished."),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let (_first, _) = RunLock::take(&runs, address, &Place::Watch).unwrap();
+        let said = shell(&["run", "order-1", "--runs", &runs_text(&runs)]);
+        assert_eq!(said.code, 1);
+        assert!(said.err.contains(address) && said.err.contains(advice), "{}", said.err);
+    }
 }
 
 #[test]
@@ -135,7 +147,7 @@ fn test_after_a_crash_the_other_live_orders_are_paused_and_this_one_runs() {
 
     let (result, out, _) = run_idle(&machine, &["run", &dry, "--timeout", "0.2", "--runs", &runs_text(&runs)]);
     assert!(!result.unwrap());
-    assert!(out.contains(&waiting_line(&live)), "{out}");
+    assert!(out.contains(&waiting_for_start(&live)), "{out}");
     let (status, note) = order_status(&runs, &live);
     assert_eq!(status, OrderStatus::Paused);
     assert!(note.starts_with(CUT_OFF), "{note}");
@@ -238,17 +250,96 @@ fn test_a_live_order_whose_checks_are_all_ready_still_waits_for_yes() {
 
 #[test]
 fn test_a_failing_machine_check_never_stops_the_run() {
-    // The check of this computer fails for an order that does not exist (the engine refuses it). The factory drops that
-    // error: the check is information for the person, and a run goes on without it.
     let dir = tempfile::tempdir().unwrap();
     let runs = dir.path().join("runs");
-    let f = factory(&runs);
-    f.check_machine("order-404");
     let machine = fake_computer(&dir.path().join("pc"), &[], &[]);
+    let f = factory(&runs);
     let id = f.engine.place_order(&order_form(&json!({"preset": "pilot"})).unwrap()).unwrap();
     f.engine.set_order_status(&id, OrderStatus::Paused, "").unwrap();
     drop(f);
-    let (result, _, _) = run_idle(&machine, &["run", &id, "--timeout", "0.2", "--runs", &runs_text(&runs)]);
-    assert!(!result.unwrap(), "timed out, not refused");
+    let broken = |_: &Factory, _: &str| -> Result<()> { Err(Error::other("the tools could not be read")) };
+    let (result, _, _) = run_checked(&machine, &["run", &id, "--timeout", "0.2", "--runs", &runs_text(&runs)], &broken);
+    assert!(!result.unwrap(), "timed out, not ended by the check");
     assert_eq!(order_status(&runs, &id).0, OrderStatus::Running);
+}
+
+#[test]
+fn test_run_checks_this_computer_once_for_a_paused_order_and_not_for_a_running_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let machine = fake_computer(&dir.path().join("pc"), &[], &[]);
+    let f = factory(&runs);
+    let form = order_form(&json!({"preset": "pilot"})).unwrap();
+    let paused = f.engine.place_order(&form).unwrap();
+    f.engine.set_order_status(&paused, OrderStatus::Paused, "").unwrap();
+    let running = f.engine.place_order(&form).unwrap();
+    f.start_order(&running).unwrap();
+    drop(f);
+    let calls = std::cell::RefCell::new(Vec::new());
+    let count = |_: &Factory, id: &str| -> Result<()> {
+        calls.borrow_mut().push(id.to_string());
+        Ok(())
+    };
+    let r = runs_text(&runs);
+    run_checked(&machine, &["run", &running, "--timeout", "0.2", "--runs", &r], &count).0.unwrap();
+    assert!(calls.borrow().is_empty(), "a running order is not checked again");
+    run_checked(&machine, &["run", &paused, "--timeout", "0.2", "--runs", &r], &count).0.unwrap();
+    assert_eq!(*calls.borrow(), [paused]);
+}
+
+#[test]
+fn test_run_gives_back_the_leases_before_it_looks_at_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let machine = fake_computer(&dir.path().join("pc"), &[], &[]);
+    let f = factory(&runs);
+    let id = f.engine.place_order(&order_form(&json!({"preset": "pilot"})).unwrap()).unwrap();
+    f.start_order(&id).unwrap();
+    // A loop took a task and then the factory stopped: the lease is left behind. No loop is left to take it again.
+    let task = f.engine.claim(&id, "loop-01").unwrap().expect("a ready task");
+    f.engine.update_settings(&Settings { pool_size: 0, ..Settings::default() }).unwrap();
+    drop(f);
+    run_idle(&machine, &["run", &id, "--timeout", "0.2", "--runs", &runs_text(&runs)]).0.unwrap();
+    let f = factory(&runs);
+    assert_eq!(f.engine.state(&id, &task).unwrap().lease, None);
+}
+
+#[test]
+fn test_values_that_start_with_a_hyphen_are_taken_as_values() {
+    let Command::Sign(sign) = args(&["sign", "order-1", "t", "--as", "-Ana", "--note", "-x"]) else { panic!("not sign") };
+    assert_eq!((sign.name.as_str(), sign.note.as_str()), ("-Ana", "-x"));
+    let Command::Run(run) = args(&["run", "order-1", "--timeout", "-5"]) else { panic!("not run") };
+    assert_eq!(run.timeout, Some(-5.0));
+    let Command::Foundry(foundry) = args(&["foundry", "order-1", "--reject", "--report", "-- bad"]) else { panic!("not foundry") };
+    assert_eq!(foundry.report, "-- bad");
+}
+
+#[test]
+fn test_a_repeated_option_counts_with_its_last_value_but_the_lists_keep_all() {
+    let Command::Run(run) = args(&["run", "order-1", "--timeout", "1", "--timeout", "2"]) else { panic!("not run") };
+    assert_eq!(run.timeout, Some(2.0));
+    let Command::Change(change) = args(&["change", "order-1", "--set", "a=1", "--set", "b=2"]) else { panic!("not change") };
+    assert_eq!(change.set, ["a=1", "b=2"]);
+}
+
+#[test]
+fn test_an_empty_runs_folder_name_means_the_default_folder() {
+    let Command::Run(run) = args(&["run", "order-1", "--runs", ""]) else { panic!("not run") };
+    assert_eq!(run.runs.dir(), factory_core::util::default_runs_dir());
+}
+
+#[test]
+fn test_a_timeout_that_is_nan_is_refused_with_what_is_allowed() {
+    let err = super::super::testkit::parse(&["run", "order-1", "--timeout", "nan"]).err().expect("refused");
+    assert!(err.to_string().contains("nan is not a time"), "{err}");
+    assert!(super::super::testkit::parse(&["run", "order-1", "--timeout", "inf"]).is_ok());
+}
+
+#[test]
+fn test_a_negative_timeout_has_passed_at_once() {
+    let now = Instant::now();
+    let deadline = deadline_of(Some(-5.0)).unwrap();
+    assert!(deadline <= now);
+    assert!(deadline_of(Some(f64::INFINITY)).is_none());
+    assert!(deadline_of(Some(0.0)).is_none());
 }

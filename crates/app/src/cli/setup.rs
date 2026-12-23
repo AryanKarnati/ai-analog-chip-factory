@@ -144,11 +144,17 @@ fn setup_lab(machine: &Machine, run: &mut RunProgram, con: &mut Console) -> Resu
     let lab = machine.lab_dir();
     let py = path_text(&lab.join("bin/python"));
     con.say("The lab needs about 2 GB of disk space for torch and the other packages.");
-    if !Path::new(&py).exists() {
+    if !lab_made(&py, run) {
         con.say("Starting: making the lab Python in .lab/.");
         let python3 = machine.which("python3").unwrap_or_else(|| "python3".into());
-        let made = run(&[python3, "-m".into(), "venv".into(), path_text(&lab)], None);
-        if made != Some(0) || !Path::new(&py).exists() {
+        // A lab folder left by a make that stopped or failed is made again. --clear empties only this lab folder.
+        let mut venv = vec![python3, "-m".into(), "venv".into()];
+        if lab.exists() {
+            venv.push("--clear".into());
+        }
+        venv.push(path_text(&lab));
+        let made = run(&venv, None);
+        if made != Some(0) || !lab_made(&py, run) {
             con.say("Could not make the lab Python. Check that python3-venv is installed.");
             return Ok(false);
         }
@@ -171,6 +177,11 @@ fn setup_lab(machine: &Machine, run: &mut RunProgram, con: &mut Console) -> Resu
     Ok(true)
 }
 
+/// The lab Python counts as made only when pip works in it: venv writes the Python before it finishes.
+fn lab_made(py: &str, run: &mut RunProgram) -> bool {
+    Path::new(py).exists() && run(&[py.into(), "-m".into(), "pip".into(), "--version".into()], None) == Some(0)
+}
+
 /// Fetches a model's weights and small files from Hugging Face into models/<id>/.
 fn setup_model(model: &str, machine: &Machine, run: &mut RunProgram, con: &mut Console) -> Result<bool> {
     let py = path_text(&machine.lab_dir().join("bin/python"));
@@ -184,7 +195,7 @@ fn setup_model(model: &str, machine: &Machine, run: &mut RunProgram, con: &mut C
     let argv = words(&argv);
     let code = run(&argv, None);
     if code != Some(0) {
-        con.say(model_error(code, model));
+        con.say(model_error(code, model, &path_text(&machine.lab_dir().join("bin/hf"))));
         con.say(format!("Failed: the model {model} was not fetched."));
         return Ok(false);
     }
@@ -192,12 +203,12 @@ fn setup_model(model: &str, machine: &Machine, run: &mut RunProgram, con: &mut C
     Ok(true)
 }
 
-/// What a person reads when the model download failed. The exit codes of MODEL_SCRIPT say why.
-fn model_error(code: Exit, model: &str) -> String {
+/// What a person reads when the model download failed. The exit codes of MODEL_SCRIPT say why. `hf` is the lab's login program.
+fn model_error(code: Exit, model: &str, hf: &str) -> String {
     match code {
         Some(3) => format!(
-            "The model {model} is gated. Accept its licence on huggingface.co with your account, then run ./run.sh setup again \
-             after `huggingface-cli login`."
+            "The model {model} is gated. Accept its licence on huggingface.co with your account, then run `{hf} auth login`, \
+             and then ./run.sh setup --model {model} again."
         ),
         Some(4) => format!("There is no model named {model} on Hugging Face. Check the name, which looks like owner/model."),
         Some(5) => format!("The model {model} has no safetensors or .bin weights, so the factory cannot load it."),
