@@ -2,6 +2,7 @@
 
 use super::*;
 use factory_core::contracts::AgentBackend;
+use factory_core::util::Signal;
 use regex::Regex;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -191,6 +192,24 @@ fn decide_with(h: &Harness, seats: &[AgentConfig], opts: &[String], question: &s
         context: "some context",
         seats,
         settings: &settings,
+        cancel: None,
+    };
+    h.council.decide(&q)
+}
+
+/// A decision that is cancelled: `cancel` is set before the question is put.
+fn decide_cancelled(h: &Harness, seats: &[AgentConfig], cancel: Arc<Signal>) -> Result<Value> {
+    let settings = Settings::default();
+    let opts = options(&OPTIONS);
+    let q = Question {
+        order_id: "order-1",
+        task_id: "task-1",
+        question: "Which option?",
+        options: &opts,
+        context: "some context",
+        seats,
+        settings: &settings,
+        cancel: Some(cancel),
     };
     h.council.decide(&q)
 }
@@ -1005,4 +1024,99 @@ fn test_a_council_without_quorum_has_no_runner_up() {
     let rec = decide(&h, &seats(3));
     assert!(rec["choice"].is_null());
     assert_eq!(rec["runner_up"], "");
+}
+
+fn plain_answer(label: &str, choice: &str) -> Answer {
+    Answer {
+        label: label.into(),
+        seat: 1,
+        family: "fam-1".into(),
+        choice: Some(choice.into()),
+        argument: label.into(),
+        second: String::new(),
+        against: String::new(),
+        failed: false,
+    }
+}
+
+#[test]
+fn test_best_takes_the_first_of_equally_ranked_answers() {
+    let a = plain_answer("A", "x-option");
+    let b = plain_answer("B", "y-option");
+    let tied: HashMap<String, i64> = [("A".to_string(), 2), ("B".to_string(), 2)].into_iter().collect();
+    assert_eq!(best(&[&a, &b], &tied).map(|x| x.label.as_str()), Some("A"));
+    let behind: HashMap<String, i64> = [("A".to_string(), 1), ("B".to_string(), 3)].into_iter().collect();
+    assert_eq!(best(&[&a, &b], &behind).map(|x| x.label.as_str()), Some("B"));
+}
+
+#[test]
+fn test_a_tie_between_options_goes_to_the_earlier_option() {
+    // Two valid answers: each ranking holds one other answer, so no answer has Borda points. One vote for each of
+    // y and x: the tie goes to the option that comes first in the list, y.
+    let h = harness(behaviour(vec![
+        (1, seat("x-option", "a", "x-option")),
+        (2, seat("y-option", "b", "y-option")),
+        (3, seat("banana", "c", "x-option")),
+    ]));
+    let rec = decide(&h, &seats(3));
+    assert_eq!(rec["votes"].as_array().map(Vec::len), Some(2));
+    assert_eq!(rec["choice"], "y-option");
+}
+
+#[test]
+fn test_labels_are_shuffled_in_one_fixed_order_for_one_fixed_question() {
+    // Python: random.Random("order-1|task-2|Which option?").shuffle([0, 1, 2]) gives [2, 0, 1]: seat 3 is A,
+    // seat 1 is B, seat 2 is C. (task-1 would be the identity, which proves nothing.)
+    let h = harness(behaviour(
+        (1..=3)
+            .map(|i| (i, seat("x-option", &format!("arg {i}"), "x-option")))
+            .collect(),
+    ));
+    let rec = decide_with(&h, &seats(3), &options(&OPTIONS), "Which option?", "order-1", "task-2").expect("the council decides");
+    assert_eq!(label_of(&rec, 3), "A");
+    assert_eq!(label_of(&rec, 1), "B");
+    assert_eq!(label_of(&rec, 2), "C");
+}
+
+#[test]
+fn test_the_cost_sum_is_exact_as_python_writes_it() {
+    // 0.1, 0.2 and 0.3 a call: the answers are python's sum (0.6); the rank and vote calls are added one by one (1.8)
+    let h = harness(behaviour(vec![
+        (
+            1,
+            Seat {
+                cost: 0.1,
+                ..seat("x-option", "a", "x-option")
+            },
+        ),
+        (
+            2,
+            Seat {
+                cost: 0.2,
+                ..seat("x-option", "b", "x-option")
+            },
+        ),
+        (
+            3,
+            Seat {
+                cost: 0.3,
+                ..seat("x-option", "c", "x-option")
+            },
+        ),
+    ]));
+    let rec = decide(&h, &seats(3));
+    assert_eq!(rec["cost_usd"].as_f64(), Some(1.8));
+}
+
+#[test]
+fn test_a_cancelled_council_records_nothing() {
+    let h = harness(behaviour((1..=3).map(|i| (i, seat("x-option", "a", "x-option"))).collect()));
+    let cancel = Arc::new(Signal::new());
+    cancel.set();
+    match decide_cancelled(&h, &seats(3), cancel) {
+        Err(Error::LeaseLost(_)) => {}
+        other => panic!("expected LeaseLost, got {other:?}"),
+    }
+    assert!(calls_of(&h).is_empty(), "no seat is asked once the run is cancelled");
+    assert!(h.store.council("order-1", None).unwrap_or_default().is_empty());
 }
