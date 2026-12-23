@@ -71,7 +71,7 @@ fn attempt_folder(workdir: &str, runs: &FsPath, oid: &str) -> Option<PathBuf> {
 }
 
 /// The last `tail` lines of a text transcript, joined.
-fn plain_text(lines: Backward, tail: usize) -> Reply<String> {
+pub(crate) fn plain_text(lines: Backward, tail: usize) -> Reply<String> {
     let mut picked = Vec::new();
     for line in lines {
         if picked.len() >= tail {
@@ -84,7 +84,7 @@ fn plain_text(lines: Backward, tail: usize) -> Reply<String> {
 }
 
 /// The last `tail` rendered lines of a stream-json transcript, joined.
-fn jsonl_text(lines: Backward, tail: usize) -> Reply<String> {
+pub(crate) fn jsonl_text(lines: Backward, tail: usize) -> Reply<String> {
     let mut newest_first: Vec<String> = Vec::new();
     for line in lines {
         if newest_first.len() >= tail {
@@ -234,15 +234,20 @@ pub(crate) struct Backward {
 }
 
 impl Backward {
-    fn open(path: &FsPath) -> io::Result<Backward> {
+    pub(crate) fn open(path: &FsPath) -> io::Result<Backward> {
+        Backward::with(path, BLOCK, READ_LIMIT)
+    }
+
+    /// As `open`, with the block size and the read limit given (the tests use small ones).
+    pub(crate) fn with(path: &FsPath, block: u64, limit: u64) -> io::Result<Backward> {
         let file = File::open(path)?;
         let size = file.metadata()?.len();
         Ok(Backward {
             file,
             offset: size,
             read: 0,
-            block: BLOCK,
-            limit: READ_LIMIT,
+            block,
+            limit,
             tail: Vec::new(),
             ready: VecDeque::new(),
             at_end: true,
@@ -263,7 +268,7 @@ impl Backward {
     fn fill(&mut self) -> io::Result<()> {
         let mut start = self.offset.saturating_sub(self.block);
         let mut block = self.read_span(start, self.offset)?;
-        for _ in 0..8 {
+        loop {
             let cut = matches!(block.first(), Some(&b) if is_continuation(b) || b == b'\n');
             if start == 0 || !cut {
                 break;
