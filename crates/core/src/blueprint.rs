@@ -118,8 +118,13 @@ impl Blueprint {
             match self.stages.get(&t.stage) {
                 None => errors.push(format!("{}: unknown stage {}", t.id, repr_str(&t.stage))),
                 Some(stage) => {
-                    let lanes: Vec<&str> =
-                        stage.get("lanes").and_then(Value::as_array).into_iter().flatten().filter_map(|l| l["id"].as_str()).collect();
+                    let lanes: Vec<&str> = stage
+                        .get("lanes")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|l| l["id"].as_str())
+                        .collect();
                     if !lanes.contains(&t.lane.as_str()) {
                         errors.push(format!(
                             "{}: unknown lane {} in stage {}",

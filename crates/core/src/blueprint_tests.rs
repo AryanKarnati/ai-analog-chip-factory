@@ -9,7 +9,49 @@ const DERIVED_JSON: &str = "parallel/src/data_derived.json";
 const GRAPH_JS: &str = "parallel/src/graph.js";
 /// Python's Graph (factory/blueprint.py) on the real blueprint, printed with json.dumps: rank, remaining, critical and
 /// before of two tasks.
-const PYTHON_GRAPH: &str = r#"{"rank": ["survey-prior", "define-evals", "run-reference", "trace-ops", "sign-access", "set-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-targets", "device-data", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yield", "system-spec", "pick-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l17-24", "sweep-l25-32", "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-round", "pick-plan", "flow-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circuit", "dft-circuit", "elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "restore-circuit", "mvm-layout", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "attn-layout", "dft-layout", "elem-layout", "link-layout", "restore-layout", "compile-weights", "timing-layout", "tokenio-layout", "floorplan", "package-plan", "assemble-chip", "fault-sim", "finish-gdsii", "predict-lock", "sign-tapeout", "seal-tests", "lab-argmax", "lab-kv", "lab-link", "lab-restore", "foundry-accept"], "remaining": {"foundry-accept": 0, "sign-tapeout": 1, "predict-lock": 2, "finish-gdsii": 2, "fault-sim": 3, "assemble-chip": 3, "compile-weights": 4, "timing-layout": 4, "tokenio-layout": 4, "dft-layout": 4, "link-layout": 4, "restore-layout": 4, "elem-layout": 4, "attn-layout": 4, "mvm-layout": 5, "timing-circuit": 5, "pick-circuit": 5, "package-plan": 4, "floorplan": 4, "dft-circuit": 5, "link-circuit": 5, "restore-circuit": 5, "embed-circuit": 5, "elem-circuit": 5, "attn-circuit": 5, "kv-circuit": 5, "mvm-circuit": 6, "event-chain": 6, "bias-layout": 4, "pad-ring": 5, "pick-plan": 7, "bias-circuit": 5, "flow-check": 6, "freeze-spec": 8, "pick-process": 9, "allow-round": 8, "lab-link": 0, "lab-restore": 0, "lab-argmax": 0, "lab-kv": 0, "device-data": 10, "plan-time": 8, "plan-charge": 8, "plan-current": 8, "plan-test-yield": 9, "system-spec": 9, "sweep-head": 9, "sweep-l25-32": 9, "sweep-l17-24": 9, "sweep-l09-16": 9, "sweep-l01-08": 9, "cost-schedule": 10, "sign-access": 11, "physics-budget": 10, "noise-probe": 10, "set-targets": 10, "profile-ranges": 9, "fold-weights": 10, "clear-rights": 9, "set-envelope": 10, "survey-prior": 12, "seal-tests": 0, "run-reference": 11, "define-evals": 11, "trace-ops": 11}, "critical": ["assemble-chip", "compile-weights", "device-data", "event-chain", "fault-sim", "finish-gdsii", "foundry-accept", "freeze-spec", "mvm-circuit", "mvm-layout", "pick-circuit", "pick-plan", "pick-process", "predict-lock", "sign-access", "sign-tapeout", "survey-prior", "timing-circuit", "timing-layout", "tokenio-layout"], "before": {"sign-access": ["survey-prior"], "foundry-accept": ["survey-prior", "define-evals", "run-reference", "trace-ops", "sign-access", "set-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-targets", "device-data", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yield", "system-spec", "pick-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l17-24", "sweep-l25-32", "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-round", "pick-plan", "flow-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circuit", "dft-circuit", "elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "restore-circuit", "mvm-layout", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "attn-layout", "dft-layout", "elem-layout", "link-layout", "restore-layout", "compile-weights", "timing-layout", "tokenio-layout", "floorplan", "package-plan", "assemble-chip", "fault-sim", "finish-gdsii", "predict-lock", "sign-tapeout", "lab-argmax", "lab-kv", "lab-link", "lab-restore"]}}"#;
+const PYTHON_GRAPH: &str = concat!(
+    r#"{"rank": ["survey-prior", "define-evals", "run-reference", "trace-ops", "sign-access", "se"#,
+    r#"t-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-targets", "device-data"#,
+    r#"", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yield", "system-spec", "pi"#,
+    r#"ck-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l17-24", "sweep-l25-32","#,
+    r#" "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-round", "pick-plan", "f"#,
+    r#"low-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circuit", "dft-circuit", ""#,
+    r#"elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "restore-circuit", "mvm-layo"#,
+    r#"ut", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "attn-layout", "dft-layo"#,
+    r#"ut", "elem-layout", "link-layout", "restore-layout", "compile-weights", "timing-layout", ""#,
+    r#"tokenio-layout", "floorplan", "package-plan", "assemble-chip", "fault-sim", "finish-gdsii""#,
+    r#", "predict-lock", "sign-tapeout", "seal-tests", "lab-argmax", "lab-kv", "lab-link", "lab-r"#,
+    r#"estore", "foundry-accept"], "remaining": {"foundry-accept": 0, "sign-tapeout": 1, "predict"#,
+    r#"-lock": 2, "finish-gdsii": 2, "fault-sim": 3, "assemble-chip": 3, "compile-weights": 4, "t"#,
+    r#"iming-layout": 4, "tokenio-layout": 4, "dft-layout": 4, "link-layout": 4, "restore-layout""#,
+    r#": 4, "elem-layout": 4, "attn-layout": 4, "mvm-layout": 5, "timing-circuit": 5, "pick-circu"#,
+    r#"it": 5, "package-plan": 4, "floorplan": 4, "dft-circuit": 5, "link-circuit": 5, "restore-c"#,
+    r#"ircuit": 5, "embed-circuit": 5, "elem-circuit": 5, "attn-circuit": 5, "kv-circuit": 5, "mv"#,
+    r#"m-circuit": 6, "event-chain": 6, "bias-layout": 4, "pad-ring": 5, "pick-plan": 7, "bias-ci"#,
+    r#"rcuit": 5, "flow-check": 6, "freeze-spec": 8, "pick-process": 9, "allow-round": 8, "lab-li"#,
+    r#"nk": 0, "lab-restore": 0, "lab-argmax": 0, "lab-kv": 0, "device-data": 10, "plan-time": 8,"#,
+    r#" "plan-charge": 8, "plan-current": 8, "plan-test-yield": 9, "system-spec": 9, "sweep-head""#,
+    r#": 9, "sweep-l25-32": 9, "sweep-l17-24": 9, "sweep-l09-16": 9, "sweep-l01-08": 9, "cost-sch"#,
+    r#"edule": 10, "sign-access": 11, "physics-budget": 10, "noise-probe": 10, "set-targets": 10,"#,
+    r#" "profile-ranges": 9, "fold-weights": 10, "clear-rights": 9, "set-envelope": 10, "survey-p"#,
+    r#"rior": 12, "seal-tests": 0, "run-reference": 11, "define-evals": 11, "trace-ops": 11}, "cr"#,
+    r#"itical": ["assemble-chip", "compile-weights", "device-data", "event-chain", "fault-sim", ""#,
+    r#"finish-gdsii", "foundry-accept", "freeze-spec", "mvm-circuit", "mvm-layout", "pick-circuit"#,
+    r#"", "pick-plan", "pick-process", "predict-lock", "sign-access", "sign-tapeout", "survey-pri"#,
+    r#"or", "timing-circuit", "timing-layout", "tokenio-layout"], "before": {"sign-access": ["sur"#,
+    r#"vey-prior"], "foundry-accept": ["survey-prior", "define-evals", "run-reference", "trace-op"#,
+    r#"s", "sign-access", "set-envelope", "cost-schedule", "noise-probe", "physics-budget", "set-"#,
+    r#"targets", "device-data", "fold-weights", "clear-rights", "profile-ranges", "plan-test-yiel"#,
+    r#"d", "system-spec", "pick-process", "sweep-head", "sweep-l01-08", "sweep-l09-16", "sweep-l1"#,
+    r#"7-24", "sweep-l25-32", "freeze-spec", "plan-charge", "plan-current", "plan-time", "allow-r"#,
+    r#"ound", "pick-plan", "flow-check", "event-chain", "mvm-circuit", "bias-circuit", "attn-circ"#,
+    r#"uit", "dft-circuit", "elem-circuit", "embed-circuit", "kv-circuit", "link-circuit", "resto"#,
+    r#"re-circuit", "mvm-layout", "pick-circuit", "timing-circuit", "pad-ring", "bias-layout", "a"#,
+    r#"ttn-layout", "dft-layout", "elem-layout", "link-layout", "restore-layout", "compile-weight"#,
+    r#"s", "timing-layout", "tokenio-layout", "floorplan", "package-plan", "assemble-chip", "faul"#,
+    r#"t-sim", "finish-gdsii", "predict-lock", "sign-tapeout", "lab-argmax", "lab-kv", "lab-link""#,
+    r#", "lab-restore"]}}"#
+);
 
 fn repo_file(name: &str) -> std::path::PathBuf {
     crate::util::repo_root().join(name)
@@ -56,7 +98,9 @@ fn test_loads_65_tasks() {
     let bp = load();
     assert_eq!(bp.tasks.len(), 65);
     assert_eq!(bp.tasks.keys().cloned().collect::<Vec<_>>(), bp.tasks.values().map(|t| t.id.clone()).collect::<Vec<_>>());
-    assert_eq!(bp.stage_order, bp.raw["stages"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+    let stage_ids: Vec<String> =
+        bp.raw["stages"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(bp.stage_order, stage_ids);
     assert_eq!(bp.stage_order.len(), 4);
 }
 
