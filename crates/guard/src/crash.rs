@@ -4,7 +4,7 @@
 //! `{"pid", "address", "started_at", "seen_at", "clean", "jobs", "mark"}`. `jobs` is the folder of the jobs' control
 //! groups (null without control groups), `mark` is the tag of the factory's programs.
 use crate::{groups, queue, watch, Place};
-use factory_core::util::now;
+use factory_core::util::{cannot_write, now};
 use factory_core::{Error, Result};
 use serde_json::{json, Value};
 use std::fs::{self, File, OpenOptions};
@@ -47,7 +47,7 @@ impl RunLock {
     /// Error::Invalid when another factory works in this folder: the text says where its website is. When the note of an
     /// earlier factory says it was cut off, what that factory left running is stopped first, while the lock is held.
     pub fn take(runs_dir: &Path, address: &str, place: &Place) -> Result<(RunLock, LastEnd)> {
-        fs::create_dir_all(runs_dir).map_err(io_error)?;
+        fs::create_dir_all(runs_dir).map_err(|e| cannot_write(runs_dir, &e))?;
         let path = runs_dir.join(LOCK_FILE);
         let had_note = fs::metadata(&path).is_ok();
         let file = OpenOptions::new()
@@ -56,7 +56,7 @@ impl RunLock {
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(io_error)?;
+            .map_err(|e| cannot_write(&path, &e))?;
         if !lock_exclusive(&file) {
             return Err(Error::invalid(busy_text(&path)));
         }
@@ -77,7 +77,7 @@ impl RunLock {
             mark: queue::process_mark().to_string(),
             started: AtomicBool::new(false),
         };
-        lock.write(false).map_err(io_error)?;
+        lock.write(false).map_err(|e| cannot_write(&path, &e))?;
         Ok((lock, last))
     }
 
@@ -123,10 +123,6 @@ impl Drop for RunLock {
         // SAFETY: flock only gives back the lock on this open file.
         unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
-}
-
-fn io_error(err: std::io::Error) -> Error {
-    Error::other(err.to_string())
 }
 
 /// Tries to lock the file without waiting. False when another process holds it.

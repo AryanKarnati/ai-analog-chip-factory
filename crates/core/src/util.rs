@@ -9,6 +9,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// The error for a file or folder the factory cannot write, in words a person can act on.
+pub fn cannot_write(path: &std::path::Path, err: &std::io::Error) -> crate::Error {
+    let reason = match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "a file is in its way".to_string(),
+        _ => err.to_string(),
+    };
+    crate::Error::other(format!("The factory cannot write to {}: {reason}.", path.display()))
+}
+
 /// The unix time in seconds, as Python's `time.time()`.
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
