@@ -331,7 +331,8 @@ fn test_preflight_sandbox_off_is_ok_but_says_commands_are_not_isolated() {
     for name in ["claude", "ngspice", "klayout", "magic", "netgen"] {
         script(&bin, name, "exit 0");
     }
-    let python = script(&bin, "fakepy", r#"echo '{"numpy": "1", "scipy": "1", "matplotlib": "1", "torch": "1", "transformers": "1", "safetensors": "1", "gdstk": "1", "klayout": "1"}'"#);
+    let versions: String = LAB_PACKAGES.iter().map(|n| format!("\"{n}\": \"1\"")).collect::<Vec<_>>().join(", ");
+    let python = script(&bin, "fakepy", &format!("echo '{{{versions}}}'"));
     mkdirs(&base.join("home/pdk/IHP-Open-PDK/ihp-sg13g2"));
     let home = base.join("home");
     let m = make(&base, &home, &[("PATH", &s(&bin)), ("FACTORY_PYTHON", &s(&python))]);

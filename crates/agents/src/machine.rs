@@ -37,7 +37,8 @@ const SECRET_HOME_PATHS: &[&str] = &[
 pub const PROGRAMS: &[&str] = &["ngspice", "klayout", "magic", "netgen"];
 /// What makes each program print its version and stop. Seen on this computer: ngspice and KLayout. The other two are from
 /// their documentation; a program that answers in another way is left out.
-const VERSION_ARGS: &[(&str, &[&str])] = &[("ngspice", &["-v"]), ("klayout", &["-v"]), ("magic", &["--version"]), ("netgen", &["-batch", "quit"])];
+const VERSION_ARGS: &[(&str, &[&str])] =
+    &[("ngspice", &["-v"]), ("klayout", &["-v"]), ("magic", &["--version"]), ("netgen", &["-batch", "quit"])];
 /// The longest a version call may take (DESIGN 7.4).
 const VERSION_CALL: Duration = Duration::from_secs(10);
 const LAB_CALL: Duration = Duration::from_secs(30);
@@ -387,7 +388,10 @@ impl Machine {
             &format!("{SETUP} --lab"),
         ));
         if let Some(form) = form {
-            let model = form.get("model").filter(|m| factory_core::py::truthy(m)).map_or("MODEL_ID".to_string(), factory_core::py::str_of);
+            let model = form
+                .get("model")
+                .filter(|m| factory_core::py::truthy(m))
+                .map_or("MODEL_ID".to_string(), factory_core::py::str_of);
             items.push(item(
                 "model",
                 self.find_model(form).is_some(),
