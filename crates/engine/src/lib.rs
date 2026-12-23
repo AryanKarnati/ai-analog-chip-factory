@@ -110,3 +110,6 @@ impl Engine {
         self.settings.lock().clone()
     }
 }
+
+#[cfg(test)]
+mod tests4;
