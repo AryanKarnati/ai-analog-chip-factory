@@ -82,7 +82,7 @@ def python_groups(words: list[str]) -> list[tuple[str, list[str], Path, int]]:
         subprocess.run([python, "-m", "pip", "install", "-q", "pytest"], check=True)
     groups = []
     for file in files:
-        listed = subprocess.run([python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", file], cwd=ROOT,
+        listed = subprocess.run([python, "-m", "pytest", "--collect-only", "-q", "-o", "addopts=", "-p", "no:cacheprovider", file], cwd=ROOT,
                                 capture_output=True, text=True)
         names = [line for line in listed.stdout.splitlines() if "::" in line]
         if listed.returncode != 0 or not names:
@@ -90,7 +90,7 @@ def python_groups(words: list[str]) -> list[tuple[str, list[str], Path, int]]:
         count = -(-len(names) // (2 * GROUP))
         for i in range(count):
             part = names[i::count]
-            groups.append((f"python {file.stem} {i + 1}/{count}", [str(python), "-m", "pytest", "-q", "-p", "no:cacheprovider", *part],
+            groups.append((f"python {file.stem} {i + 1}/{count}", [str(python), "-m", "pytest", "-q", "-o", "addopts=", "-p", "no:cacheprovider", *part],
                            ROOT, len(part)))
     return groups
 
