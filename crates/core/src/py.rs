@@ -401,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::excessive_precision)]       // the digits beyond a float's precision are the point
     fn of_two_shortest_texts_the_even_one_is_taken() {
         for (f, want) in [(111659285584252.125, "111659285584252.12"), (1184456753338030.25, "1184456753338030.2"),
                           (9007199254740993.0, "9007199254740992.0"), (2f64.powi(70), "1.1805916207174113e+21")] {

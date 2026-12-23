@@ -280,9 +280,7 @@ fn members(job: &JobRec, table: &Table) -> Vec<Proc> {
         let parent = set[next].pid;
         for child in table.children.get(&parent).into_iter().flatten() {
             if set.iter().all(|p| p.pid != *child) {
-                if let Some(p) = table.proc_of(*child) {
-                    set.push(p);
-                }
+                set.extend(table.proc_of(*child));
             }
         }
         next += 1;
@@ -515,19 +513,15 @@ impl Watcher {
     /// The jobs without a group: stops the largest program of a job over its limit, again and again until the job is under
     /// it; then the same for all the jobs together against the total. A program that was told to stop counts as gone.
     fn enforce_limits(&mut self, shared: &Shared, views: &mut [View]) {
-        for i in 0..views.len() {
-            if views[i].grouped {
-                continue;
-            }
-            let limit = views[i].job.limit;
-            while limit > 0 && views[i].used > limit && stop_one(shared, &mut views[i]) {}
+        for view in views.iter_mut().filter(|v| !v.grouped && v.job.limit > 0) {
+            while view.used > view.job.limit && stop_one(shared, view) {}
         }
         let total = shared.book.lock().limits.total;
-        while total > 0 {
-            let all: u64 = views.iter().filter(|v| !v.grouped).map(|v| v.used).sum();
-            if all <= total {
-                break;
-            }
+        if total == 0 {
+            return;
+        }
+        let all = |views: &[View]| -> u64 { views.iter().filter(|v| !v.grouped).map(|v| v.used).sum() };
+        while all(views) > total {
             let Some(i) = largest_job(views, |v| !v.grouped && !v.programs.is_empty()) else { break };
             if !stop_one(shared, &mut views[i]) {
                 break;

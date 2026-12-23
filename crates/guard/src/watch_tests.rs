@@ -267,7 +267,7 @@ fn test_a_memfd_that_a_program_maps_is_counted_once() {
     let pid = child.0.id() as i32;
     let programs = watched_programs(vec![proc_now(pid).expect("alive")]);
     let mem = programs[0].mem;
-    assert!(mem >= 90 * MB && mem < 150 * MB, "about 100 MB, not twice: {mem}");
+    assert!((90 * MB..150 * MB).contains(&mem), "about 100 MB, not twice: {mem}");
     let _ = child.0.kill();
 }
 
@@ -295,8 +295,8 @@ fn test_a_program_that_moves_to_another_process_group_is_counted_once() {
     assert_eq!(lines.next().unwrap().unwrap(), "moved");
     watcher.tick(&guard.shared);
     let second = job.rec.used.load(Ordering::Relaxed);
-    assert!(first >= 100 * MB && first < 150 * MB, "{first}");
-    assert!(second >= 100 * MB && second < 150 * MB, "about 100 MB, not twice: {second}");
+    assert!((100 * MB..150 * MB).contains(&first), "{first}");
+    assert!((100 * MB..150 * MB).contains(&second), "about 100 MB, not twice: {second}");
 }
 
 #[test]

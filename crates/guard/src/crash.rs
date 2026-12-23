@@ -198,16 +198,12 @@ fn stop_left_over(path: &Path, folder: &str, inode: (u64, u64)) {
     if !old.is_object() || !left_over_is_ours(&old, folder, inode) {
         return;
     }
-    if let Some(jobs) = old["jobs"].as_str() {
-        if is_jobs_folder(jobs) {
-            let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
-            let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
-        }
+    if let Some(jobs) = old["jobs"].as_str().filter(|j| is_jobs_folder(j)) {
+        let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
+        let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
     }
-    if let Some(mark) = old["mark"].as_str() {
-        if !mark.is_empty() && mark.chars().all(|c| c.is_ascii_alphanumeric()) {
-            watch::stop_marked(mark);
-        }
+    if let Some(mark) = old["mark"].as_str().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric())) {
+        watch::stop_marked(mark);
     }
 }
 

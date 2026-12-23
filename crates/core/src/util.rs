@@ -283,7 +283,7 @@ mod tests {
         std::fs::write(tree.join("locked/deep/f"), "x").unwrap();
         std::os::unix::fs::symlink(&other, tree.join("locked/link")).unwrap();
         for folder in ["locked/deep", "locked"] {
-            std::fs::set_permissions(tree.join(folder), std::fs::Permissions::from_mode(0)).unwrap();
+            std::fs::set_permissions(tree.join(folder), std::fs::Permissions::from_mode(0o000)).unwrap();
         }
         remove_tree(&tree);
         assert!(!tree.exists() && other.join("keep.txt").is_file());

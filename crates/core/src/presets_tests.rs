@@ -426,22 +426,16 @@ fn test_split_candidates_match_python() {
 #[test]
 fn test_start_lines_match_python() {
     for (pool, approaches, order_cap, cap, expected) in START_CASES {
-        let mut settings = Settings::default();
-        settings.pool_size = *pool;
-        settings.approaches = *approaches;
-        settings.order_cap_usd = *order_cap;
-        settings.cap_usd = *cap;
+        let settings = Settings {
+            pool_size: *pool, approaches: *approaches, order_cap_usd: *order_cap, cap_usd: *cap, ..Settings::default()
+        };
         assert_eq!(start_lines(&settings), expected.to_vec(), "start_lines({pool}, {approaches}, {order_cap}, {cap})");
     }
 }
 
 #[test]
 fn test_start_lines_say_one_after_another_only_for_several_approaches_in_turn() {
-    let mut settings = Settings::default();
-    settings.pool_size = 10;
-    settings.approaches = 3;
-    settings.cap_usd = 5.0;
-    settings.approaches_in_turn = true;
+    let mut settings = Settings { pool_size: 10, approaches: 3, cap_usd: 5.0, approaches_in_turn: true, ..Settings::default() };
     assert_eq!(start_lines(&settings)[0], "Loops working at once: 10. Approaches each try makes: 3, one after another.");
     settings.approaches = 1;
     assert_eq!(start_lines(&settings)[0], "Loops working at once: 10. Approaches each try makes: 1.");
