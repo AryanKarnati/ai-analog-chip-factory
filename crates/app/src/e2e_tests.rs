@@ -24,7 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POOL: i64 = 6;
-const BUDGET: Duration = Duration::from_secs(120);
+const BUDGET: Duration = Duration::from_secs(300); // a debug build takes ~10 s a task; 120 s was not always enough
 const CAP_BUDGET: Duration = Duration::from_secs(180);
 /// A starved budget parks the order now and then; a person resumes it.
 const PARK_RESUMES: usize = 10;
@@ -436,8 +436,7 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     // the waits counted no try, and the order went on by itself
     let held = store.events(&oid, 0, 1_000_000, false).unwrap().iter().filter(|e| e.kind == "hold").count();
     assert!(held > 0 && std::fs::read_dir(&away).unwrap().next().is_none());
-    let limits = again_expired(&store, &oid);
-    assert!(limits >= 4);
+    assert!(again.iter().filter(|a| a.outcome == "expired").count() >= 4);
     // nothing that is sealed or hidden is in a maker's folder or on a page
     let sealed: Vec<String> = eng.sealed_items(&oid).unwrap().iter().flat_map(|s| s["items"].as_array().into_iter().flatten()).map(item_text).collect();
     assert_eq!(sealed.len(), 15);
@@ -462,8 +461,4 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     let signature = store.latest(&oid, "orders", "sign-tapeout/signature").unwrap().expect("a signature").value;
     assert_eq!(signature["signer"], "A tester");
     assert!(py::truthy(&signature["files"]));
-}
-
-fn again_expired(store: &Store, oid: &str) -> usize {
-    store.attempts(oid, None).unwrap().iter().filter(|a| a.outcome == "expired").count()
 }
