@@ -162,7 +162,7 @@ pub(crate) fn foundry_answer(answer: &FoundryAnswer) -> (String, String) {
 
 /// `<producer>/<listed name>` (the name without a leading outputs/). Without a listed name, the stored path's tail: the
 /// part after pages/<page>/. None when the name is empty, absolute or has '..'.
-fn bundle_rel(producer: &str, f: &Value) -> Option<String> {
+pub(crate) fn bundle_rel(producer: &str, f: &Value) -> Option<String> {
     let mut name = field_text(f, "name");
     if name.is_empty() {
         let parts: Vec<String> = Path::new(&path_text(f))
@@ -177,7 +177,7 @@ fn bundle_rel(producer: &str, f: &Value) -> Option<String> {
 
 /// The report for the first signed file of a bundled producer that is missing from the bundle or has another checksum, or
 /// None. Signed files of tasks the bundle does not carry (predictions, say) are not sent, so not checked.
-fn signed_mismatch(bundle: &Path, signatures: &Map<String, Value>, producers: &HashSet<String>) -> io::Result<Option<String>> {
+pub(crate) fn signed_mismatch(bundle: &Path, signatures: &Map<String, Value>, producers: &HashSet<String>) -> io::Result<Option<String>> {
     for sig in signatures.values() {
         for f in sig["files"].as_array().into_iter().flatten().filter(|f| f.is_object()) {
             let task = field_text(f, "task");
