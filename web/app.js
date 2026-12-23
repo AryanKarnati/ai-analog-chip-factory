@@ -577,12 +577,11 @@
   function memoryHTML(m, live) {
     if (!m || m.mode === 'off' || !live) return '';
     const parts = [];
-    if (m.mode === 'watching') {
-      parts.push('<p class="d-muted">This computer has no memory limits for programs, so the factory watches them itself.</p>');
-    } else {
-      const share = m.total_gb > 0 ? Math.min(100, Math.round(100 * m.used_gb / m.total_gb)) : 0;
-      parts.push(`<p>${esc(`Agents use ${gb(m.used_gb)} of ${gb(m.total_gb)} GB. Each agent may use up to ${gb(m.per_agent_gb)} GB.`)}</p>
+    const share = m.total_gb > 0 ? Math.min(100, Math.round(100 * m.used_gb / m.total_gb)) : 0;
+    parts.push(`<p>${esc(`Agents use ${gb(m.used_gb)} of ${gb(m.total_gb)} GB. Each agent may use up to ${gb(m.per_agent_gb)} GB.`)}</p>
         <div class="d-bar" role="img" aria-label="${share}% of the memory for agents in use"><i style="width:${share}%"></i></div>`);
+    if (m.mode === 'watching') {
+      parts.push('<p class="d-muted">This computer cannot limit a program\'s memory by itself, so the factory watches the programs and stops one that takes too much.</p>');
     }
     const running = m.running || [];
     parts.push(running.length

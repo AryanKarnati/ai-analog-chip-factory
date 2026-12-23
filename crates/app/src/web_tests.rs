@@ -542,11 +542,12 @@ fn test_the_memory_card_is_watching_only_or_hidden() {
     if !node_ready() {
         return;
     }
-    let watching = json!({"mode": "watching", "total_gb": 0, "per_agent_gb": 0, "used_gb": 0.4, "computer_gb": 7.6,
+    let watching = json!({"mode": "watching", "total_gb": 6.1, "per_agent_gb": 3.0, "used_gb": 1.2, "computer_gb": 7.6,
                           "free_gb": 4.3, "running": [], "waiting": [], "stopped": 0, "last_stopped": null});
     let text = words(&page_str("memoryHTML(ST.memory, true)", memory_state(watching.clone())));
-    assert!(text.contains("This computer has no memory limits for programs, so the factory watches them itself."), "{text}");
-    assert!(!text.contains("Agents use"), "{text}");
+    assert!(text.contains("Agents use 1.2 of 6.1 GB. Each agent may use up to 3.0 GB."), "{text}");
+    assert!(text.contains("This computer cannot limit a program's memory by itself, so the factory watches the programs \
+                           and stops one that takes too much."), "{text}");
     // Hidden: for a dry run, for mode off, for no answer from an older server.
     assert_eq!(page_str("memoryHTML(ST.memory, false)", memory_state(watching)), "");
     let off = json!({"mode": "off"});
