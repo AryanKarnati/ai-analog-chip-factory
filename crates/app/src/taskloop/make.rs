@@ -102,7 +102,6 @@ impl TaskLoop {
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
             minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
-            in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
         });
         files::write(&ap.folder.join("TASK.md"), &prompt)?;
         let attempt = Attempt::new(job.oid(), job.tid(), inp.n, ap.index as i64, "maker", ap.folder.to_string_lossy());
@@ -254,7 +253,7 @@ impl TaskLoop {
 
     /// The foundry's report when the task was reopened by its rejection and this maker's files are exactly the ones
     /// it rejected (same names, same sha256). None otherwise (round 6). Such an approach fails before any test.
-    fn rejected_again(&self, job: &Job, inp: &Inputs, ap: &Approach) -> Flow<Option<String>> {
+    pub(crate) fn rejected_again(&self, job: &Job, inp: &Inputs, ap: &Approach) -> Flow<Option<String>> {
         let Some(rerun) = inp.rerun.as_ref() else { return Ok(None) };
         let outside = self.engine.task_defs(job.oid())?;
         let mut reopened = rerun["reopened"].as_array().into_iter().flatten();

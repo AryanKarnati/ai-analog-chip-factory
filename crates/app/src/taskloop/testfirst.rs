@@ -231,7 +231,7 @@ impl TaskLoop {
     }
 
     /// What is wrong with a test the checker wrote, before it is run. Each problem goes back to it (§5.5 W).
-    fn test_problems(&self, job: &Job, inp: &Inputs, data: &Value, open: &Files, hidden: &Files) -> Flow<Vec<String>> {
+    pub(crate) fn test_problems(&self, job: &Job, inp: &Inputs, data: &Value, open: &Files, hidden: &Files) -> Flow<Vec<String>> {
         let mut problems = Vec::new();
         let described = ["open_description", "hidden_description"].iter().all(|key| !text_of(data, key).trim().is_empty());
         if !described {

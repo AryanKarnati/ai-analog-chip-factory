@@ -94,7 +94,8 @@ impl TaskLoop {
             }
             return self.post(job, inp, approaches, winner, false);
         }
-        let failing = approaches.iter().filter(|ap| !matches!(ap.mark, Mark::Pass | Mark::Waiting)).min_by_key(|ap| fail_kind(ap));
+        let failing = approaches.iter().filter(|ap| !matches!(ap.mark, Mark::Pass | Mark::Waiting))
+            .min_by_key(|ap| fail_kind(ap));
         let Some(failing) = failing else {
             return Err(Halt::Err(Error::other("no approach was made")));
         };
@@ -177,7 +178,8 @@ impl TaskLoop {
             self.undecided(job, &decision)?;
             return Ok(None);
         }
-        if py::str_of(&decision["choice"]).to_lowercase().starts_with("park the order") {     // the council may stop the order (round 6)
+        // the council may stop the order (round 6)
+        if py::str_of(&decision["choice"]).to_lowercase().starts_with("park the order") {
             let mut parked_choice = decision.clone();
             parked_choice["choice"] = json!("park the order");
             self.engine.apply_council(job.oid(), job.tid(), &parked_choice)?;
@@ -245,11 +247,12 @@ impl TaskLoop {
         }
         let posted = if posted.is_empty() { "none".to_string() } else { posted.join(", ") };
         let old = rec["path"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from);
-        let note = format!("The current {name}:\n{}\n\nThe new file ({}):\n{}\n\nTasks that list {name} and have posted: {posted}.",
-                           files::head_of(old.as_deref()), job.tid(), files::head_of(Some(&source)));
+        let note = format!("The current {name}:\n{}\n\nThe new file ({}):\n{}\n\nTasks that list {name} and have posted: \
+                            {posted}.", files::head_of(old.as_deref()), job.tid(), files::head_of(Some(&source)));
         let question = format!("{} wants to change the ruler {name}: {change}", job.tid());
         let options: Vec<String> = RULER_OPTIONS.iter().map(|o| o.to_string()).collect();
-        let decision = self.ask_council(job, &question, &options, Extra { report: &ap.summary, note: &note, ..Extra::default() })?;
+        let extra = Extra { report: &ap.summary, note: &note, ..Extra::default() };
+        let decision = self.ask_council(job, &question, &options, extra)?;
         if decision["choice"] != ACCEPT {
             let text = format!("The council kept the ruler {name}. The change was not used.");
             return journal_finding(&self.engine, job, &text);
@@ -374,7 +377,8 @@ impl TaskLoop {
         job.run.beat(None, None)?;
         let cost = result.cost_usd;
         if result.unavailable {
-            let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable."), 300);
+            let said = result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable.");
+            let reason = short(said, 300);
             self.engine.store.finish_attempt(attempt, "expired", cost, &reason)?;
             return Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }));
         }
