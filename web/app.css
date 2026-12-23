@@ -148,7 +148,7 @@ button.chip { cursor: pointer; }
 .d-att .d-sum { width: 100%; overflow-wrap: break-word; }
 .d-pre { margin: 0; padding: 10px; background: var(--panel); border-radius: 2px; font: 11.5px/1.5 var(--f-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 280px; overflow: auto; color: var(--ink); }
 dl + .d-actions { margin-top: 12px; }
-.d-steps { margin: 0; padding-left: 1.4em; display: grid; gap: 4px; font-size: 13.5px; }
+.d-steps { margin: 0; padding-left: 1.8em; list-style: decimal; display: grid; gap: 4px; font-size: 13.5px; }
 .d-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
 .d-list li { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 2px; min-width: 0; overflow-wrap: anywhere; }
 .d-files { margin: 0; padding: 0; list-style: none; font-size: 13px; overflow-wrap: anywhere; }
