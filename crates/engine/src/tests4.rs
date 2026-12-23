@@ -997,3 +997,21 @@ fn test_snapshot_shows_a_hold_while_the_service_is_away() {
     assert_eq!(hold["reason"], "The agent is away.");
     assert!(hold["until"].as_f64().unwrap() >= retry);
 }
+
+#[test]
+fn a_task_that_another_program_added_is_seen_at_the_next_refresh() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    kit.refresh(&oid).unwrap();
+    assert!(!kit.graph(&oid).unwrap().tasks.contains_key("lab-late"));
+
+    let other = factory_core::store::Store::open(&kit.dir.path().join("f.sqlite")).unwrap();
+    let mut lab = kit.task_def(&oid, "trace-ops").unwrap();
+    lab.id = "lab-late".into();
+    other.add_order_task(&oid, &lab).unwrap();
+    other.save_state(&factory_core::contracts::TaskState::new(&oid, "lab-late")).unwrap();
+
+    kit.refresh(&oid).unwrap();
+    assert!(kit.graph(&oid).unwrap().tasks.contains_key("lab-late"));
+    assert_eq!(kit.state(&oid, "lab-late").unwrap().status, kit.state(&oid, "trace-ops").unwrap().status);
+}

@@ -83,6 +83,8 @@ struct Kept {
     next_expiry: HashMap<String, Option<f64>>,
     /// orders that wait for an agent service (DESIGN 5.5 E)
     holds: HashMap<String, Hold>,
+    /// `Stamp::others` at the last refresh
+    others: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

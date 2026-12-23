@@ -1091,3 +1091,47 @@ fn test_everything_written_by_rust_reads_in_python_as_rust_reads_it() {
         }
     }
 }
+
+#[test]
+fn the_stamp_changes_with_every_write_here_and_in_another_program() {
+    let (dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let at_first = store.stamp().unwrap();
+    store.get_order("o1").unwrap();
+    assert_eq!(store.stamp().unwrap(), at_first, "reading is no change");
+
+    let note = |text: &str| OrderUpdate { note: Some(text.into()), ..Default::default() };
+    store.update_order("o1", note("mine")).unwrap();
+    let after_mine = store.stamp().unwrap();
+    assert!(after_mine.own != at_first.own && after_mine.others == at_first.others, "{at_first:?} {after_mine:?}");
+
+    let other = Store::open(&dir.path().join("sub").join("factory.sqlite")).unwrap();
+    other.update_order("o1", note("theirs")).unwrap();
+    let after_theirs = store.stamp().unwrap();
+    assert!(after_theirs.own == after_mine.own && after_theirs.others != after_mine.others, "{after_mine:?} {after_theirs:?}");
+    assert_eq!(store.stamp().unwrap(), after_theirs);
+}
+
+#[test]
+fn another_program_gets_its_turn_while_this_one_writes_without_a_pause() {
+    let (dir, store) = fixture();
+    new_order(&store, "o1", None);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                store.transaction(|| -> crate::Result<()> {
+                    store.update_order("o1", OrderUpdate { note: Some("busy".into()), ..Default::default() })?;
+                    std::thread::sleep(Duration::from_millis(5));
+                    Ok(())
+                }).unwrap();
+            }
+        });
+        let other = Store::open(&dir.path().join("sub").join("factory.sqlite"));
+        let wrote = other.and_then(|o| {
+            (0..5).try_for_each(|i| o.update_order("o1", OrderUpdate { note: Some(format!("theirs {i}")), ..Default::default() }))
+        });
+        done.store(true, Ordering::Relaxed);
+        wrote.unwrap();
+    });
+}

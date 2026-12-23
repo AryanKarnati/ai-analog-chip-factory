@@ -66,7 +66,8 @@ fn run_as(args: &Run, place: Place, con: &mut Console, work_of: &dyn Fn(&Factory
     if order.status != OrderStatus::Running {
         f.check_machine(&args.order);
     }
-    let pool = LoopPool::new(f.engine.clone(), f.guard.clone(), work_of(&f), f.engine.settings().pool_size);
+    // Another order can still be marked as running, also a live one that costs money: nobody asked for it here.
+    let pool = LoopPool::for_order(f.engine.clone(), f.guard.clone(), work_of(&f), f.engine.settings().pool_size, &args.order);
     let supervisor = Supervisor::new(f.engine.clone(), LOOK_EVERY);
     pool.start();
     supervisor.start();

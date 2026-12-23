@@ -3,6 +3,7 @@
 
 use crate::taskloop::TaskLoop;
 use factory_core::{Error, Result};
+use factory_core::store::Stamp;
 use factory_core::util::{Signal, note, now};
 use factory_engine::Engine;
 use factory_guard::Guard;
@@ -17,6 +18,9 @@ use std::time::{Duration, Instant};
 
 /// A loop with nothing to do looks again this often.
 pub const IDLE: Duration = Duration::from_millis(200);
+/// While nothing is written to the database, a pool that found nothing to do looks again this often. Some things come with time
+/// alone, such as the end of a hold.
+const LOOK_ANYWAY: Duration = Duration::from_secs(1);
 /// How often the supervisor refreshes every open order.
 pub const SUPERVISE: Duration = Duration::from_secs(1);
 /// While the pool stops, the agents in flight are cancelled again this often.
@@ -44,6 +48,8 @@ pub struct LoopPool {
     engine: Arc<Engine>,
     guard: Arc<Guard>,
     work: Arc<dyn Work>,
+    /// the one order to work on (`./run.sh run`); None: every running order
+    only: Option<String>,
     state: Mutex<PoolState>,
 }
 
@@ -55,8 +61,18 @@ struct PoolState {
     retiring: BTreeMap<String, Rec>,
     /// round-robin cursor over the running orders
     rr: usize,
+    /// the last look at every running order that found nothing to do
+    quiet: Option<Quiet>,
     /// when a loop error text was last printed
     reported: HashMap<String, Instant>,
+}
+
+/// How things stood when no running order had a task to take.
+struct Quiet {
+    stamp: Stamp,
+    /// whether a job waited for memory: live orders were passed over then
+    waiting: bool,
+    at: Instant,
 }
 
 /// One loop thread, as the pool sees it.
@@ -91,16 +107,27 @@ impl Drop for Ended {
 }
 
 impl LoopPool {
+    /// A pool that works on every running order.
     pub fn new(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64) -> Arc<LoopPool> {
+        LoopPool::made(engine, guard, work, size, None)
+    }
+
+    /// A pool that works on one order only, whatever else is running.
+    pub fn for_order(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64, order: &str) -> Arc<LoopPool> {
+        LoopPool::made(engine, guard, work, size, Some(order.into()))
+    }
+
+    fn made(engine: Arc<Engine>, guard: Arc<Guard>, work: Arc<dyn Work>, size: i64, only: Option<String>) -> Arc<LoopPool> {
         let state = PoolState {
             size: size.max(0) as usize,
             running: false,
             loops: BTreeMap::new(),
             retiring: BTreeMap::new(),
             rr: 0,
+            quiet: None,
             reported: HashMap::new(),
         };
-        Arc::new(LoopPool { engine, guard, work, state: Mutex::new(state) })
+        Arc::new(LoopPool { engine, guard, work, only, state: Mutex::new(state) })
     }
 
     pub fn start(self: &Arc<Self>) {
@@ -240,20 +267,30 @@ impl LoopPool {
     }
 
     /// The next ready task, from the running orders in turn. A live order waits while a job waits for memory, so the
-    /// other orders are tried instead.
+    /// other orders are tried instead. When there was nothing to do and nothing has been written since, nobody looks: an order
+    /// can wait for days, and a look reads all of its tasks.
     fn pick(&self, loop_id: &str) -> Result<Option<(String, String)>> {
-        let orders = self.engine.running_orders()?;
+        let stamp = self.engine.store.stamp()?;      // before the look, so that a change during it counts
+        let waiting = self.guard.waiting() > 0;
+        let quiet = |q: &Quiet| q.stamp == stamp && q.waiting == waiting && q.at.elapsed() < LOOK_ANYWAY;
+        if self.state.lock().quiet.as_ref().is_some_and(quiet) {
+            return Ok(None);
+        }
+        let mut orders = self.engine.running_orders()?;
+        orders.retain(|id| self.only.as_ref().is_none_or(|only| id == only));
         if orders.is_empty() {
             return Ok(None);
         }
         let start = self.next_cursor(orders.len());
-        let waiting = self.guard.waiting() > 0;
         for order in orders.iter().cycle().skip(start).take(orders.len()) {
             if waiting && self.engine.order_settings(order)?.live() {
                 continue;
             }
-            return Ok(self.engine.claim(order, loop_id)?.map(|task| (order.clone(), task)));
+            if let Some(task) = self.engine.claim(order, loop_id)? {
+                return Ok(Some((order.clone(), task)));
+            }
         }
+        self.state.lock().quiet = Some(Quiet { stamp, waiting, at: Instant::now() });
         Ok(None)
     }
 
