@@ -410,3 +410,32 @@ fn test_command_backend_job_is_a_seat_for_the_council_and_an_agent_otherwise() {
     assert_eq!(kind_of_running_job("maker"), "agent");
     assert_eq!(kind_of_running_job("checker"), "agent");
 }
+
+#[test]
+fn the_last_whole_object_is_the_answer() {
+    let long_garbage = "{\"a\n".repeat(400_000);
+    let cases = [
+        ("The 5\" wafer: {\"a\": 1} done", Some(json!({"a": 1}))),
+        ("a loose { and then\n{\"a\": {\"b\": 2}}\n", Some(json!({"a": {"b": 2}}))),
+        ("he said \"{ and\n{\"a\": \"} {\"}\n", Some(json!({"a": "} {"}))),
+        ("{\"a\": 1}\n{\"a\": 2, \"files\": [{\"path\": \"x\"},]}", Some(json!({"a": 1}))),
+        ("{\"files\": [{\"path\": \"x\"},]}", None),
+        ("}}} {\"a\": \"\\\"}\"} {", Some(json!({"a": "\"}"}))),
+        ("[{\"a\": 1}, {\"a\": 2}]", Some(json!({"a": 2}))),
+        ("", None),
+    ];
+    for (text, want) in cases {
+        assert_eq!(last_json_object(text, false).map(Value::Object), want, "{text}");
+    }
+    let started = Instant::now();
+    let text = format!("{long_garbage}{{\"a\": 3}}\n{long_garbage}");
+    assert_eq!(last_json_object(&text, false).map(Value::Object), Some(json!({"a": 3})));
+    assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[test]
+fn of_a_cut_text_only_whole_lines_count() {
+    let cut = "\"b\": {\"c\": 1}}\n {\"d\": 2}\n{\"e\": 3}\n x {\"f\": 4}\n";
+    assert_eq!(last_json_object(cut, true).map(Value::Object), Some(json!({"e": 3})));
+    assert_eq!(last_json_object("{\"a\": 1}", true), None);
+}

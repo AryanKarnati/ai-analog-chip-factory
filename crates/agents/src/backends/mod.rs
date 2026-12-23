@@ -26,7 +26,7 @@ pub fn make_backend(
     machine: &Arc<Machine>,
 ) -> Result<Arc<dyn AgentBackend>> {
     match cfg.kind.as_str() {
-        "dryrun" => Ok(Arc::new(DryRunBackend::new(cfg, settings, None))),
+        "dryrun" => Ok(Arc::new(DryRunBackend::try_new(cfg, settings, None)?)),
         "claude-code" => Ok(Arc::new(ClaudeCodeBackend::new(cfg, settings, guard.clone(), machine.clone()))),
         "command" => Ok(Arc::new(CommandBackend::new(cfg, settings, guard.clone(), machine.clone()))),
         other => Err(Error::invalid(format!(

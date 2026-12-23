@@ -16,6 +16,7 @@ use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult,
 use factory_core::py;
 use factory_guard::{Guard, Job, Kind};
 use serde_json::{Map, Value, json};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -346,62 +347,52 @@ fn non_empty(value: &Option<String>) -> Option<String> {
 }
 
 /// The last top-level {...} that parses as JSON (Python's json.loads, so NaN and the like count too). An object inside
-/// another one is skipped. When `partial`, the text starts in the middle of a line, and only an object that starts a
-/// whole line counts.
+/// another one is never taken, also when the outer one does not parse. When `partial`, the beginning of the text was cut
+/// away, and only an object that starts a whole line counts.
 fn last_json_object(text: &str, partial: bool) -> Option<Map<String, Value>> {
-    let bytes = text.as_bytes();
-    let mut found = None;
-    let mut pos = 0;
-    while let Some(offset) = text[pos..].find('{') {
-        let start = pos + offset;
-        if partial && (start == 0 || bytes[start - 1] != b'\n') {
-            pos = start + 1;
-            continue;
-        }
-        match matching_brace(bytes, start) {
-            Some(end) => {
-                // a text that does not read is passed over whole: nothing inside it is taken
-                if let Ok(Value::Object(object)) = py::loads(&text[start..end]) {
-                    found = Some(object);
-                }
-                pos = end;
-            }
-            None => pos = start + 1,
-        }
-    }
-    found
+    let from = if partial { text.find('\n').map_or(text.len(), |at| at + 1) } else { 0 };
+    let braces = top_level_braces(text.as_bytes(), from);
+    let whole = |start: usize| !partial || text.as_bytes()[start - 1] == b'\n';
+    braces.iter().rev().filter(|(start, _)| whole(*start)).find_map(|&(start, end)| match py::loads(&text[start..end]) {
+        Ok(Value::Object(object)) => Some(object),
+        _ => None,
+    })
 }
 
-/// The end (after the brace) of the object that opens at `start`, skipping the braces inside strings. None when it
-/// never closes.
-fn matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
+/// Where the outermost {...} of the text start and end, found in one pass, so that a long output full of loose braces
+/// takes no longer than any other. JSON has no line end inside a string, so a stray quote counts for its own line only.
+fn top_level_braces(bytes: &[u8], from: usize) -> VecDeque<(usize, usize)> {
+    let mut open: VecDeque<usize> = VecDeque::new();
+    let mut closed: VecDeque<(usize, usize)> = VecDeque::new();
     let mut in_text = false;
-    let mut i = start;
+    let mut i = from;
     while i < bytes.len() {
-        let byte = bytes[i];
-        if in_text {
-            match byte {
-                b'\\' => i += 1,
-                b'"' => in_text = false,
-                _ => {}
-            }
-        } else {
-            match byte {
-                b'"' => in_text = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Some(i + 1);
+        match bytes[i] {
+            b'\n' => in_text = false,
+            b'\\' if in_text => i += 1,
+            b'"' if !open.is_empty() => in_text = !in_text,
+            b'{' if !in_text => push_last(&mut open, i),
+            b'}' if !in_text => {
+                if let Some(start) = open.pop_back() {
+                    while closed.back().is_some_and(|&(inner, _)| inner > start) {
+                        closed.pop_back();
                     }
+                    push_last(&mut closed, (start, i + 1));
                 }
-                _ => {}
             }
+            _ => {}
         }
         i += 1;
     }
-    None
+    closed
+}
+
+/// Adds to the end and forgets the oldest beyond 100,000: the answer is the last object, and memory stays small.
+fn push_last<T>(list: &mut VecDeque<T>, item: T) {
+    if list.len() == 100_000 {
+        list.pop_front();
+    }
+    list.push_back(item);
 }
 
 /// What a stream gave: its text as Python reads it (line ends as \n), and whether its beginning was cut away.
