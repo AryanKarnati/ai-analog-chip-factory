@@ -98,7 +98,7 @@ pub fn maker_prompt(p: &MakerPrompt) -> String {
         );
     }
     parts.push(String::new());
-    parts.push("End with the JSON answer the schema describes.".to_string());
+    parts.push(ANSWER_LAST.to_string());
     parts.join("\n")
 }
 

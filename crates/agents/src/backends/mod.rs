@@ -5,6 +5,9 @@ pub mod claude_code;
 pub mod command;
 pub mod dryrun;
 
+/// The error a call gives when its lease was lost or it was cancelled.
+pub(crate) const CANCELLED: &str = "cancelled: the lease was lost";
+
 use crate::machine::Machine;
 use factory_core::Error;
 use factory_core::Result;

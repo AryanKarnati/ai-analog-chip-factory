@@ -2,6 +2,7 @@
 
 use super::files::{file_has, walk, write};
 use super::{Approach, BREACH, Flow, Inputs, Job, Mark, SEALED_BREACH, TaskLoop, short};
+use factory_agents::prompts::SEAL_TOOL;
 use factory_core::contracts::CANARY;
 use factory_core::py;
 use factory_engine::{byte_forms, sealed_texts};
@@ -13,8 +14,6 @@ use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 const DB_FILE: &str = "factory.sqlite";
-/// The task that seals test items: its work folder is no other task's to read (prompts.SEAL_TOOL).
-const SEAL_TOOL: &str = "seal-tests";
 /// This many sealed items in a maker's folder is no coincidence (§5.5 H).
 const SEALED_HITS: usize = 3;
 /// What a transcript must not name: the factory's database, its controls and its program. Python's needles, and the Rust
@@ -57,6 +56,7 @@ impl TaskLoop {
         others.sort();
         let mut deny: Vec<String> = others.iter().map(|p| p.display().to_string()).collect();
         for t in self.engine.task_defs(job.oid())?.values() {
+            // the task that seals test items: its work folder is no other task's to read
             if t.has_tool(SEAL_TOOL) && t.id != job.tid() {
                 deny.push(self.runs_dir.join(job.oid()).join("tasks").join(&t.id).display().to_string());
             }

@@ -3,7 +3,7 @@
 use crate::Engine;
 use crate::core::{NO_QUORUM, task_of};
 use crate::requests::Journal;
-use factory_core::contracts::{COUNCIL_CAP_OPTIONS, OrderStatus, Status, Step, TaskState};
+use factory_core::contracts::{COUNCIL_CAP_OPTIONS, OrderStatus, PARK_OPTION, Status, Step, TaskState};
 use factory_core::blueprint::Graph;
 use factory_core::store::{Find, OrderUpdate, Put};
 use factory_core::{Error, Result, py};
@@ -204,7 +204,7 @@ impl Engine {
                 let graph = self.graph(order_id)?;
                 self.end_lab(order_id, task_of(&graph, task_id)?, &argument)?;
             }
-            if no_quorum || choice == Some("park the order") {
+            if no_quorum || choice == Some(PARK_OPTION) {
                 let update = OrderUpdate {
                     status: Some(OrderStatus::Parked),
                     note: Some(argument.clone()),

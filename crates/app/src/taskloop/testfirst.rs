@@ -197,7 +197,7 @@ impl TaskLoop {
         };
         self.book(job, &result)?;
         if result.unavailable {
-            let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable."), 300);
+            let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(super::UNAVAILABLE_REASON), 300);
             self.engine.store.finish_attempt(attempt, "expired", result.cost_usd, &reason)?;
             scrub_transcript(workdir, &[], &[canary])?;
             return Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }));

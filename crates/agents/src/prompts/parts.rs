@@ -12,6 +12,8 @@ pub(super) const FORM_VALUE_MAX: usize = 200;
 pub(super) const VALUE_MAX: usize = 200; // long numbers and values in a rerun are shortened to this many characters
 pub(super) const COUNCIL_CONTEXT_MAX: usize = 8000;
 pub const SEAL_TOOL: &str = "seal-tests";
+/// The last line of every maker and checker prompt: the answer it must end with.
+pub(super) const ANSWER_LAST: &str = "End with the JSON answer the schema describes.";
 
 /// The cards speak of the blueprint's example order. On any other order its numbers stand for that order's own (§6.2).
 pub(super) const OTHER_ORDER: &str = "The blueprint's words below were written for its example order, Llama 3.1 8B at 20,000 \

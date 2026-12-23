@@ -65,6 +65,8 @@ const PARKED: &str = "The order is parked.";
 pub(crate) const CHECKER_CASE: &str = "The checker did not write a runnable test.";
 pub(crate) const CAP_CASE: &str = "The spend cap is used up.";
 pub(crate) const BREACH: &str = "P5 breach: a maker reached a hidden test.";
+/// What a try says when the agent service could not be reached and gave no reason of its own.
+pub(crate) const UNAVAILABLE_REASON: &str = "The agent service is unavailable.";
 pub(crate) const SEALED_BREACH: &str = "P5 breach: the maker's files hold test items that are sealed. Items this task needs must be \
                                         drawn from another source or with another seed.";
 pub(crate) const P8_BREACH: &str = "P8 breach: a maker reached the factory's controls.";

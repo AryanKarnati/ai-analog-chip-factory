@@ -236,6 +236,12 @@ pub fn take(env: &Env, oid: &str, tid: &str) {
         env.eng.release(oid, &other, LOOP, "not now").unwrap();
     }
 }
+/// Puts a task that has no upstream (so nothing can make it ready) on the loop's lease, as a claim would.
+pub fn claim_by_hand(env: &Env, oid: &str, tid: &str) {
+    let mut st = env.store().get_state(oid, tid).unwrap();
+    (st.status, st.lease, st.lease_expires) = (Status::Active, Some(LOOP.into()), Some(now() + 60.0));
+    env.store().save_state(&st).unwrap();
+}
 /// The task posts another number, so what stands on it goes stale.
 pub fn move_number(env: &Env, oid: &str, tid: &str, value: i64) {
     let mut st = env.store().get_state(oid, tid).unwrap();

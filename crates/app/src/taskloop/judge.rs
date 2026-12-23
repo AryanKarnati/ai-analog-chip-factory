@@ -7,7 +7,9 @@ use super::{
 };
 use factory_agents::prompts::{self, RedteamPrompt};
 use factory_agents::testrun::copy_folder;
-use factory_core::contracts::{AgentCall, AgentResult, Attempt, RULER_OPTIONS, Step, TaskDef, TestOutcome, VERDICT_SCHEMA};
+use factory_core::contracts::{
+    AgentCall, AgentResult, Attempt, PARK_OPTION, RULER_OPTIONS, Step, TaskDef, TestOutcome, VERDICT_SCHEMA,
+};
 use factory_core::util::sha256_file;
 use factory_core::{Error, py};
 use factory_engine::{Engine, holds_sealed, sealed_texts};
@@ -31,7 +33,7 @@ static COUNCIL_NUMBER: LazyLock<Regex> =
 const MARGINS: &[&str] = &["5%", "10%", "20%", "30%", "50%", "100%"];
 const BARS: &[&str] = &["90% of the seeds", "95% of the seeds", "99% of the seeds"];
 /// The council's choice that lets a changed ruler in (RULER_OPTIONS holds it second).
-pub(crate) const ACCEPT: &str = "accept the change";
+pub(crate) const ACCEPT: &str = RULER_OPTIONS[1];
 const HIDDEN_PART: &str = "hidden";
 const RED_TEAM_TRIES: usize = 2;
 /// The answer of a maker that has nothing in it (assets/made.py, EMPTY_ANSWER).
@@ -179,9 +181,9 @@ impl TaskLoop {
             return Ok(None);
         }
         // the council may stop the order (round 6)
-        if py::str_of(&decision["choice"]).to_lowercase().starts_with("park the order") {
+        if py::str_of(&decision["choice"]).to_lowercase().starts_with(PARK_OPTION) {
             let mut parked_choice = decision.clone();
-            parked_choice["choice"] = json!("park the order");
+            parked_choice["choice"] = json!(PARK_OPTION);
             self.engine.apply_council(job.oid(), job.tid(), &parked_choice)?;
             self.let_go(job, PARKED);
             return Ok(None);
@@ -378,7 +380,7 @@ impl TaskLoop {
         job.run.beat(None, None)?;
         let cost = result.cost_usd;
         if result.unavailable {
-            let said = result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable.");
+            let said = result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(super::UNAVAILABLE_REASON);
             let reason = short(said, 300);
             self.engine.store.finish_attempt(attempt, "expired", cost, &reason)?;
             return Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }));
