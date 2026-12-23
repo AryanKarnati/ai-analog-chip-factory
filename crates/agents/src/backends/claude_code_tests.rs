@@ -2,10 +2,12 @@
 //! plays the `claude` command. Each test has its own machine, with the fake's variables in that machine's environment.
 
 use super::*;
+use crate::backends::away::{LIMIT_MESSAGE, TextScan};
 use crate::backends::{make_backend, thread_count};
+use std::process::Command;
 use factory_core::Error;
 use factory_core::contracts::{MAKER_SCHEMA, Settings};
-use factory_guard::Limits;
+use factory_guard::{Limits, Place};
 use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Mutex;
@@ -24,12 +26,11 @@ struct Rig {
 
 impl Rig {
     fn new(vars: &[(&str, &str)]) -> Rig {
-        Rig::build(vars, |_| {})
+        Rig::build(tempfile::tempdir().expect("a temp folder"), vars, |_| {})
     }
 
     /// `setup` runs on the home folder before the machine looks at it.
-    fn build(vars: &[(&str, &str)], setup: impl FnOnce(&Path)) -> Rig {
-        let dir = tempfile::tempdir().expect("a temp folder");
+    fn build(dir: TempDir, vars: &[(&str, &str)], setup: impl FnOnce(&Path)) -> Rig {
         let home = dir.path().join("home");
         fs::create_dir_all(&home).expect("home");
         setup(&home);
@@ -452,13 +453,17 @@ fn test_claude_code_grandchild_holding_stdout_does_not_hang() {
 }
 
 #[test]
-fn test_claude_code_memory_stop_without_a_result_is_not_away() {
-    // The job was stopped for memory and the program gave no result: the error says so, and it is not "unavailable".
+fn test_claude_code_memory_stop_needs_claude_code_itself_stopped() {
+    // Claude Code itself was killed (signal 9) and a program of the job was stopped for memory: the memory message.
+    let killed = Command::new("sh").args(["-c", "kill -9 $$"]).status().expect("sh");
+    let mut scan = TextScan::default();
+    scan.feed("Not logged in");
     let sup = Supervised {
         result_event: None,
         last_rate: None,
-        status: None,
+        status: Some(killed),
         stderr: "Not logged in".into(),
+        scan,
         cancelled: false,
         timed_out: false,
     };
@@ -468,6 +473,117 @@ fn test_claude_code_memory_stop_without_a_result_is_not_away() {
         res.error.as_deref(),
         Some("Claude Code was stopped: the agent and its programs used more than 3.0 GB of memory.")
     );
+    // Claude Code exited on its own: the kills are not its doing, so the away rules decide (login here).
+    let own = Command::new("sh").args(["-c", "exit 1"]).status().expect("sh");
+    let sup = Supervised { status: Some(own), ..sup };
+    let res = no_result(&sup, 2, 3 * GB, 1.0, "t");
+    assert!(res.unavailable);
+    assert_eq!(res.error.as_deref(), Some("Claude Code is not logged in. Run `claude` once and log in."));
+}
+
+#[test]
+fn test_claude_code_usage_limit_after_an_agent_script_was_stopped_is_away() {
+    // An agent's script was stopped for memory earlier; Claude Code then ends with a usage limit: that is away.
+    let mut scan = TextScan::default();
+    scan.feed("You've hit your usage limit");
+    let sup = Supervised {
+        result_event: Some(json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+                                  "result": "You've hit your usage limit", "api_error_status": 429})),
+        last_rate: None,
+        status: None,
+        stderr: String::new(),
+        scan,
+        cancelled: false,
+        timed_out: false,
+    };
+    let res = settle(&maker(Path::new("/tmp/x")), &sup, 1, 3 * GB, 1.0, "t");
+    assert!(!res.ok && res.unavailable);
+    assert_eq!(res.error.as_deref(), Some("Claude's usage limit is reached."));
+    assert_eq!(res.memory_kills, 0, "settle does not set the kills: the caller does");
+    // and with the program gone without a result, the limit text in stderr is away too
+    let sup = Supervised { result_event: None, stderr: "usage limit reached".into(), status: None,
+                           scan: { let mut s = TextScan::default(); s.feed("usage limit reached"); s }, ..sup };
+    let res = settle(&maker(Path::new("/tmp/x")), &sup, 1, 3 * GB, 1.0, "t");
+    assert!(res.unavailable, "{:?}", res.error);
+}
+
+#[test]
+fn test_away_rules_see_all_of_stderr_as_it_is_read() {
+    // The limit text comes first, then far more than the 64 KB kept for the message.
+    let side = parking_lot::Mutex::new(StderrSide::default());
+    let text = format!("usage limit reached\n{}", "x".repeat(200 * 1024));
+    let mut dec = Decoder::default();
+    for piece in text.as_bytes().chunks(777) {
+        add_stderr(&side, &dec.push(piece));
+    }
+    add_stderr(&side, &dec.finish());
+    let side = side.lock();
+    assert!(side.tail.len() <= STDERR_KEEP);
+    assert_eq!(side.scan.message(), Some(LIMIT_MESSAGE));
+}
+
+#[test]
+fn test_decoder_lone_cr_ends_a_line_and_crlf_is_one_line_end() {
+    let mut dec = Decoder::default();
+    let mut text = dec.push(b"a\rb\r\nc");
+    text.push_str(&dec.push(b"\nd\r"));
+    text.push_str(&dec.finish());
+    assert_eq!(text, "a\nb\nc\nd\n");
+}
+
+#[test]
+fn test_decoder_keeps_a_character_cut_by_a_read() {
+    let mut dec = Decoder::default();
+    let bytes = "é!".as_bytes(); // two bytes for the é
+    let mut text = dec.push(&bytes[..1]);
+    text.push_str(&dec.push(&bytes[1..]));
+    text.push_str(&dec.finish());
+    assert_eq!(text, "é!");
+}
+
+#[test]
+fn test_python_float_rules_for_cost_and_reset_time() {
+    assert_eq!(parse_py_float(" 1_000.5 "), Some(1000.5));
+    assert_eq!(parse_py_float("1__0"), None);
+    assert_eq!(parse_py_float("_1"), None);
+    assert!(parse_py_float("nan").is_some_and(f64::is_nan));
+    assert_eq!(parse_py_float("inf"), Some(f64::INFINITY));
+    assert_eq!(py_float(&json!(true)), Some(1.0));
+    assert_eq!(py_float(&json!(null)), None);
+    let rate = |at: Value| json!({"status": "rejected", "resetsAt": at});
+    assert_eq!(retry_at(Some(&rate(json!("1_900_000_000")))), Some(1900000000.0));
+    assert_eq!(retry_at(Some(&rate(json!("inf")))), None, "a time that is not finite counts as none");
+    assert_eq!(retry_at(Some(&rate(json!("nan")))), None);
+    assert_eq!(retry_at(Some(&rate(json!(null)))), None);
+}
+
+#[test]
+fn test_claude_code_text_costs_and_bool_costs_are_read_as_python_reads_them() {
+    let event = json!({"type": "result", "subtype": "success", "is_error": false, "result": "done",
+                       "total_cost_usd": "0.25", "structured_output": {"a": 1}});
+    let sup = Supervised { result_event: None, last_rate: None, status: None, stderr: String::new(),
+                           scan: TextScan::default(), cancelled: false, timed_out: false };
+    let res = result_of(&maker(Path::new("/tmp/x")), &event, 1.0, "t", &sup);
+    assert!(res.ok, "{:?}", res.error);
+    assert!((res.cost_usd - 0.25).abs() < 1e-12);
+}
+
+#[test]
+fn test_claude_code_empty_schema_sends_no_json_schema() {
+    let rig = Rig::new(&[("FAKE_CLAUDE_MODE", "ok")]);
+    let mut call = maker(&rig.folder("empty-schema"));
+    call.schema = Some(json!({}));
+    let backend = rig.backend("auto");
+    let argv = backend.argv("claude", &call, "/s.json");
+    assert!(!argv.iter().any(|a| a == "--json-schema"));
+}
+
+#[test]
+fn test_claude_code_empty_cli_name_is_not_installed() {
+    let rig = Rig::new(&[("CLAUDE_CODE_BIN", "")]);
+    let res = run_with(&rig, &maker(&rig.folder("empty-bin")), "auto");
+    assert!(res.unavailable);
+    assert_eq!(res.error.as_deref(), Some(NOT_INSTALLED));
 }
 
 // ───────────────────────── dispatch ─────────────────────────
@@ -557,7 +673,7 @@ fn test_deny_rules_for_folders_and_files() {
 
     let f = folder.canonicalize().expect("folder");
     let d = db.canonicalize().expect("db");
-    let l = resolve(&later);
+    let l = realpath(&later);
     let work = rig.folder("work").canonicalize().expect("work");
     assert_eq!(
         rig.last()["settings"],
@@ -732,7 +848,7 @@ fn test_required_with_programs_present_sends_the_sandbox() {
 
 #[test]
 fn test_secret_paths_join_the_deny_rules_and_the_sandbox_denial() {
-    let rig = Rig::build(&[("FAKE_CLAUDE_MODE", "ok")], |home| {
+    let rig = Rig::build(tempfile::tempdir().expect("a temp folder"), &[("FAKE_CLAUDE_MODE", "ok")], |home| {
         fs::create_dir_all(home.join(".ssh")).expect("secret folder");
     });
     let folder = rig.folder("checker");
@@ -750,4 +866,317 @@ fn test_secret_paths_join_the_deny_rules_and_the_sandbox_denial() {
         sent["sandbox"]["filesystem"]["denyRead"],
         json!([folder.canonicalize().expect("folder").display().to_string(), s_abs.display().to_string(), "/run"])
     );
+}
+
+// ───────────────────────── through run(): a stand-in claude that records what it was started with ─────────────────────────
+
+const RESULT_LINE: &str = concat!(
+    r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","total_cost_usd":0,"#,
+    r#""structured_output":{"ok":true}}'"#
+);
+
+/// A rig whose CLAUDE_CODE_BIN is a shell script in its folder. The script first writes down what it was started with:
+/// `argv`, `settings.json` (the --settings file), `env`, `prompt` and its own `pid`, all in STUB_DIR. Then it runs
+/// `body`. `path` replaces the machine's PATH when given.
+fn stub_rig(body: &str, path: Option<&str>) -> Rig {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let script = dir.path().join("claude-stub");
+    let text = format!(
+        "#!/bin/sh\n\
+         printf '%s\\n' \"$@\" > \"$STUB_DIR/argv\"\n\
+         prev=\"\"\n\
+         for a in \"$@\"; do\n\
+           if [ \"$prev\" = \"--settings\" ]; then cp \"$a\" \"$STUB_DIR/settings.json\"; fi\n\
+           prev=\"$a\"\n\
+         done\n\
+         env > \"$STUB_DIR/env\"\n\
+         cat > \"$STUB_DIR/prompt\"\n\
+         echo $$ > \"$STUB_DIR/pid\"\n\
+         {body}\n"
+    );
+    fs::write(&script, text).expect("the stub");
+    fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("stub mode");
+    let stub_dir = dir.path().display().to_string();
+    let stub = script.display().to_string();
+    let mut vars = vec![("CLAUDE_CODE_BIN", stub.as_str()), ("STUB_DIR", stub_dir.as_str())];
+    if let Some(path) = path {
+        vars.push(("PATH", path));
+    }
+    Rig::build(dir, &vars, |_| {})
+}
+
+/// A folder with programs that pass as bubblewrap and socat (they exit 0), for a PATH of its own.
+fn sandbox_tools(names: &[&str]) -> TempDir {
+    let dir = tempfile::tempdir().expect("tools folder");
+    for name in names {
+        let path = dir.path().join(name);
+        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("tool");
+        fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("tool mode");
+    }
+    dir
+}
+
+fn path_with_tools(tools: &TempDir) -> String {
+    format!("{}:{}", tools.path().display(), std::env::var("PATH").unwrap_or_default())
+}
+
+fn stub_out(rig: &Rig, name: &str) -> String {
+    fs::read_to_string(rig.dir.path().join(name)).unwrap_or_default()
+}
+
+fn stub_settings(rig: &Rig) -> Value {
+    serde_json::from_str(&stub_out(rig, "settings.json")).expect("the settings the stub read")
+}
+
+fn alive(pid: i64) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(')').next().is_some_and(|rest| !rest.trim_start().starts_with('Z')))
+}
+
+fn guard_with(total: u64, per_job: u64) -> Arc<Guard> {
+    Guard::new(Limits { total, per_job }, Place::Watch)
+}
+
+#[test]
+fn test_run_sends_the_sandbox_block_when_bwrap_and_socat_pass_the_check() {
+    let tools = sandbox_tools(&["bwrap", "socat"]);
+    let path = path_with_tools(&tools);
+    let rig = stub_rig(RESULT_LINE, Some(&path));
+    let res = run_with(&rig, &maker(&rig.folder("sb")), "auto");
+    assert!(res.ok, "{:?}", res.error);
+    let sent = stub_settings(&rig);
+    assert_eq!(sent["sandbox"]["enabled"], json!(true));
+    assert_eq!(sent["permissions"]["blockReadsOutsideWorkingDirectories"], json!(true));
+}
+
+#[test]
+fn test_run_sends_no_sandbox_block_when_only_socat_is_there() {
+    let tools = sandbox_tools(&["socat"]);
+    let path = path_with_tools(&tools);
+    let rig = stub_rig(RESULT_LINE, Some(&path));
+    let res = run_with(&rig, &maker(&rig.folder("nosb")), "auto");
+    assert!(res.ok, "{:?}", res.error);
+    assert!(stub_settings(&rig).get("sandbox").is_none());
+}
+
+#[test]
+fn test_run_required_without_the_programs_refuses_and_starts_nothing() {
+    let tools = sandbox_tools(&["socat"]);
+    let path = path_with_tools(&tools);
+    let rig = stub_rig(RESULT_LINE, Some(&path));
+    let res = run_with(&rig, &maker(&rig.folder("req")), "required");
+    assert_eq!(res.error.as_deref(), Some(SANDBOX_MISSING));
+    assert!(!rig.dir.path().join("argv").exists(), "the stand-in never ran");
+}
+
+#[test]
+fn test_run_required_with_the_programs_starts_with_the_sandbox() {
+    let tools = sandbox_tools(&["bwrap", "socat"]);
+    let path = path_with_tools(&tools);
+    let rig = stub_rig(RESULT_LINE, Some(&path));
+    let res = run_with(&rig, &maker(&rig.folder("req-ok")), "required");
+    assert!(res.ok, "{:?}", res.error);
+    assert_eq!(stub_settings(&rig)["sandbox"]["failIfUnavailable"], json!(true));
+}
+
+#[test]
+fn test_run_sends_thread_variables_to_programs_but_not_to_the_council() {
+    let rig = stub_rig(RESULT_LINE, None);
+    assert!(run_with(&rig, &maker(&rig.folder("threads")), "auto").ok);
+    assert!(stub_out(&rig, "env").lines().any(|l| l.starts_with("OMP_NUM_THREADS=")));
+    assert!(stub_out(&rig, "env").lines().any(|l| l == "MALLOC_ARENA_MAX=2"));
+    let council = cc_call(&rig.folder("council"), "council", 60.0, false, None, None);
+    assert!(run_with(&rig, &council, "auto").ok);
+    assert!(!stub_out(&rig, "env").lines().any(|l| l.starts_with("OMP_NUM_THREADS=")));
+}
+
+#[test]
+fn test_run_enters_the_job_and_leaves_nothing_the_agent_started_alive() {
+    let body = "sleep 30 &\necho $! > \"$STUB_DIR/child\"\n".to_string() + RESULT_LINE;
+    let rig = stub_rig(&body, None);
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard_with(1 << 30, 1 << 30),
+        rig.machine.clone(),
+    );
+    let res = backend.run(&maker(&rig.folder("job")), None);
+    assert!(res.ok, "{:?}", res.error);
+    let child: i64 = stub_out(&rig, "child").trim().parse().expect("the child's pid");
+    assert!(!alive(child), "the agent's sleep is gone");
+}
+
+#[test]
+fn test_run_escaped_child_holding_stdout_does_not_hold_up_the_call() {
+    let body = "setsid -f sleep 12\n".to_string() + RESULT_LINE;
+    let rig = stub_rig(&body, None);
+    let t0 = Instant::now();
+    let res = run_with(&rig, &maker(&rig.folder("escape")), "auto");
+    let elapsed = t0.elapsed();
+    assert!(res.ok, "{:?}", res.error);
+    assert!(elapsed < Duration::from_secs(11), "{elapsed:?}");
+}
+
+#[test]
+fn test_run_waits_for_memory_before_the_time_limit_starts() {
+    let rig = stub_rig(RESULT_LINE, None);
+    let guard = guard_with(600 << 20, 512 << 20);
+    let hog = guard.start(Kind::Agent, "hog", None, None).expect("the hog starts");
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(hog);
+    });
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard,
+        rig.machine.clone(),
+    );
+    let seen = parking_lot::Mutex::new(Vec::new());
+    let listen = |text: &str| seen.lock().push(text.to_string());
+    let res = backend.run(&cc_call(&rig.folder("wait"), "maker", 1.0, true, None, None), Some(&listen));
+    release.join().expect("release");
+    assert!(res.ok, "the time limit started after the wait: {:?}", res.error);
+    assert!(res.duration_s < 1.0, "the wait is not in the duration: {}", res.duration_s);
+    assert!(seen.lock().iter().any(|t| t.contains("waits for free memory")));
+}
+
+#[test]
+fn test_run_wait_for_memory_can_be_cancelled() {
+    let rig = stub_rig(RESULT_LINE, None);
+    let guard = guard_with(600 << 20, 512 << 20);
+    let hog = guard.start(Kind::Agent, "hog", None, None).expect("the hog starts");
+    let cancel = Arc::new(Signal::new());
+    let setter = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.set();
+        })
+    };
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard,
+        rig.machine.clone(),
+    );
+    let mut call = maker(&rig.folder("cancelwait"));
+    call.cancel = Some(cancel);
+    let t0 = Instant::now();
+    let res = backend.run(&call, None);
+    setter.join().expect("setter");
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    assert_eq!(res.error.as_deref(), Some("cancelled: the lease was lost"));
+    assert!(!rig.dir.path().join("argv").exists(), "nothing was started");
+    drop(hog);
+}
+
+#[test]
+fn test_run_council_seat_is_held_back_only_by_seats() {
+    // A seat holds 512 MB. Total 1.2 GB: another seat fits beside it, an agent (1 GB share) does not.
+    let rig = stub_rig(RESULT_LINE, None);
+    let guard = guard_with(1200 << 20, 2 << 30);
+    let seat = guard.start(Kind::Seat, "seat", None, None).expect("the seat starts");
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard,
+        rig.machine.clone(),
+    );
+    let seen = parking_lot::Mutex::new(Vec::new());
+    let listen = |text: &str| seen.lock().push(text.to_string());
+    let council = cc_call(&rig.folder("seat-council"), "council", 30.0, false, None, None);
+    assert!(backend.run(&council, Some(&listen)).ok);
+    assert!(!seen.lock().iter().any(|t| t.contains("waits for free memory")), "a seat waits for no seat");
+
+    let cancel = Arc::new(Signal::new());
+    let setter = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            cancel.set();
+        })
+    };
+    let mut maker_call = maker(&rig.folder("seat-maker"));
+    maker_call.cancel = Some(cancel);
+    let res = backend.run(&maker_call, Some(&listen));
+    setter.join().expect("setter");
+    assert_eq!(res.error.as_deref(), Some("cancelled: the lease was lost"));
+    assert!(seen.lock().iter().any(|t| t.contains("waits for free memory")), "an agent waits");
+    drop(seat);
+}
+
+#[test]
+fn test_run_reports_a_stopped_program_and_the_kills_for_memory() {
+    // The agent's own program uses more than the job's 200 MB: it is stopped and the call says so.
+    let body = "exec python3 -c 'import time; x = bytearray(300 * 1024 * 1024); time.sleep(20)'";
+    let rig = stub_rig(body, None);
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard_with(1 << 30, 200 << 20),
+        rig.machine.clone(),
+    );
+    let res = backend.run(&cc_call(&rig.folder("mem"), "maker", 60.0, true, None, None), None);
+    assert!(res.memory_kills >= 1, "{res:?}");
+    assert!(!res.unavailable);
+    assert!(res.error.as_deref().is_some_and(|e| e.starts_with("Claude Code was stopped")), "{:?}", res.error);
+}
+
+#[test]
+fn test_a_listener_that_panics_while_waiting_leaves_the_queue_alone() {
+    let rig = stub_rig(RESULT_LINE, None);
+    let guard = guard_with(600 << 20, 512 << 20);
+    let hog = guard.start(Kind::Agent, "hog", None, None).expect("the hog starts");
+    let cancel = Arc::new(Signal::new());
+    let setter = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.set();
+        })
+    };
+    let boom = |_: &str| panic!("listener exploded");
+    let mut call = maker(&rig.folder("boom-wait"));
+    call.cancel = Some(cancel);
+    let backend = ClaudeCodeBackend::new(
+        &AgentConfig::new("claude-code", None, "anthropic"),
+        &settings("auto", &[]),
+        guard.clone(),
+        rig.machine.clone(),
+    );
+    let res = backend.run(&call, Some(&boom));
+    setter.join().expect("setter");
+    assert_eq!(res.error.as_deref(), Some("cancelled: the lease was lost"));
+    assert_eq!(guard.waiting(), 0, "the job left the queue");
+    drop(hog);
+}
+
+#[test]
+fn test_a_nan_in_a_good_result_is_still_the_result() {
+    let rig = stub_rig(RESULT_LINE, None);
+    let mut log = fs::File::create(rig.dir.path().join("log")).expect("log");
+    let mut seen = Seen::default();
+    seen.take_line(
+        r#"{"type": "result", "subtype": "success", "is_error": false, "result": "done", "total_cost_usd": NaN,
+            "structured_output": {"a": Infinity}}"#,
+        &mut log,
+        None,
+    );
+    let event = seen.result.expect("the result event is kept");
+    assert_eq!(event["subtype"], "success");
+}
+
+#[test]
+fn test_deny_rules_follow_links_and_dots_as_python_does() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let link = dir.path().join("dangling");
+    std::os::unix::fs::symlink(dir.path().join("missing-target"), &link).expect("link");
+    let through = dir.path().join("missing").join("..").join("kept");
+    let rules = deny_rules(&[link.display().to_string(), through.display().to_string()]);
+    let dangling = realpath(&link);
+    let kept = realpath(&through);
+    assert_eq!(kept, dir.path().canonicalize().expect("dir").join("kept"));
+    assert!(rules.contains(&format!("Read(/{})", dangling.display())));
+    assert!(rules.contains(&format!("Read(/{})", kept.display())));
 }

@@ -98,10 +98,10 @@ impl TaskLoop {
         let prompt = prompts::maker_prompt(&MakerPrompt {
             task: &job.task, order: &job.order, info: &inp.info, tools_index: &inp.tools_index, cases: &inp.cases,
             approach: ap.index, approach_hint: inp.hint.as_deref(), decisions: &decisions, rerun: inp.rerun.as_ref(),
-            in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
             minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
+            in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
         });
         files::write(&ap.folder.join("TASK.md"), &prompt)?;
         let attempt = Attempt::new(job.oid(), job.tid(), inp.n, ap.index as i64, "maker", ap.folder.to_string_lossy());
@@ -136,7 +136,7 @@ impl TaskLoop {
             return self.breach(job, ap, what);
         }
         if self.p8_hit(job, &ap.folder)? {
-            return self.p8_breach(job, ap);
+            return self.breach(job, ap, P8_BREACH);
         }
         if let Some(problem) = answer_problem(data) {
             ap.answer = None;
@@ -193,13 +193,6 @@ impl TaskLoop {
             self.engine.store.finish_attempt(id, "expired", ap.cost, &reason)?;
         }
         Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }))
-    }
-
-    /// A breach of P8 (a maker reached the factory's controls): journaled, and the approach is void.
-    fn p8_breach(&self, job: &Job, ap: &mut Approach) -> Flow<()> {
-        self.engine.journal(job.oid(), job.tid(), P8_BREACH, "finding")?;
-        ap.fail(P8_BREACH, Mark::Void);
-        Ok(())
     }
 
     /// The previous run's files, read-only, in previous/ (§5.5 D): the rerun's artifacts, and the library blocks this

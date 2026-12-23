@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 pub const MARK: &str = "FACTORY_OWN_PLACE";
 
 const SYSTEMD_WAIT: Duration = Duration::from_secs(5);
+/// The properties the scope is made with. The probe asks for the same ones, so that a systemd that refuses one of them
+/// leads to `Place::Watch` and not to a failed start.
+const PROPERTIES: [&str; 4] = ["-p", "Delegate=yes", "-p", "OOMPolicy=continue"];
 const NO_SCOPE: &str = "This computer does not give the factory a place of its own (systemd-run --user does not work \
 here), so the factory watches the agents' programs itself.";
 const WATCHES: &str = "so the factory watches the agents' programs itself.";
@@ -40,7 +43,8 @@ pub fn settle(args: &[OsString]) -> (Place, Option<String>) {
     command
         .args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit=analog-chip-factory-{}", std::process::id()))
-        .args(["-p", "Delegate=yes", "-p", "OOMPolicy=continue", "--"])
+        .args(PROPERTIES)
+        .arg("--")
         .arg(exe)
         .args(args)
         .env(MARK, "1");
@@ -62,7 +66,9 @@ fn own_group() -> Result<PathBuf, String> {
 /// True when `systemd-run --user --scope` starts a program here, within 5 seconds.
 fn systemd_scope_works() -> bool {
     let spawned = Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "--", "true"])
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(PROPERTIES)
+        .args(["--", "true"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -83,3 +89,7 @@ fn systemd_scope_works() -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[cfg(test)]
+#[path = "place_tests.rs"]
+mod tests;

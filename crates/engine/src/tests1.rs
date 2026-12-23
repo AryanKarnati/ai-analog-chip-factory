@@ -3,7 +3,10 @@
 use crate::testkit::*;
 use crate::Engine;
 use factory_core::Error;
-use factory_core::contracts::{Attempt, FOUNDRY_LEASE, OrderStatus, Status, Step, TaskState};
+use factory_core::contracts::{Attempt, FOUNDRY_LEASE, OrderStatus, Settings, Status, Step, TaskState};
+use factory_core::store::{OrderUpdate, Put};
+use factory_core::Result;
+use std::time::Duration;
 use factory_core::store::Find;
 use factory_core::util::now;
 use indexmap::IndexMap;
@@ -645,4 +648,126 @@ fn test_whole_order_finishes_with_the_blueprint_sentence() {
         "Dry run finished: every task of order 1 is done and the simulated foundry accepted its files. \
          No chip was designed: the files are placeholders."
     );
+}
+
+// ───────────────────────── repairs after the check ─────────────────────────
+
+#[test]
+fn recover_removes_every_hidden_test_even_when_one_is_locked() {
+    let eng = eng();
+    let oid = new_order(&eng);
+    let checker = eng.runs_dir.join(&oid).join("checker");
+    for i in 0..30 {
+        let hidden = checker.join(format!("t{i}")).join("s").join("tests").join("hidden");
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::write(hidden.join("x.py"), "secret").unwrap();
+    }
+    let locked = checker.join("t7").join("s").join("tests").join("hidden");
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o500)).unwrap();
+
+    eng.recover().unwrap();
+    for i in 0..30 {
+        assert!(!checker.join(format!("t{i}")).join("s").join("tests").join("hidden").exists(), "t{i} left");
+    }
+}
+
+#[test]
+fn spent_keeps_what_each_addition_loses_so_the_limit_is_reached() {
+    let eng = eng_with(Settings { order_cap_usd: 1.0, ..Settings::default() });
+    let oid = new_order(&eng);
+    let ids: Vec<String> = eng.task_defs(&oid).unwrap().keys().take(10).cloned().collect();
+    for tid in &ids {
+        eng.add_spend(&oid, tid, 0.1, true).unwrap();
+    }
+    assert_eq!(eng.spent(&oid).unwrap(), 1.0);
+    assert_eq!(eng.claim(&oid, "loop-01").unwrap(), None);
+    assert_eq!(order_status(&eng, &oid), OrderStatus::Parked);
+}
+
+#[test]
+fn resuming_at_the_limit_changes_only_the_order_cap_key() {
+    let eng = eng_with(Settings { order_cap_usd: 1.0, ..Settings::default() });
+    let oid = new_order(&eng);
+    let ids: Vec<String> = eng.task_defs(&oid).unwrap().keys().take(10).cloned().collect();
+    for tid in &ids {
+        eng.add_spend(&oid, tid, 0.1, true).unwrap();
+    }
+    assert_eq!(eng.claim(&oid, "loop-01").unwrap(), None);
+    // a record as an older factory wrote it: few keys, and no fields of today's settings
+    let record = json!({"order_cap_usd": 1.0, "cap_usd": 5.0});
+    let change = OrderUpdate { settings: Some(record), ..Default::default() };
+    eng.store.update_order(&oid, change).unwrap();
+
+    eng.set_order_status(&oid, OrderStatus::Running, "").unwrap();
+    assert_eq!(eng.store.get_order(&oid).unwrap().unwrap().settings, json!({"order_cap_usd": 2.0, "cap_usd": 5.0}));
+    assert_eq!(order_status(&eng, &oid), OrderStatus::Running);
+}
+
+#[test]
+fn an_undone_transaction_leaves_no_graph_in_memory_and_marks_the_order() {
+    let eng = eng();
+    let oid = new_order(&eng);
+    assert!(eng.kept.lock().graphs.contains_key(&oid));
+    let note_before = eng.store.get_order(&oid).unwrap().unwrap().note;
+    let result: Result<()> = eng.change(&oid, || {
+        let note = OrderUpdate { note: Some("undone".into()), ..Default::default() };
+        eng.store.update_order(&oid, note)?;
+        Err(Error::other("stop"))
+    });
+    assert!(result.is_err());
+    assert!(!eng.kept.lock().graphs.contains_key(&oid));
+    assert!(eng.kept.lock().dirty.contains(&oid));
+    assert_eq!(eng.store.get_order(&oid).unwrap().unwrap().note, note_before);
+}
+
+#[test]
+fn raise_stage_cap_uses_the_stage_spend_when_it_is_over_twice_the_cap() {
+    let eng = eng();
+    let oid = new_order(&eng);
+    let tid = "trace-ops";
+    let stage = eng.task_def(&oid, tid).unwrap().stage;
+    let key = format!("stage-cap/{stage}");
+    eng.store.put_entry(&oid, "orders", &key, &json!(1.0), Put::by("person")).unwrap();
+    eng.add_spend(&oid, tid, 3.0, true).unwrap();
+    let spent = eng.stage_money(&oid).unwrap().get(&stage).unwrap().spent;
+    assert!(spent > 2.0);
+
+    eng.raise_stage_cap(&oid, tid, 0.5).unwrap();
+    let raised = eng.store.latest(&oid, "orders", &key).unwrap().unwrap().value.as_f64().unwrap();
+    assert!((raised - (spent + 0.5)).abs() < 1e-9, "raised to {raised}, want {}", spent + 0.5);
+}
+
+#[test]
+fn the_earlier_of_two_lease_ends_decides_when_the_full_pass_runs() {
+    let eng: Engine = eng().eng;
+    let oid = new_order(&eng);
+    let a = eng.claim(&oid, "loop-01").unwrap().unwrap();
+    let b = eng.claim(&oid, "loop-02").unwrap().unwrap();
+    let mut early = eng.state(&oid, &a).unwrap();
+    early.lease_expires = Some(now() + 0.2);
+    eng.store.save_state(&early).unwrap();
+    let mut late = eng.state(&oid, &b).unwrap();
+    late.lease_expires = Some(now() + 1000.0);
+    eng.store.save_state(&late).unwrap();
+    eng.mark(&oid);
+    eng.refresh(&oid).unwrap();
+
+    std::thread::sleep(Duration::from_millis(400));
+    eng.refresh(&oid).unwrap();
+    assert!(said(&eng, &oid, &format!("The lease on {a} ran out. Another loop will take it.")));
+    assert_eq!(eng.state(&oid, &b).unwrap().lease.as_deref(), Some("loop-02"));
+}
+
+#[test]
+fn a_retry_time_that_cannot_be_shown_counts_as_none() {
+    for bad in [f64::NAN, f64::INFINITY, 1e300] {
+        let eng = eng();
+        let oid = new_order(&eng);
+        let tid = eng.claim(&oid, "loop-01").unwrap().unwrap();
+        let before = now();
+        eng.hold(&oid, &tid, "loop-01", "The service is busy.", Some(bad)).unwrap();
+        let until = eng.holding(&oid).unwrap()["until"].as_f64().unwrap();
+        assert!(until >= before + 59.0 && until <= now() + 61.0, "{bad}: held until {until}");
+        assert_eq!(eng.state(&oid, &tid).unwrap().lease, None);
+    }
 }

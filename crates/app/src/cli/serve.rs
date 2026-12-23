@@ -4,6 +4,7 @@ use super::{Console, Serve, open_with_agents};
 use crate::server::{self, App};
 use factory_core::{Error, Result};
 use factory_guard::Place;
+use factory_guard::Limits;
 use factory_guard::crash::RunLock;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -24,7 +25,7 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     let address = format!("http://{}:{}/", args.host, args.port);
     // Everything after the lock may fail, and then the lock file would say that all ended well. So what a crash asks for (the
     // pause) comes first.
-    let (lock, last) = RunLock::take(&args.runs.dir(), &address)?;
+    let (lock, last) = RunLock::take(&args.runs.dir(), &address, &place)?;
     let lock = Arc::new(lock);
     let factory = open_with_agents(&args.runs, place, con)?;
     let paused = factory.pause_after_crash(last)?;
@@ -38,10 +39,9 @@ pub fn serve(args: &Serve, place: Place, con: &mut Console) -> Result<bool> {
     keep_beating(&lock);
     con.say(format!("The factory is on {address}"));
     con.say("Open this address in your browser. Ctrl+C here stops the factory.");
-    con.say(format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped \
-                     alone.", gb(limits.total), gb(limits.per_job)));
+    con.say(memory_line(limits));
     for id in paused {
-        con.say(format!("{id} waits for you: the factory was cut off while it ran. Press Start on its page to go on."));
+        con.say(waiting_line(&id));
     }
     server::serve(&app, listener)?;
     con.say("The factory has stopped.");
@@ -60,7 +60,7 @@ fn allowed_hosts(args: &Serve) -> Result<Vec<String>> {
 }
 
 /// Tells the lock file once a minute that the factory still runs, for as long as the lock is held.
-fn keep_beating(lock: &Arc<RunLock>) {
+pub(super) fn keep_beating(lock: &Arc<RunLock>) {
     let lock = Arc::downgrade(lock);
     std::thread::spawn(move || {
         loop {
@@ -71,8 +71,19 @@ fn keep_beating(lock: &Arc<RunLock>) {
     });
 }
 
-fn gb(bytes: u64) -> f64 {
+pub(super) fn gb(bytes: u64) -> f64 {
     bytes as f64 / factory_guard::GB as f64
+}
+
+/// The memory line of a start: what all agents may use together, and what each may use.
+pub(super) fn memory_line(limits: Limits) -> String {
+    format!("Memory: all agents together may use {:.1} GB, and each agent {:.1} GB. A program that takes more is stopped alone.",
+            gb(limits.total), gb(limits.per_job))
+}
+
+/// What a person reads about an order that waits because the last factory did not end by itself.
+pub(super) fn waiting_line(id: &str) -> String {
+    format!("{id} waits for you. Its page says why; press Start there to go on.")
 }
 
 #[cfg(test)]
@@ -117,7 +128,7 @@ mod tests {
     fn a_second_factory_in_the_same_folder_is_refused_and_says_where_the_first_one_is() {
         let dir = tempfile::tempdir().unwrap();
         let runs = dir.path().join("runs");
-        let (_lock, _) = RunLock::take(&runs, "http://127.0.0.1:9999/").unwrap();
+        let (_lock, _) = RunLock::take(&runs, "http://127.0.0.1:9999/", &Place::Watch).unwrap();
         let mut con_out = Vec::new();
         let mut con_err = Vec::new();
         let mut con = Console { out: &mut con_out, err: &mut con_err, machine: factory_agents::machine::Machine::here() };

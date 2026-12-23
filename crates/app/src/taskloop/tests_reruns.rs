@@ -826,7 +826,7 @@ fn loop_on(env: &Env, machine: Arc<Machine>, agents: &Arc<Scripted>) -> TaskLoop
 }
 
 /// A machine whose PATH holds a bubblewrap and a socat: the bubblewrap skips the options of its jail and runs the program
-/// after them, so the sandbox is there and a test runs in it. No other program is there.
+/// after them, so the sandbox is there and a test runs in it. The rest are the system's own programs.
 fn sandboxed_machine(dir: &Path) -> Arc<Machine> {
     const BWRAP: &str = "#!/bin/sh
 dir=
@@ -836,7 +836,7 @@ while true; do
     --tmpfs|--dev|--proc) shift 2 ;;
     --chdir) dir=\"$2\"; shift 2 ;;
     --setenv) shift 3 ;;
-    --unshare-*) shift ;;
+    --unshare-*|--die-with-parent) shift ;;
     *) break ;;
   esac
 done
@@ -850,7 +850,7 @@ exec \"$@\"
         std::fs::write(&program, body).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = BTreeMap::from([("PATH".to_string(), bin.display().to_string())]);
+    let path = BTreeMap::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()))]);
     Arc::new(Machine::new(dir, dir, path))
 }
 

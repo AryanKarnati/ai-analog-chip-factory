@@ -1,5 +1,5 @@
 use super::*;
-use factory_core::contracts::RULER_OPTIONS;
+use factory_core::contracts::{MAKER_SCHEMA, RULER_OPTIONS};
 use factory_core::util::Signal;
 use std::collections::BTreeMap;
 use std::process::{Command, Output};
@@ -398,8 +398,8 @@ fn test_dryrun_maker_output_and_data_shape() {
     assert!(res.ok);
     assert_eq!(res.cost_usd, 0.0);
     let data = res.data.clone().unwrap();
-    for key in ["summary", "numbers", "artifacts", "tools", "journal"] {
-        assert!(data.get(key).is_some(), "{key}");
+    for key in MAKER_SCHEMA["required"].as_array().unwrap() {
+        assert!(data.get(key.as_str().unwrap()).is_some(), "{key}");
     }
     assert_eq!(data["artifacts"], json!(["outputs/dryrun.json"]));
     assert_eq!(data["tools"], json!([]));
@@ -574,6 +574,20 @@ fn test_dryrun_checker_writes_both_test_files() {
 }
 
 #[test]
+fn test_dryrun_checker_twice_in_one_folder_says_unchanged() {
+    let dir = tempdir().unwrap();
+    let backend = DryRunBackend::new(&AgentConfig::new("dryrun", None, "dryrun"), &settings(0.001, 0.0), None);
+    let call = std_call(&dir.path().join("checker"), "checker", "make", 1, 0, json!({}));
+    let first = backend.run(&call, None).data.unwrap();
+    assert!(first.get("unchanged_because").is_none());
+    let second = backend.run(&call, None).data.unwrap();
+    assert_eq!(
+        second["unchanged_because"],
+        "The dry run checks one number, whatever was decided."
+    );
+}
+
+#[test]
 fn test_dryrun_checker_canary_only_in_hidden() {
     let dir = tempdir().unwrap();
     let backend = DryRunBackend::new(&AgentConfig::new("dryrun", None, "dryrun"), &settings(0.001, 0.0), None);
@@ -696,32 +710,6 @@ fn test_dryrun_council_steps() {
 
 // ───────────────────────── Rust and Python give the same answers ─────────────────────────
 
-/// Runs the Python dry run on the same calls. It prints the answers and every file the calls wrote.
-const PYTHON_DRIVER: &str = r##"
-import json
-import sys
-from pathlib import Path
-
-from factory.backends.dryrun import DryRunBackend
-from factory.contracts import AgentCall, AgentConfig, Settings
-
-base = Path(sys.argv[1])
-settings = Settings(dryrun_speed=0.0, dryrun_seed=2026, dryrun_request_rate=0.5, dryrun_cost_usd=0.25)
-backend = DryRunBackend(AgentConfig(), settings)
-answers = {}
-for spec in json.load(sys.stdin):
-    call = AgentCall(role=spec["role"], order_id="order-1", task_id=spec["task"], prompt="",
-                     workdir=base / spec["name"], meta=spec["meta"])
-    result = backend.run(call)
-    answers[spec["name"]] = {"ok": result.ok, "data_json": json.dumps(result.data), "text": result.text,
-                             "error": result.error, "cost_usd": result.cost_usd}
-files = {}
-for path in sorted(base.rglob("*")):
-    if path.is_file():
-        files[path.relative_to(base).as_posix()] = path.read_text(encoding="utf-8")
-print(json.dumps({"answers": answers, "files": files}))
-"##;
-
 fn parity_specs() -> Vec<Value> {
     let mut specs = vec![
         json!({"name": "make-1", "role": "maker", "task": "trace-ops", "meta": {"kind": "make", "try": 1, "approach": 0,
@@ -777,29 +765,17 @@ fn collect_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
     }
 }
 
+/// Recorded from the Python factory, commit df2a85f: the same calls through the Python dry run, its answers and every file
+/// the calls wrote (made by the recording script that is not in the repository).
 #[test]
 fn test_same_answers_and_files_as_the_python_backend() {
+    let recorded: Value = serde_json::from_str(
+        &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/dryrun_from_python.json"))
+            .expect("the recording exists"),
+    )
+    .expect("the recording is JSON");
     let specs = parity_specs();
-    let python_dir = tempdir().unwrap();
-    let mut proc = Command::new("python3")
-        .arg("-c")
-        .arg(PYTHON_DRIVER)
-        .arg(python_dir.path())
-        .env("PYTHONPATH", factory_core::util::repo_root())
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("python3 runs");
-    use std::io::Write;
-    proc.stdin
-        .take()
-        .unwrap()
-        .write_all(Value::Array(specs.clone()).to_string().as_bytes())
-        .unwrap();
-    let out = proc.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let python: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(recorded["specs"], Value::Array(specs.clone()));
 
     let rust_dir = tempdir().unwrap();
     let settings = Settings {
@@ -833,5 +809,5 @@ fn test_same_answers_and_files_as_the_python_backend() {
     }
     let mut files = BTreeMap::new();
     collect_files(rust_dir.path(), rust_dir.path(), &mut files);
-    assert_eq!(json!({"answers": answers, "files": files}), python);
+    assert_eq!(json!({"answers": answers, "files": files}), json!({"answers": recorded["answers"], "files": recorded["files"]}));
 }

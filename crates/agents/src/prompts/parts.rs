@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 pub(super) const FORM_VALUE_MAX: usize = 200;
 pub(super) const VALUE_MAX: usize = 200; // long numbers and values in a rerun are shortened to this many characters
 pub(super) const COUNCIL_CONTEXT_MAX: usize = 8000;
-pub(super) const SEAL_TOOL: &str = "seal-tests";
+pub const SEAL_TOOL: &str = "seal-tests";
 
 /// The cards speak of the blueprint's example order. On any other order its numbers stand for that order's own (§6.2).
 pub(super) const OTHER_ORDER: &str = "The blueprint's words below were written for its example order, Llama 3.1 8B at 20,000 \
@@ -30,12 +30,13 @@ pub const APPROACHES: [&str; 4] = [
     "Work backwards from the test: start from what the test checks and build the smallest thing that passes it.",
 ];
 
-/// The blueprint loaded once. A missing or broken file reads as nothing, so every lookup falls back to its default.
+/// The blueprint loaded once. The factory does not start without it, so a file that can't be read now is a fault of the
+/// installation: without the blueprint's words a council would vote on nothing.
 pub(super) static DEFAULT_BLUEPRINT: LazyLock<Value> = LazyLock::new(|| {
-    std::fs::read_to_string(util::blueprint_json())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or(Value::Null)
+    let file = util::blueprint_json();
+    let read = std::fs::read_to_string(&file).map_err(|e| e.to_string());
+    let read = read.and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()));
+    read.unwrap_or_else(|e| panic!("the blueprint {} can't be read: {e}", file.display()))
 });
 
 /// The blueprint dict: the given one, or the blueprint file loaded once.

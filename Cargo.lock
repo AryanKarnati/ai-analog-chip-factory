@@ -326,6 +326,7 @@ dependencies = [
  "factory-core",
  "factory-engine",
  "factory-guard",
+ "futures-core",
  "http-body-util",
  "indexmap",
  "libc",

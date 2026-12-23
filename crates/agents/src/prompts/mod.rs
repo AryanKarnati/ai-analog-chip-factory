@@ -11,7 +11,7 @@ mod parts;
 pub use checker::{checker_prompt, redteam_prompt};
 pub use council::{council_answer_prompt, council_context, council_rank_prompt, council_vote_prompt};
 pub use maker::maker_prompt;
-pub use parts::APPROACHES;
+pub use parts::{APPROACHES, SEAL_TOOL};
 
 #[cfg(test)]
 use {council::*, parts::*};

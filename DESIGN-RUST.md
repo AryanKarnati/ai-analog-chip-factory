@@ -45,7 +45,8 @@ One lock: the engine uses the store's lock as its own, so the two can never wait
 2. Otherwise, when `systemd-run --user --scope` works here, it replaces itself (`exec`) with the same program in a scope of
    its own: `systemd-run --user --scope --quiet --collect --unit=analog-chip-factory-<pid> -p Delegate=yes
    -p OOMPolicy=continue -- <this program> <the same arguments>`, with `FACTORY_OWN_PLACE=1` in the environment. It stays in
-   the foreground of the same terminal: Ctrl+C works as before.
+   the foreground of the same terminal: Ctrl+C works as before. First, a probe makes the same call with `-- true`, with the
+   same `-p` properties: a systemd that refuses one of them leads to step 3, not to a failed start.
 3. Otherwise the answer is `Place::Watch` (3.4), with one plain sentence that says why.
 
 `FACTORY_OWN_PLACE` never reaches an agent or a test.
@@ -67,8 +68,12 @@ One lock: the engine uses the store's lock as its own, so the two can never wait
 - `Job::enter` makes a command join the group between fork and exec (it writes `0` to an already opened `cgroup.procs`) and
   raises its `oom_score_adj` to 500, so that if the whole computer runs out, Linux stops an agent's program before the
   website or anything of the person's.
-- Dropping a `Job` stops everything still in the group (`cgroup.kill`), waits until it is empty and removes the group. So
-  nothing an agent or a test started can stay behind.
+- Dropping a `Job` stops everything still in the group (`cgroup.kill`), waits until it is empty and removes the group,
+  with the groups a program made inside it (deepest first). So nothing an agent or a test started can stay behind.
+- `Job::enter` also removes `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` from the command, so an accidental
+  `systemd-run --user` fails, and tags it with `FACTORY_JOB=<mark>-<job number>`. Open: a program can still write to the
+  control groups as the same user; the sandbox (a read-only /sys) and the task loop's scan of the processes cover that.
+- A job whose group cannot be made says so once on stderr and runs watched (3.4), without a group.
 
 ### 3.3 The limits and the queue (`Limits`, `queue`)
 
@@ -81,7 +86,8 @@ One lock: the engine uses the store's lock as its own, so the two can never wait
 - A job may start when nothing runs, or when what is set aside plus its own share fits in `total` **and** the computer
   really has half of its share free on top of the floor (3.4).
 - First come, first served. A job that waits says so once: `<label> waits for free memory. It starts by itself.`
-- A cancelled wait ends at once and leaves the line.
+- A cancelled wait ends at once and leaves the line, and so does a wait that ends by a panic.
+- `total` is never under 512 MB (and never more than the computer has); `per_job` is never under 256 MB.
 
 The number of loops and approaches can therefore be anything: what does not fit waits.
 
@@ -93,6 +99,11 @@ One thread looks every half second.
   memory, twice in a row, it stops the largest program of the largest job. This also covers memory that other programs use.
 - **Without control groups:** it also measures each job (every program started by it, found through `/proc`), and stops the
   largest program of a job over `per_job`, or of the largest job when all together are over `total`.
+- A program's memory is its anonymous pages and its shared pages (`RssAnon` + `RssShmem`). A job's programs are found by the
+  pids its commands wrote to a pipe, their descendants, every program that carries the job's tag (`FACTORY_JOB`, so a double
+  fork is still found), and those seen at the last look.
+- Stopping a job without control groups: its programs get `SIGSTOP` round by round until a look finds no new one (at most 10
+  rounds), then `SIGKILL`. `Guard::stop_all` stops every running job this way (or with `cgroup.kill`).
 
 ### 3.5 What is shown
 
@@ -113,7 +124,14 @@ since the factory started. Sizes are GB (1024³ bytes) with one decimal.
 `{"pid", "address", "started_at", "seen_at", "clean"}`; `seen_at` is renewed once a minute, `clean` becomes true when the
 factory stops as it should. When the factory starts and finds `clean` false, the last one was cut off. Then every **live**
 order that was running is paused, with a note that says so, and waits for a person to press Start. A dry run goes on by
-itself. After a normal stop, all orders go on by themselves, as before.
+itself. After a normal stop, all orders go on by themselves, as before. A folder without the file (its last factory was
+the one in Python) is treated like one that was cut off.
+
+The note also holds `jobs` (the jobs' folder, or null without control groups) and `mark` (the tag of the factory's
+programs). When the note of a cut off factory is found, the lock is held and first the programs it left are stopped: the
+jobs' group (only when the folder has the shape of a factory scope), then every program of this user with its mark. An
+empty or unreadable note is a cut off factory. A panic is no clean end. The note is written from the start, then cut to its
+length, so a cut in between never leaves it empty.
 
 ## 4. Other rules that keep memory and the plan's allowance low
 

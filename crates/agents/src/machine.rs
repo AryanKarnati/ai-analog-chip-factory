@@ -137,16 +137,16 @@ impl Machine {
         self.root.join("assets/bin")
     }
 
-    /// PATH with the lab's and the unpacked tools' bin folders first (only the folders that exist).
+    /// PATH with the lab's and the unpacked tools' bin folders first (only the folders that exist), and without the folders of
+    /// Windows.
     pub fn search_path(&self) -> String {
         let mut parts: Vec<String> = [self.lab.join("bin"), self.tools.join("bin")]
             .iter()
             .filter(|p| p.is_dir())
             .map(|p| text(p))
             .collect();
-        if let Some(rest) = self.env.get("PATH").filter(|r| !r.is_empty()) {
-            parts.push(rest.clone());
-        }
+        parts.push(self.path_var());
+        parts.retain(|p| !p.is_empty());
         parts.join(":")
     }
 
@@ -498,7 +498,8 @@ impl Machine {
 
     /// The PATH of this process's environment (not the search path): what shutil.which() looks in without a path.
     fn path_var(&self) -> String {
-        self.env.get("PATH").cloned().unwrap_or_default()
+        let path = self.env.get("PATH").map_or("", String::as_str);
+        if under_wsl() { without_windows(path) } else { path.to_string() }
     }
 
     /// The folders outside the system's own that a test and an agent's shell may read (§5.5 K, R), as existing absolute
@@ -672,6 +673,21 @@ fn mtime_of(path: &Path) -> SystemTime {
 /// The arguments that make a program print its version and stop.
 fn version_args(name: &str) -> &'static [&'static str] {
     VERSION_ARGS.iter().find(|(n, _)| *n == name).map_or(&[], |(_, args)| *args)
+}
+
+/// True for a Linux that runs inside Windows (WSL).
+fn under_wsl() -> bool {
+    static WSL: OnceLock<bool> = OnceLock::new();
+    *WSL.get_or_init(|| fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_lowercase().contains("microsoft")))
+}
+
+/// A PATH without the folders of Windows' drives (/mnt/c/...), which WSL adds. A Windows program can't run in the sandbox or
+/// under a memory limit, and looking through those folders takes a second for every missing program.
+fn without_windows(path: &str) -> String {
+    let windows = |dir: &str| {
+        dir.strip_prefix("/mnt/").and_then(|rest| rest.split('/').next()).is_some_and(|d| d.len() == 1 && d.as_bytes()[0].is_ascii_alphabetic())
+    };
+    path.split(':').filter(|dir| !windows(dir)).collect::<Vec<_>>().join(":")
 }
 
 /// Where a program is: a name with a slash is checked as it is, a plain name is looked for in each folder of `search_path`.

@@ -120,3 +120,33 @@ fn contains_finds_a_part_anywhere_in_the_data() {
     assert!(!contains(b"", b"a"));
     assert!(!contains(b"bb", b"ba"));
 }
+
+#[test]
+fn title_key_keeps_letters_and_digits_but_not_combining_marks() {
+    assert_eq!(title_key("की"), "क");
+}
+
+#[test]
+fn same_counts_true_as_one_and_false_as_zero() {
+    assert!(same(&json!(true), &json!(1)));
+    assert!(same(&json!(false), &json!(0.0)));
+    assert!(same(&json!([true]), &json!([1])));
+    assert!(!same(&json!(true), &json!(2)));
+    assert!(!same(&json!(true), &json!("1")));
+    assert!(!same(&json!(false), &Value::Null));
+}
+
+#[test]
+#[cfg(unix)]
+fn inside_follows_python_for_missing_parts_and_trailing_slashes() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = root.path().join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    std::fs::write(inner.join("a.txt"), "in").unwrap();
+    std::fs::write(root.path().join("secret.txt"), "out").unwrap();
+    let base = inner.canonicalize().unwrap();
+
+    assert_eq!(inside(Some(&inner), "nope/../a.txt"), Some(base.join("a.txt")));
+    assert_eq!(inside(Some(&inner), "a.txt/"), Some(base.join("a.txt")));
+    assert_eq!(inside(Some(&inner), "nope/../../secret.txt"), None);
+}

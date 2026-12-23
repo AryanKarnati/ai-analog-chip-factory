@@ -3,8 +3,8 @@
 
 use crate::machine::Machine;
 use factory_core::contracts::{CANARY, TestOutcome};
-use factory_core::py::{self, Style};
-use factory_core::util::{self, Signal};
+use factory_core::py::{self, Style, loads};
+use factory_core::util::{self, Signal, realpath, remove_tree};
 use factory_guard::{GB, Guard, Job, Kind};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
@@ -15,7 +15,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -55,12 +55,14 @@ const CHECK_JOBS: usize = 4;
 const CHECK_TIMEOUT_S: f64 = 60.0;
 const SELFTEST_TIMEOUT_S: f64 = 120.0;
 const KILL_GRACE: Duration = Duration::from_secs(10);
-const MAX_LINKS: usize = 40; // how many links a path may go through when it is resolved
 const MADE: &str = "made.py";
 const WORK: [&str; 3] = ["outputs", "inputs", "tools"];
 const RESULT: &str = "result.json";
 const FAULT_EXIT: i64 = 97; // the exit code for a mistake of the test itself, not of what was made
 const FAULT_MARK: &str = "made.py: ";
+/// What a check or a run says when its wait for memory was cancelled: the test did not run, which is no failure of it.
+const NOT_RUN: &str = "The test did not run: the lease was lost.";
+const CHECK_TEXT_S: f64 = 60.0;
 const NOTHING_PASSES: &str = "The test passes with nothing made, so it tests nothing.";
 const LAST_LINE: &str = r#"{"pass": true or false, "metrics": {...}, "case": "what broke"}"#;
 const MISSING_MODULE: &str = "ModuleNotFoundError: No module named '";
@@ -69,8 +71,9 @@ const MISSING_MODULE: &str = "ModuleNotFoundError: No module named '";
 /// base_dir holds the factory's own inputs/ and tools/.
 pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Value, base_dir: Option<&Path>,
                  verify: Option<&dyn Fn(&Path) -> Vec<String>>) -> TestOutcome {
+    let keep = Keep::default();
     let Some(job) = bench.guard.start(Kind::Test, &bench.label, bench.cancel.as_deref(), None) else {
-        return could_not_start("cancelled while it waited for memory");
+        return not_run();
     };
     let base = base_dir.unwrap_or(approach_dir);
     let problems = verify.map(|check| check(&approach_dir.join("tools"))).unwrap_or_default();
@@ -83,7 +86,8 @@ pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Va
             ..TestOutcome::default()
         };
     }
-    let round = Round { bench, job: &job, python: python_of(bench), base_dir: base, answer, timeout_s: bench.timeout_s };
+    let round = Round { bench, job: &job, keep: &keep, python: python_of(bench), base_dir: base, answer,
+                        timeout_s: bench.timeout_s };
     let outputs = approach_dir.join("outputs");
     let outputs = outputs.as_path();
 
@@ -140,7 +144,7 @@ pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Va
 
 /// What is wrong with a test, before it is used: it must run, follow the rules and fail when nothing was made.
 pub fn check_tests(bench: &Bench, parts: &[Part], base_dir: &Path) -> Vec<String> {
-    check_tests_within(bench, parts, base_dir, CHECK_TIMEOUT_S)
+    check_tests_within(bench, parts, base_dir, CHECK_TIMEOUT_S, CHECK_TEXT_S)
 }
 
 /// Runs a ruler's --help and --selftest. None when both exit 0, else one plain sentence.
@@ -157,7 +161,7 @@ pub fn copy_folder(src: &Path, dst: &Path) -> io::Result<()> {
     }
     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let stderr = String::from_utf8_lossy(&done.stderr);
-    Err(io::Error::other(format!("{name}/ could not be copied: {}", py::head(stderr.trim(), 300))))
+    Err(io::Error::other(format!("{name}/ could not be copied: {}", py::head(py::strip(&stderr), 300))))
 }
 
 /// Puts made.py beside the tests in this folder. The factory's own always replaces one that is there.
@@ -191,6 +195,7 @@ struct Run {
 struct Round<'a> {
     bench: &'a Bench,
     job: &'a Job,
+    keep: &'a Keep,
     python: String,
     base_dir: &'a Path,
     answer: &'a Value,
@@ -209,8 +214,8 @@ fn run_names(round: &Round, part_name: &str, files: &Files, names: &[String], ou
     let work: IndexMap<String, PathBuf> = folders.into_iter()
         .filter_map(|(sub, folder)| folder.filter(|f| f.is_dir()).map(|f| (sub.to_string(), f)))
         .collect();
-    let folder = make_folder(part_name, bench.hidden_root.as_deref())?;
-    let root = folder.path();
+    let root = make_folder(part_name, bench.hidden_root.as_deref(), round.keep)?;
+    let root = root.as_path();
     let jailed = bench.jail.is_some();
     prepare(root, &work, round.answer, files, hidden, &bench.sealed, jailed)?;
     let env = env_for(&bench.machine, root, hidden, jailed);
@@ -224,9 +229,22 @@ fn run_names(round: &Round, part_name: &str, files: &Files, names: &[String], ou
     Ok(results)
 }
 
-/// A fresh folder for one part (mode 0700), deleted when the returned value is dropped. It goes under hidden_root when
-/// given.
-fn make_folder(part_name: &str, hidden_root: Option<&Path>) -> Result<tempfile::TempDir, String> {
+/// A folder of a test or a ruler. Dropped, it is removed as far as that goes: a folder that a maker locked is opened
+/// first, and a link is removed, never followed (util::remove_tree).
+pub(crate) struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        remove_tree(&self.0);
+    }
+}
+
+/// The folders of one call. It is declared before the call's job, so the job (which stops every program it started)
+/// is dropped before any folder is removed.
+type Keep = Mutex<Vec<Scratch>>;
+
+/// A fresh folder for one part (mode 0700), removed with the call (see Scratch). It goes under hidden_root when given.
+fn make_folder(part_name: &str, hidden_root: Option<&Path>, keep: &Keep) -> Result<PathBuf, String> {
     let prefix = format!("factory-{part_name}-");
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix).permissions(fs::Permissions::from_mode(0o700));
@@ -234,7 +252,9 @@ fn make_folder(part_name: &str, hidden_root: Option<&Path>) -> Result<tempfile::
         Some(dir) => fs::create_dir_all(dir).and_then(|()| builder.tempdir_in(dir)),
         None => builder.tempdir(),
     };
-    made.map_err(|e| e.to_string())
+    let path = made.map_err(|e| e.to_string())?.keep();
+    keep.lock().push(Scratch(path.clone()));
+    Ok(path)
 }
 
 /// Fills a test's folder. work: the folders outputs, inputs and tools that exist. jailed: the sandbox shows them.
@@ -245,10 +265,7 @@ fn prepare(root: &Path, work: &IndexMap<String, PathBuf>, answer: &Value, files:
         let folder = root.join(sub);
         match work.get(sub) {
             Some(src) if !jailed && sub == "outputs" => copy_folder(src, &folder).map_err(|e| e.to_string())?,
-            Some(src) if !jailed => {
-                let real = fs::canonicalize(src).map_err(|e| e.to_string())?;
-                symlink(real, &folder).map_err(|e| e.to_string())?;
-            }
+            Some(src) if !jailed => symlink(realpath(src), &folder).map_err(|e| e.to_string())?,
             _ => fs::create_dir_all(&folder).map_err(|e| e.to_string())?,
         }
     }
@@ -276,10 +293,11 @@ fn write_part(root: &Path, files: &Files) -> Result<(), String> {
     Ok(())
 }
 
-/// The path of a name inside root, or None when it is root itself or leads out of it.
+/// The real path of a name inside root, or None when it is root itself or leads out of it.
 fn inside(root: &Path, name: &str) -> Option<PathBuf> {
-    let path = normalize(&root.join(name));
-    (path != root && path.starts_with(root)).then_some(path)
+    let real_root = realpath(root);
+    let target = realpath(&root.join(name));
+    (target != real_root && target.starts_with(&real_root)).then_some(target)
 }
 
 /// The environment of a test: the machine's, with the folders, the result and the sealed folder of this run.
@@ -308,7 +326,7 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
     let mut argv = prefix.to_vec();
     argv.extend([python.to_string(), MADE.to_string(), name.to_string()]);
     let kills = job.memory_kills();
-    let got = capture(job, &argv, root, env, secs(timeout_s))?;
+    let got = capture(job, &argv, root, env, secs(timeout_s), None)?;
     let memory_stopped = job.memory_kills() > kills && matches!(got.exit, Some(-9) | Some(137));
     // Makers read the case. The path of this folder leads to the checker's, which they may not even name (§5.4).
     let stdout = strip_folder(&got.stdout, root);
@@ -325,7 +343,7 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
     run.metrics = obj.get("metrics").and_then(Value::as_object).cloned().unwrap_or_default();
     let joined = if stderr.is_empty() { stdout.clone() } else { format!("{stdout}\n{stderr}") };
     run.tail = tail_of(&joined);
-    run.json_case = obj.get("case").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    run.json_case = obj.get("case").and_then(Value::as_str).map(py::strip).filter(|c| !c.is_empty()).map(str::to_string);
     run.passed = got.exit == Some(0) && obj.get("pass") == Some(&Value::Bool(true));
     run.fault = fault_text(got.exit, obj.get("pass"), &stderr);
     Ok(run)
@@ -402,18 +420,25 @@ struct Captured {
     timed_out: bool,
 }
 
-/// Runs argv in its own process group, inside the job. When it does not finish in time, the whole group is killed.
-fn capture(job: &Job, argv: &[String], cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration)
-    -> io::Result<Captured> {
+/// Runs argv in its own process group, inside the job. `input` goes to its stdin, when given (else it inherits stdin).
+/// When it does not finish in time, the whole group is killed.
+fn capture(job: &Job, argv: &[String], cwd: &Path, env: &BTreeMap<String, String>, timeout: Duration,
+           input: Option<&str>) -> io::Result<Captured> {
     let Some((program, args)) = argv.split_first() else {
         return Err(io::Error::other("there is no program to run"));
     };
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd).env_clear().envs(env).process_group(0)
-        .stdout(Stdio::piped()).stderr(Stdio::piped());
+        .stdout(Stdio::piped()).stderr(Stdio::piped())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::inherit() });
     job.enter(&mut command);
     let mut child = command.spawn()?;
     let pid = child.id();
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        let text = text.to_string();
+        // not waited for: a program that ends early leaves nothing to write to
+        thread::spawn(move || stdin.write_all(text.as_bytes()));
+    }
     let out = text_of(child.stdout.take());
     let err = text_of(child.stderr.take());
     let deadline = Instant::now() + timeout;
@@ -430,13 +455,15 @@ fn capture(job: &Job, argv: &[String], cwd: &Path, env: &BTreeMap<String, String
             });
         }
     }
-    // too long: stop it and everything it started, and keep what it printed until now
+    // too long: stop it and everything it started, and keep what it printed until now. One grace in all for the
+    // pipes: a program that started its own session may still hold them.
     kill_group(pid);
     // SIGKILL cannot be caught, so the child is gone once it is reaped
     let _ = child.kill();
     let _ = child.wait();
-    let stdout = stdout.or_else(|| out.recv_timeout(KILL_GRACE).ok()).unwrap_or_default();
-    let stderr = stderr.or_else(|| err.recv_timeout(KILL_GRACE).ok()).unwrap_or_default();
+    let grace = Instant::now() + KILL_GRACE;
+    let stdout = stdout.or_else(|| out.recv_timeout(left(grace)).ok()).unwrap_or_default();
+    let stderr = stderr.or_else(|| err.recv_timeout(left(grace)).ok()).unwrap_or_default();
     Ok(Captured { exit: None, stdout, stderr, timed_out: true })
 }
 
@@ -512,7 +539,7 @@ fn is_test_name(name: &str) -> bool {
 /// Strips the folder of a run from a text the test printed. A maker reads it, so the path must not show.
 fn strip_folder(text: &str, root: &Path) -> String {
     let mut folders = vec![root.display().to_string()];
-    let real = resolve(root).display().to_string();
+    let real = realpath(root).display().to_string();
     if !folders.contains(&real) {
         folders.push(real);
     }
@@ -521,8 +548,8 @@ fn strip_folder(text: &str, root: &Path) -> String {
 
 /// The last non-empty line of stdout, when it is a JSON object.
 fn last_json_object(stdout: &str) -> Option<Map<String, Value>> {
-    let line = split_lines(stdout).into_iter().rev().find(|line| !line.trim().is_empty())?;
-    match serde_json::from_str::<Value>(line) {
+    let line = split_lines(stdout).into_iter().rev().find(|line| !py::strip(line).is_empty())?;
+    match loads(line) {
         Ok(Value::Object(object)) => Some(object),
         _ => None,
     }
@@ -532,7 +559,7 @@ fn last_json_object(stdout: &str) -> Option<Map<String, Value>> {
 fn tail_of(output: &str) -> String {
     let lines = split_lines(output);
     let start = lines.len().saturating_sub(TAIL_LINES);
-    lines[start..].join("\n").trim_end().to_string()
+    py::strip_end(&lines[start..].join("\n")).to_string()
 }
 
 /// Python's str.splitlines: the line breaks of Python (not only \n).
@@ -557,58 +584,20 @@ fn split_lines(text: &str) -> Vec<&str> {
     lines
 }
 
-/// The one-line form of a text, cut to n characters (as Python's " ".join(text.split())[:n]).
-fn short(text: &str, n: usize) -> String {
-    py::head(&text.split_whitespace().collect::<Vec<_>>().join(" "), n).to_string()
+/// The outcome of a test whose wait for memory was cancelled: it did not run, so it is not a failure of the test.
+fn not_run() -> TestOutcome {
+    TestOutcome { case: Some(NOT_RUN.into()), fault: Some(NOT_RUN.into()), ..TestOutcome::default() }
 }
 
 /// The outcome for a test that did not start.
 fn could_not_start(reason: &str) -> TestOutcome {
-    TestOutcome { case: Some(format!("The test could not start: {}", short(reason, 200))), ..TestOutcome::default() }
-}
-
-/// Makes a path lexical: `.` and `..` are taken out, without looking at the disk.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// The real place of a path, like Python's Path.resolve(): a link is followed, and a path that does not exist (a link
-/// to nothing too) is resolved as far as its folders go.
-fn resolve(path: &Path) -> PathBuf {
-    resolve_within(path, 0)
-}
-
-fn resolve_within(path: &Path, depth: usize) -> PathBuf {
-    if let Ok(real) = fs::canonicalize(path) {
-        return real;
-    }
-    if depth > MAX_LINKS {
-        return path.to_path_buf();
-    }
-    if let Ok(target) = fs::read_link(path) {
-        let folder = path.parent().map(|p| resolve_within(p, depth + 1)).unwrap_or_default();
-        return resolve_within(&normalize(&folder.join(target)), depth + 1);
-    }
-    match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => resolve_within(parent, depth + 1).join(name),
-        _ => path.to_path_buf(),
-    }
+    TestOutcome { case: Some(format!("The test could not start: {}", py::one_line(reason, 200))), ..TestOutcome::default() }
 }
 
 /// The first link in outputs/ that leads out of it: it could show a sealed file, and nothing is posted by it. Returns
 /// its name as "outputs/<path>".
 fn link_out(outputs: &Path) -> Option<String> {
-    let base = resolve(outputs);
+    let base = realpath(outputs);
     find_link_out(&base, &base).map(|path| format!("outputs/{}", path.strip_prefix(&base).unwrap_or(&path).display()))
 }
 
@@ -617,7 +606,7 @@ fn find_link_out(base: &Path, dir: &Path) -> Option<PathBuf> {
     for entry in &entries {
         let path = entry.path();
         let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
-        if is_link && !resolve(&path).starts_with(base) {
+        if is_link && !realpath(&path).starts_with(base) {
             return Some(path);
         }
     }
@@ -650,15 +639,13 @@ struct Pending<'a> {
     imports: Vec<String>,
 }
 
-fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s: f64) -> Vec<String> {
+fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s: f64, text_s: f64) -> Vec<String> {
+    let keep = Keep::default();
     let Some(job) = bench.guard.start(Kind::Test, &bench.label, bench.cancel.as_deref(), None) else {
-        return all_test_names(parts)
-            .into_iter()
-            .map(|name| format!("{name} could not start: cancelled while it waited for memory."))
-            .collect();
+        return vec![NOT_RUN.into()];
     };
     let python = python_of(bench);
-    let checked = match check_texts(&job, &python, parts) {
+    let checked = match check_texts(&job, bench, &python, parts, text_s) {
         Ok(checked) => checked,
         Err(exc) => return vec![format!("The test files could not be checked: {exc}.")],
     };
@@ -687,7 +674,7 @@ fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s:
 
     let read_wrong = problems.len();
     let empty = empty_answer();
-    let round = Round { bench, job: &job, python, base_dir, answer: &empty, timeout_s };
+    let round = Round { bench, job: &job, keep: &keep, python, base_dir, answer: &empty, timeout_s };
     let outcomes = run_pending(&round, &pending);
     let mut all_passed = problems.is_empty();
     for (item, outcome) in pending.iter().zip(&outcomes) {
@@ -696,7 +683,7 @@ fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s:
             Ok(res) => res,
             Err(exc) => {
                 all_passed = false;
-                problems.push(format!("{name} could not start: {}.", short(exc, 200)));
+                problems.push(format!("{name} could not start: {}.", py::one_line(exc, 200)));
                 continue;
             }
         };
@@ -709,6 +696,11 @@ fn check_tests_within(bench: &Bench, parts: &[Part], base_dir: &Path, timeout_s:
             continue;
         }
         all_passed = false;
+        if res.memory_stopped {
+            // a test that needs more memory than its job may has not shown that it can fail
+            problems.push(memory_text(name, job.limit()));
+            continue;
+        }
         if let Some(text) = &res.fault {
             // not the same mistake twice
             if !problems[..read_wrong].iter().any(|p| p.starts_with(&format!("{name} "))) {
@@ -752,27 +744,26 @@ fn run_pending(round: &Round, pending: &[Pending]) -> Vec<Result<Run, String>> {
     slots.into_iter().map(|slot| slot.into_inner().unwrap_or_else(|| Err("it did not run".to_string()))).collect()
 }
 
-/// The texts of every .py file of every part, read by check_text.py in one run (its parts, its files, its names).
-fn check_texts(job: &Job, python: &str, parts: &[Part]) -> Result<Vec<Checked>, String> {
+/// The texts of every .py file of every part, read by check_text.py in one run (its parts, its files, its names). It
+/// runs with -I and in a time limit. When it fails, the reason is its last line on stderr.
+fn check_texts(job: &Job, bench: &Bench, python: &str, parts: &[Part], limit_s: f64) -> Result<Vec<Checked>, String> {
     let listed: Vec<Value> = parts.iter().map(|(_, files)| {
         let texts: Map<String, Value> = files.iter().map(|(n, t)| (n.clone(), Value::String(t.clone()))).collect();
         json!({ "files": texts })
     }).collect();
     let request = py::dumps(&json!({ "parts": listed }));
-    let mut command = Command::new(python);
-    command.arg(util::assets_dir().join("check_text.py"))
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    job.enter(&mut command);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        // a program that ends early leaves nothing to write to: its own answer says what went wrong
-        let _ = stdin.write_all(request.as_bytes());
+    let dir = util::assets_dir();
+    let argv = [python.to_string(), "-I".to_string(), dir.join("check_text.py").display().to_string()];
+    let got = capture(job, &argv, &dir, &bench.machine.test_env(), secs(limit_s), Some(&request))
+        .map_err(|e| e.to_string())?;
+    if got.timed_out {
+        return Err(format!("it did not finish in {} s", py::fmt_g(limit_s)));
     }
-    let done = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !done.status.success() {
-        return Err(short(&String::from_utf8_lossy(&done.stderr), 300));
+    if got.exit != Some(0) {
+        let last = split_lines(&got.stderr).into_iter().map(py::strip).filter(|l| !l.is_empty()).last();
+        return Err(last.map_or_else(|| format!("it ended with exit code {}", exit_text(got.exit)), str::to_string));
     }
-    serde_json::from_slice(&done.stdout).map_err(|e| e.to_string())
+    serde_json::from_str(&got.stdout).map_err(|e| e.to_string())
 }
 
 /// The names of a part's .py files, sorted: the order check_text.py answers in.
@@ -780,10 +771,6 @@ fn py_names(files: &Files) -> Vec<String> {
     let mut names: Vec<String> = files.keys().filter(|name| name.ends_with(".py")).cloned().collect();
     names.sort();
     names
-}
-
-fn all_test_names(parts: &[Part]) -> Vec<String> {
-    parts.iter().flat_map(|(_, files)| test_names(files)).collect()
 }
 
 /// The module names of the "No module named" lines of a stderr.
@@ -809,14 +796,15 @@ fn empty_answer() -> Value {
 fn selftest_within(bench: &Bench, path: &Path, timeout_s: f64) -> Option<String> {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let keep = Keep::default();
     let Some(job) = bench.guard.start(Kind::Test, &bench.label, bench.cancel.as_deref(), None) else {
-        return Some(format!("{name} could not start: cancelled while it waited for memory."));
+        return Some(NOT_RUN.into());
     };
-    let folder = match make_folder("ruler", None) {
+    let tmp_path = match make_folder("ruler", None, &keep) {
         Ok(folder) => folder,
         Err(exc) => return Some(format!("{name} could not be checked: {exc}.")),
     };
-    let tmp = folder.path();
+    let tmp = tmp_path.as_path();
     // the jail hides the folder the checker wrote it in
     if let Err(exc) = fs::copy(&path, tmp.join(&name)) {
         return Some(format!("{name} could not be checked: {exc}."));
@@ -827,7 +815,7 @@ fn selftest_within(bench: &Bench, path: &Path, timeout_s: f64) -> Option<String>
     for flag in ["--help", "--selftest"] {
         let mut argv = prefix.clone();
         argv.extend([python.clone(), name.clone(), flag.to_string()]);
-        let got = match capture(&job, &argv, tmp, &env, secs(timeout_s)) {
+        let got = match capture(&job, &argv, tmp, &env, secs(timeout_s), None) {
             Ok(got) => got,
             Err(exc) => return Some(format!("{name} {flag} could not start: {exc}.")),
         };
@@ -836,8 +824,8 @@ fn selftest_within(bench: &Bench, path: &Path, timeout_s: f64) -> Option<String>
         }
         if got.exit != Some(0) {
             let text = format!("{}\n{}", got.stdout, got.stderr);
-            let last = split_lines(&text).into_iter().filter(|l| !l.trim().is_empty()).last()
-                .map_or_else(|| "no output".to_string(), |l| l.trim().to_string());
+            let last = split_lines(&text).into_iter().map(py::strip).filter(|l| !l.is_empty()).last()
+                .map_or_else(|| "no output".to_string(), str::to_string);
             return Some(format!("{name} {flag} failed with exit code {}: {last}", exit_text(got.exit)));
         }
     }

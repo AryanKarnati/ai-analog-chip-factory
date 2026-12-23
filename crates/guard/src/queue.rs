@@ -1,13 +1,26 @@
 //! The queue (3.3): who may start, the books of the running jobs, and the computer's free memory.
 use crate::{groups, watch, Kind, Limits, MB};
-use factory_core::util::{now, Signal};
+use factory_core::util::{now, token_hex, Signal};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+static MARK: OnceLock<String> = OnceLock::new();
+static JOB_NUMBER: AtomicU64 = AtomicU64::new(1);
+
+/// The tag of this process's programs: one per process, so that the runs folder's note can name it before a guard exists.
+/// Job numbers are unique in the process, so the tags of two guards in one process never meet.
+pub fn process_mark() -> &'static str {
+    MARK.get_or_init(|| token_hex(8))
+}
+
+fn next_job_number() -> u64 {
+    JOB_NUMBER.fetch_add(1, Ordering::Relaxed)
+}
 
 /// What the computer's memory is now, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +83,6 @@ pub(crate) struct Book {
     pub stopped_done: u64,
     pub last_stopped: Option<(String, f64)>,
     next_ticket: u64,
-    next_id: u64,
     /// control groups that could not be removed yet
     stale: Vec<PathBuf>,
 }
@@ -80,8 +92,27 @@ pub(crate) struct Waiter {
     pub label: String,
 }
 
+/// Takes a job out of the line when its waiting ends early: a cancel, or a panic of a listener (declared before the book's
+/// guard, so that the book is unlocked before this one locks it again).
+struct Queued<'a> {
+    shared: &'a Shared,
+    ticket: u64,
+    armed: bool,
+}
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.shared.book.lock().waiting.retain(|w| w.ticket != self.ticket);
+            self.shared.changed.notify_all();
+        }
+    }
+}
+
 /// The account of one running job.
 pub(crate) struct JobRec {
+    /// the job number: the tag of its programs is FACTORY_JOB=<mark>-<id>
+    pub id: u64,
     pub label: String,
     pub kind: Kind,
     pub since: f64,
@@ -104,8 +135,9 @@ pub(crate) struct JobRec {
 }
 
 impl JobRec {
-    pub fn new(label: &str, kind: Kind, limit: u64, share: u64, group: Option<PathBuf>) -> JobRec {
+    pub fn new(id: u64, label: &str, kind: Kind, limit: u64, share: u64, group: Option<PathBuf>) -> JobRec {
         JobRec {
+            id,
             label: label.to_string(),
             kind,
             since: now(),
@@ -133,12 +165,11 @@ impl JobRec {
         self.oom.load(Ordering::Relaxed) + self.stops.load(Ordering::Relaxed)
     }
 
-    /// Reads the kernel's count of stops and returns every stop so far.
-    pub fn read_oom(&self) -> u64 {
-        if let Some(dir) = &self.group {
-            self.oom.fetch_max(groups::oom_kills(dir), Ordering::Relaxed);
-        }
-        self.kills()
+    /// Reads the kernel's count of stops. True when it rose since the last read: the caller then notes the stop.
+    pub fn sync_oom(&self) -> bool {
+        let Some(dir) = &self.group else { return false };
+        let now = groups::oom_kills(dir);
+        self.oom.fetch_max(now, Ordering::Relaxed) < now
     }
 
     /// The memory the job uses now, in bytes.
@@ -160,6 +191,8 @@ impl JobRec {
 
 pub(crate) struct Shared {
     pub off: bool,
+    /// tells this guard's programs from others: the tag of its jobs starts with it
+    pub mark: String,
     /// the jobs' control groups, when there are control groups
     pub groups: Option<PathBuf>,
     pub probe: Probe,
@@ -177,10 +210,10 @@ impl Shared {
             stopped_done: 0,
             last_stopped: None,
             next_ticket: 0,
-            next_id: 1,
             stale: Vec::new(),
         };
-        Arc::new(Shared { off, groups, probe, book: Mutex::new(book), changed: Condvar::new() })
+        let mark = process_mark().to_string();
+        Arc::new(Shared { off, mark, groups, probe, book: Mutex::new(book), changed: Condvar::new() })
     }
 
     /// True when a job with this share may start now: nothing runs, or it fits in the total and the computer has
@@ -206,30 +239,53 @@ impl Shared {
         cancel: Option<&Signal>,
         on_wait: Option<&dyn Fn(&str)>,
     ) -> Option<Arc<JobRec>> {
+        let ticket = {
+            let mut book = self.book.lock();
+            book.next_ticket += 1;
+            book.next_ticket - 1
+        };
+        let mut queued = Queued { shared: self, ticket, armed: false };
         let mut book = self.book.lock();
-        let ticket = book.next_ticket;
-        book.next_ticket += 1;
         let share = share_of(kind, book.limits.per_job, book.limits.total);
         if !book.waiting.is_empty() || !self.fits(&book, share) {
             book.waiting.push_back(Waiter { ticket, label: label.to_string() });
+            queued.armed = true;
             MutexGuard::unlocked(&mut book, || {
                 if let Some(say) = on_wait {
                     say(&wait_sentence(label));
                 }
             });
             if !self.wait_turn(&mut book, ticket, share, cancel) {
+                queued.armed = false;
                 return None;
             }
         }
-        let id = book.next_id;
-        book.next_id += 1;
+        queued.armed = false;
+        let id = next_job_number();
         book.stale.retain(|dir| !groups::remove(dir));
         let per_job = book.limits.per_job;
-        let group = self.groups.as_ref().and_then(|jobs| groups::make_job(jobs, id, per_job).ok());
-        let rec = Arc::new(JobRec::new(label, kind, per_job, share, group));
+        let group = match &self.groups {
+            Some(jobs) => match groups::make_job(jobs, id, per_job) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    eprintln!("The guard could not make a group for {label} ({err}), so it watches this job itself.");
+                    None
+                }
+            },
+            None => None,
+        };
+        let rec = Arc::new(JobRec::new(id, label, kind, per_job, share, group));
         book.set_aside += share;
         book.running.push(rec.clone());
         Some(rec)
+    }
+
+    /// Stops every program of a running job at once.
+    pub fn stop_job(&self, rec: &JobRec) {
+        match &rec.group {
+            Some(dir) => groups::kill_all(dir),
+            None => watch::stop_all(rec, &self.mark),
+        }
     }
 
     /// Waits until this ticket is first in the queue and fits. False when cancelled.

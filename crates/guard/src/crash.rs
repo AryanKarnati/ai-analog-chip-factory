@@ -1,4 +1,9 @@
 //! One factory per runs folder, and a note when the last one was stopped without warning.
+//!
+//! The note is `runs/factory.lock`: the lock is on this file, and the note is written in place (never replaced). It holds
+//! `{"pid", "address", "started_at", "seen_at", "clean", "jobs", "mark"}`. `jobs` is the folder of the jobs' control
+//! groups (null without control groups), `mark` is the tag of the factory's programs.
+use crate::{groups, queue, watch, Place};
 use factory_core::util::now;
 use factory_core::{Error, Result};
 use serde_json::{json, Value};
@@ -9,6 +14,9 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 const LOCK_FILE: &str = "factory.lock";
+const CGROUP_ROOT: &str = "/sys/fs/cgroup/";
+const SCOPE_PREFIX: &str = "analog-chip-factory-";
+const SCOPE_SUFFIX: &str = ".scope";
 
 /// Held while the factory runs. Dropping it says that the factory stopped as it should.
 pub struct RunLock {
@@ -16,22 +24,28 @@ pub struct RunLock {
     pid: u32,
     address: String,
     started_at: f64,
+    jobs: Option<String>,
+    mark: String,
 }
 
 /// How the factory before this one ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LastEnd {
-    /// it stopped as it should, or there was none
+    /// it stopped as it should
     Clean,
+    /// no factory that writes a note has worked in this folder: this is the first one, or the one before was in Python
+    NoNote,
     /// it was cut off; `last_seen` is the last time it is known to have run (unix time)
     CutOff { last_seen: f64 },
 }
 
 impl RunLock {
-    /// Error::Invalid when another factory works in this folder: the text says where its website is.
-    pub fn take(runs_dir: &Path, address: &str) -> Result<(RunLock, LastEnd)> {
+    /// Error::Invalid when another factory works in this folder: the text says where its website is. When the note of an
+    /// earlier factory says it was cut off, what that factory left running is stopped first, while the lock is held.
+    pub fn take(runs_dir: &Path, address: &str, place: &Place) -> Result<(RunLock, LastEnd)> {
         fs::create_dir_all(runs_dir).map_err(io_error)?;
         let path = runs_dir.join(LOCK_FILE);
+        let had_note = fs::metadata(&path).is_ok();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -42,8 +56,22 @@ impl RunLock {
         if !lock_exclusive(&file) {
             return Err(Error::invalid(busy_text(&path)));
         }
-        let last = last_end(&path);
-        let lock = RunLock { file, pid: std::process::id(), address: address.to_string(), started_at: now() };
+        let last = last_end(&path, had_note);
+        if let LastEnd::CutOff { .. } = last {
+            stop_left_over(&path);
+        }
+        let jobs = match place {
+            Place::Groups(jobs) => Some(jobs.display().to_string()),
+            Place::Watch => None,
+        };
+        let lock = RunLock {
+            file,
+            pid: std::process::id(),
+            address: address.to_string(),
+            started_at: now(),
+            jobs,
+            mark: queue::process_mark().to_string(),
+        };
         lock.write(false).map_err(io_error)?;
         Ok((lock, last))
     }
@@ -53,7 +81,8 @@ impl RunLock {
         let _ = self.write(false);
     }
 
-    /// Writes the note in place: the lock is on this file, so the file is never replaced.
+    /// Writes the note in place, from the start, and cuts off what is left over. The file is never empty while it is
+    /// written: a cut in between leaves the old text or the new one, never nothing.
     fn write(&self, clean: bool) -> std::io::Result<()> {
         let text = json!({
             "pid": self.pid,
@@ -61,19 +90,22 @@ impl RunLock {
             "started_at": self.started_at,
             "seen_at": now(),
             "clean": clean,
+            "jobs": self.jobs,
+            "mark": self.mark,
         })
         .to_string();
         let mut file = &self.file;
-        file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(text.as_bytes())?;
-        file.flush()
+        file.set_len(text.len() as u64)?;
+        file.sync_data()
     }
 }
 
 impl Drop for RunLock {
     fn drop(&mut self) {
-        let _ = self.write(true);
+        // A panic is no clean end: the factory was cut off.
+        let _ = self.write(!std::thread::panicking());
     }
 }
 
@@ -95,11 +127,14 @@ fn busy_text(path: &Path) -> String {
     format!("The factory already works in this folder: {address} (process {pid}). Use its website, or stop it first.")
 }
 
-/// How the factory that wrote the note ended. An empty or missing note means there was none.
-fn last_end(path: &Path) -> LastEnd {
-    let Ok(bytes) = fs::read(path) else { return LastEnd::Clean };
+/// How the factory that wrote the note ended. An empty or unreadable note is a factory that was cut off.
+fn last_end(path: &Path, had_note: bool) -> LastEnd {
+    if !had_note {
+        return LastEnd::NoNote;
+    }
+    let Ok(bytes) = fs::read(path) else { return LastEnd::CutOff { last_seen: modified(path) } };
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return LastEnd::Clean;
+        return LastEnd::CutOff { last_seen: modified(path) };
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(note) if note.is_object() => {
@@ -112,6 +147,36 @@ fn last_end(path: &Path) -> LastEnd {
         }
         _ => LastEnd::CutOff { last_seen: modified(path) },
     }
+}
+
+/// Stops what the cut off factory left running: the cgroup of its jobs (only when the folder has the shape of one of
+/// ours), and every program of this user that carries its tag.
+fn stop_left_over(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else { return };
+    let Ok(note) = serde_json::from_str::<Value>(&text) else { return };
+    if let Some(jobs) = note["jobs"].as_str() {
+        if is_jobs_folder(jobs) {
+            let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
+            let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
+        }
+    }
+    if let Some(mark) = note["mark"].as_str() {
+        if !mark.is_empty() && mark.chars().all(|c| c.is_ascii_alphanumeric()) {
+            watch::stop_marked(mark);
+        }
+    }
+}
+
+/// True for the jobs/ folder of a factory's own scope: under /sys/fs/cgroup, the last part `jobs`, and its parent a scope
+/// named analog-chip-factory-<pid>.scope.
+fn is_jobs_folder(path: &str) -> bool {
+    if !path.starts_with(CGROUP_ROOT) || path.split('/').any(|part| part == "..") {
+        return false;
+    }
+    let folder = Path::new(path);
+    let is_jobs = folder.file_name().is_some_and(|n| n == "jobs");
+    let scope = folder.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+    is_jobs && scope.is_some_and(|n| n.starts_with(SCOPE_PREFIX) && n.ends_with(SCOPE_SUFFIX))
 }
 
 /// The modification time of a file, as unix seconds (0 when unknown).

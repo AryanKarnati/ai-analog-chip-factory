@@ -81,3 +81,14 @@ fn test_status_has_the_keys_of_the_design() {
     assert!(status["last_stopped"].is_null());
     drop(job);
 }
+
+#[test]
+fn test_total_is_never_under_512_mb_and_per_job_never_under_256_mb() {
+    let small = Limits::work_out(GB, 0.0, 0.0);
+    assert_eq!(small.total, 512 * MB);
+    let tiny = Limits::work_out(300 * MB, 0.0, 0.0);
+    assert_eq!(tiny.total, 300 * MB, "never more than the computer has");
+    let floor = Limits::work_out(4 * GB, 0.0, 0.01);
+    assert_eq!(floor.per_job, 256 * MB);
+    assert!(floor.per_job <= floor.total);
+}

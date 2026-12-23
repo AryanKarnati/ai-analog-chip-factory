@@ -13,17 +13,17 @@
 //! A service that cannot work (usage limit, login, outage, no network) is not a failed try: the result comes back
 //! with unavailable set (DESIGN §5.5 E). The job's memory is kept inside its limit by the guard (DESIGN-RUST.md §3).
 
-use crate::backends::away::away_reason;
+use crate::backends::away::{TextScan, away_sentence};
 use crate::backends::thread_vars;
 use crate::machine::Machine;
 use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult, SANDBOX_MODES, Settings};
 use factory_core::py;
-use factory_core::util::{Signal, token_hex};
+use factory_core::util::{Signal, realpath, token_hex};
 use factory_guard::{GB, Guard, Job, Kind};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, Permissions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 use std::{env, iter};
 
@@ -41,9 +41,12 @@ const WEB_TOOLS: [&str; 2] = ["WebSearch", "WebFetch"];
 const WEB_ROLES: [&str; 3] = ["maker", "checker", "redteam"];
 const WATCH_EVERY: Duration = Duration::from_millis(500); // how often the watchdog checks the deadline and the cancel signal
 const STRAGGLER_GRACE: Duration = Duration::from_secs(2); // after the main process exits, wait this long for stdout to close
+const JOIN_WAIT: f64 = 5.0; // after the program has ended, the helper threads are waited for this long at most
 const MIN_BUDGET_USD: f64 = 0.01;
 const STDERR_KEEP: usize = 64 * 1024; // only the end of stderr is ever needed
 const SOCKETS: &str = "/run"; // where the computer's services listen; Claude Code's own read block leaves it open
+const SIGKILL: i32 = 9;
+const EXIT_KILLED: i32 = 137; // the shell's code for a program stopped with SIGKILL
 
 pub const NOT_INSTALLED: &str = "Claude Code is not installed.";
 pub const SANDBOX_MISSING: &str = "The sandbox is required but bubblewrap and socat are not installed.";
@@ -60,9 +63,13 @@ impl ClaudeCodeBackend {
         ClaudeCodeBackend { cfg: cfg.clone(), settings: settings.clone(), guard, machine }
     }
 
-    /// The program named by CLAUDE_CODE_BIN (or "claude"), found on the machine's PATH.
+    /// The program named by CLAUDE_CODE_BIN (or "claude" when it is not set), found on the machine's PATH. An empty
+    /// name finds nothing, as in Python.
     fn claude_program(&self) -> Option<String> {
-        let name = non_empty(self.machine.env.get("CLAUDE_CODE_BIN").map(String::as_str)).unwrap_or("claude");
+        let name = self.machine.env.get("CLAUDE_CODE_BIN").map_or("claude", String::as_str);
+        if name.is_empty() {
+            return None;
+        }
         self.machine.which(name)
     }
 
@@ -74,7 +81,7 @@ impl ClaudeCodeBackend {
         argv.push(model.to_string());
         argv.extend(["--permission-mode", "dontAsk", "--safe-mode", "--no-session-persistence", "--tools"].map(String::from));
         argv.push(tools_for(call));
-        if let Some(schema) = &call.schema {
+        if let Some(schema) = call.schema.as_ref().filter(|schema| py::truthy(schema)) {
             argv.push("--json-schema".into());
             argv.push(py::dumps(schema));
         }
@@ -94,7 +101,6 @@ impl ClaudeCodeBackend {
     /// The call's own try: the program, the settings file, and the process. Never fails: what goes wrong is in the result.
     fn execute(&self, call: &AgentCall, exe: &str, transcript: &Path, settings_path: &Path,
                on_event: Option<&(dyn Fn(&str) + Sync)>) -> AgentResult {
-        let started = Instant::now();
         let transcript_text = transcript.to_string_lossy().into_owned();
         let mut log = match OpenOptions::new().create(true).append(true).open(transcript) {
             Ok(file) => file,
@@ -102,16 +108,18 @@ impl ClaudeCodeBackend {
         };
         let argv = self.argv(exe, call, &settings_path.to_string_lossy());
 
-        // Waiting for memory: the note goes to the listener, and the time limit starts only once the job may run.
+        // Waiting for memory: the note goes to the listener, which must not stop the queue if it panics. The time
+        // limit and the duration start once the job may run.
         let wait_note = |text: &str| {
             if let Some(listen) = on_event {
-                listen(text);
+                let _ = catch_unwind(AssertUnwindSafe(|| listen(text)));
             }
         };
         let kind = if call.role == "council" { Kind::Seat } else { Kind::Agent };
         let Some(job) = self.guard.start(kind, &call.task_id, call.cancel.as_deref(), Some(&wait_note)) else {
-            return stopped("cancelled: the lease was lost".into(), started.elapsed().as_secs_f64(), &transcript_text);
+            return stopped("cancelled: the lease was lost".into(), 0.0, &transcript_text);
         };
+        let started = Instant::now();
 
         let mut vars = self.machine.agent_env();
         if call.role != "council" {
@@ -138,7 +146,7 @@ impl ClaudeCodeBackend {
             Err(e) => return stopped(format!("could not start Claude Code: {e}"), 0.0, &transcript_text),
         };
 
-        let deadline = Instant::now() + Duration::try_from_secs_f64(call.timeout_s).unwrap_or(Duration::ZERO);
+        let deadline = started + Duration::try_from_secs_f64(call.timeout_s).unwrap_or(Duration::ZERO);
         let sup = supervise(&mut child, call, deadline, &job, &mut log, on_event);
         let duration = started.elapsed().as_secs_f64();
         let kills = job.memory_kills();
@@ -209,7 +217,7 @@ fn allow_rules(call: &AgentCall) -> Vec<String> {
             "Read".into(),
             "Glob".into(),
             "Grep".into(),
-            format!("Edit(/{}/**)", resolve(&call.workdir).display()),
+            format!("Edit(/{}/**)", realpath(Path::new(&call.workdir)).display()),
         ],
         "redteam" => ["Read", "Glob", "Grep"].map(String::from).to_vec(),
         _ => Vec::new(),
@@ -228,7 +236,7 @@ fn allow_rules(call: &AgentCall) -> Vec<String> {
 fn deny_rules(denied: &[String]) -> Vec<String> {
     let mut rules = Vec::new();
     for raw in denied {
-        let abs = resolve(Path::new(raw)).to_string_lossy().into_owned();
+        let abs = realpath(Path::new(raw)).to_string_lossy().into_owned();
         let p = abs.trim_end_matches('/');
         rules.push(format!("Read(/{p})"));
         rules.push(format!("Edit(/{p})"));
@@ -265,9 +273,9 @@ fn sandbox_block(call: &AgentCall, denied: &[String], domains: &[String], machin
     } else {
         call.read_paths.iter().cloned().chain([machine.agent_bin().to_string_lossy().into_owned()]).collect()
     };
-    let readable = unique(shown.iter().flat_map(|raw| [raw.clone(), resolve(Path::new(raw)).to_string_lossy().into_owned()]));
-    let mut shut: Vec<String> = denied.iter().map(|p| resolve(Path::new(p)).to_string_lossy().into_owned()).collect();
-    let workdir = resolve(&call.workdir);
+    let readable = unique(shown.iter().flat_map(|raw| [raw.clone(), realpath(Path::new(raw)).to_string_lossy().into_owned()]));
+    let mut shut: Vec<String> = denied.iter().map(|p| realpath(Path::new(p)).to_string_lossy().into_owned()).collect();
+    let workdir = realpath(Path::new(&call.workdir));
     let reachable = iter::once(workdir.as_path()).chain(readable.iter().map(Path::new)).any(|p| p.starts_with(SOCKETS));
     if !reachable {
         shut.push(SOCKETS.to_string());
@@ -280,29 +288,6 @@ fn sandbox_block(call: &AgentCall, denied: &[String], domains: &[String], machin
         "filesystem": {"denyRead": shut, "allowRead": readable},
         "network": {"allowedDomains": domains},
     })
-}
-
-/// The absolute path with links resolved, as Python's Path.resolve(): a part that does not exist yet is kept as it is.
-fn resolve(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        env::current_dir().map_or_else(|_| path.to_path_buf(), |dir| dir.join(path))
-    };
-    let mut existing = abs.as_path();
-    let mut missing: Vec<&OsStr> = Vec::new();
-    loop {
-        if let Ok(real) = existing.canonicalize() {
-            return missing.iter().rev().fold(real, |acc, part| acc.join(part));
-        }
-        match (existing.parent(), existing.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name);
-                existing = parent;
-            }
-            _ => return abs,
-        }
-    }
 }
 
 fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -344,43 +329,87 @@ struct Supervised {
     last_rate: Option<Value>,
     status: Option<ExitStatus>,
     stderr: String,
+    scan: TextScan,
     cancelled: bool,
     timed_out: bool,
 }
 
-/// Runs the process until it ends (or is stopped), reads its output and keeps every line. Every thread is joined before
-/// this returns, and the whole group is killed by then.
+/// The stderr side: the end of the text (for the message) and the away rules over all of it, as it is read.
+#[derive(Default)]
+struct StderrSide {
+    tail: String,
+    scan: TextScan,
+}
+
+/// Marks a helper thread as finished when it ends, also when it panics.
+struct Finished(Arc<Signal>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+/// A helper thread, detached: it is never joined. Its flag is set when it ends; the caller waits for the flag a while.
+fn detach(work: impl FnOnce() + Send + 'static) -> Arc<Signal> {
+    let done = Arc::new(Signal::new());
+    let mark = Finished(done.clone());
+    std::thread::spawn(move || {
+        let _mark = mark;
+        work();
+    });
+    done
+}
+
+/// Runs the process until it ends (or is stopped), reads its output and keeps every line. The helper threads are not
+/// waited for without a limit: each gets at most JOIN_WAIT seconds after the program has ended, as Python's did.
 fn supervise(child: &mut Child, call: &AgentCall, deadline: Instant, job: &Job, log: &mut File,
              on_event: Option<&(dyn Fn(&str) + Sync)>) -> Supervised {
     let pid = child.id() as i32;
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let finished = Signal::new(); // set when this call is over; stops the watchdog
-    let cancelled = AtomicBool::new(false);
-    let timed_out = AtomicBool::new(false);
+    let finished = Arc::new(Signal::new()); // set when this call is over; stops the watchdog
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let stderr_side = Arc::new(Mutex::new(StderrSide::default()));
     let (lines_tx, lines_rx) = mpsc::channel::<String>();
 
-    std::thread::scope(|s| {
-        s.spawn(|| watch(&finished, call.cancel.as_deref(), deadline, pid, &cancelled, &timed_out));
-        s.spawn(|| write_prompt(stdin, &call.prompt)); // on its own thread, so a large prompt cannot block the loop
-        s.spawn(|| read_lines(stdout, lines_tx)); // the loop below can always give up on it
-        let stderr_reader = s.spawn(|| read_tail(stderr));
+    let watch_done = {
+        let (finished, cancel) = (finished.clone(), call.cancel.clone());
+        let (cancelled, timed_out) = (cancelled.clone(), timed_out.clone());
+        detach(move || watch(&finished, cancel.as_deref(), deadline, pid, &cancelled, &timed_out))
+    };
+    let writer_done = {
+        let (stdin, prompt) = (child.stdin.take(), call.prompt.clone());
+        detach(move || write_prompt(stdin, &prompt)) // on its own thread, so a large prompt cannot block the loop
+    };
+    let stdout_done = {
+        let stdout = child.stdout.take();
+        detach(move || read_lines(stdout, lines_tx)) // the loop below can always give up on it
+    };
+    let stderr_done = {
+        let (stderr, side) = (child.stderr.take(), stderr_side.clone());
+        detach(move || read_stderr(stderr, &side))
+    };
 
-        let (result_event, last_rate) = read_events(child, &lines_rx, log, on_event);
-        finished.set();
-        kill_group(pid); // no process of this call outlives the call
-        job.stop();
-        let status = child.wait().ok();
-        Supervised {
-            result_event,
-            last_rate,
-            status,
-            stderr: stderr_reader.join().unwrap_or_default(),
-            cancelled: cancelled.load(Ordering::SeqCst),
-            timed_out: timed_out.load(Ordering::SeqCst),
-        }
-    })
+    let (result_event, last_rate) = read_events(child, &lines_rx, log, on_event);
+    finished.set();
+    kill_group(pid); // no process of this call outlives the call
+    job.stop();
+    let status = child.wait().ok();
+    // The helpers are waited for together: none gets more than JOIN_WAIT seconds after the program has ended.
+    let joined_by = Instant::now() + Duration::from_secs_f64(JOIN_WAIT);
+    for done in [&watch_done, &writer_done, &stdout_done, &stderr_done] {
+        done.wait(joined_by.saturating_duration_since(Instant::now()).as_secs_f64());
+    }
+    let side = stderr_side.lock();
+    Supervised {
+        result_event,
+        last_rate,
+        status,
+        stderr: side.tail.clone(),
+        scan: side.scan.clone(),
+        cancelled: cancelled.load(Ordering::SeqCst),
+        timed_out: timed_out.load(Ordering::SeqCst),
+    }
 }
 
 /// The watchdog: kills the group when the time limit passes or when the call is cancelled.
@@ -414,42 +443,89 @@ fn write_prompt(stdin: Option<ChildStdin>, prompt: &str) {
     }
 }
 
-/// Sends each line of stdout to the loop. Ends when the stream ends, and then the sender is dropped.
-fn read_lines(stdout: Option<ChildStdout>, lines: mpsc::Sender<String>) {
-    let Some(stdout) = stdout else { return };
-    let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if lines.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// Keeps the last 64 KB of stderr: only its end is ever read.
-fn read_tail(stderr: Option<ChildStderr>) -> String {
-    let Some(mut stream) = stderr else { return String::new() };
-    let mut kept: Vec<u8> = Vec::new();
+/// Sends each line of stdout to the loop, without its line ending. Ends when the stream ends, and then the sender is
+/// dropped.
+fn read_lines(stdout: Option<ChildStdout>, lines: Sender<String>) {
+    let Some(mut stream) = stdout else { return };
+    let mut decoder = Decoder::default();
+    let mut line = String::new();
     let mut chunk = [0u8; 8192];
     loop {
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > STDERR_KEEP {
-                    let cut = kept.len() - STDERR_KEEP;
-                    kept.drain(..cut);
+                let text = decoder.push(&chunk[..n]);
+                for piece in text.split_inclusive('\n') {
+                    line.push_str(piece);
+                    if line.ends_with('\n') && lines.send(std::mem::take(&mut line)).is_err() {
+                        return;
+                    }
                 }
             }
         }
     }
-    String::from_utf8_lossy(&kept).into_owned()
+    let rest = decoder.finish() + &line;
+    if !rest.is_empty() {
+        let _ = lines.send(rest);
+    }
+}
+
+/// Keeps the last 64 KB of stderr and runs the away rules over all of it, as it is read.
+fn read_stderr(stderr: Option<ChildStderr>, side: &Mutex<StderrSide>) {
+    let Some(mut stream) = stderr else { return };
+    let mut decoder = Decoder::default();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => add_stderr(side, &decoder.push(&chunk[..n])),
+        }
+    }
+    add_stderr(side, &decoder.finish());
+}
+
+fn add_stderr(side: &Mutex<StderrSide>, text: &str) {
+    let mut side = side.lock();
+    side.scan.feed(text);
+    side.tail.push_str(text);
+    if side.tail.len() > STDERR_KEEP {
+        let mut cut = side.tail.len() - STDERR_KEEP;
+        while !side.tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        side.tail.drain(..cut);
+    }
+}
+
+/// Text as Python reads it from a pipe: a character cut by a read waits for the rest, a line ending is "\n" whether it
+/// is \r\n, \r or \n, and a \r at the end of a read waits for the next read (it may be the start of \r\n).
+#[derive(Default)]
+struct Decoder {
+    pending: Vec<u8>,
+}
+
+impl Decoder {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        self.take(false)
+    }
+
+    fn finish(&mut self) -> String {
+        self.take(true)
+    }
+
+    fn take(&mut self, last: bool) -> String {
+        let mut cut = match std::str::from_utf8(&self.pending) {
+            Err(e) if e.error_len().is_none() && !last => e.valid_up_to(), // a character still incomplete
+            _ => self.pending.len(),
+        };
+        if !last && cut > 0 && self.pending[cut - 1] == b'\r' {
+            cut -= 1;
+        }
+        let text = String::from_utf8_lossy(&self.pending[..cut]).replace("\r\n", "\n").replace('\r', "\n");
+        self.pending.drain(..cut);
+        text
+    }
 }
 
 /// The loop of the call's thread: keeps each line in the transcript, passes readable lines to the listener, and
@@ -489,7 +565,7 @@ impl Seen {
             return;
         }
         let _ = writeln!(log, "{line}");
-        let Ok(event) = serde_json::from_str::<Value>(line) else { return };
+        let Ok(event) = py::loads(line) else { return };
         if !event.is_object() {
             return;
         }
@@ -537,8 +613,7 @@ fn describe(event: &Value) -> Vec<String> {
 
 /// The text on one line, at most 120 characters.
 fn short(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    py::head(&line, 120).to_string()
+    py::one_line(text, 120)
 }
 
 // ───────────────────────── the result ─────────────────────────
@@ -564,27 +639,33 @@ fn settle(call: &AgentCall, sup: &Supervised, kills: u64, limit: u64, duration: 
     let Some(event) = &sup.result_event else {
         return no_result(sup, kills, limit, duration, transcript);
     };
-    result_of(call, event, duration, transcript, sup.last_rate.as_ref(), &sup.stderr)
+    result_of(call, event, duration, transcript, sup)
 }
 
-/// The claude program ended without a result event.
+/// The claude program ended without a result event. Stopped for memory only when Claude Code itself was the program
+/// that was stopped (and a program of the job was stopped for memory); otherwise the away rules decide.
 fn no_result(sup: &Supervised, kills: u64, limit: u64, duration: f64, transcript: &str) -> AgentResult {
-    if kills > 0 {
+    if kills > 0 && stopped_by_kill(sup.status) {
         let gb = limit as f64 / GB as f64;
         let error = format!("Claude Code was stopped: the agent and its programs used more than {gb:.1} GB of memory.");
         return stopped(error, duration, transcript);
     }
-    let stderr = sup.stderr.as_str();
-    if let Some(reason) = away_reason(stderr, None, rejected(sup.last_rate.as_ref()), "Claude", "claude") {
+    if let Some(reason) = away_sentence(sup.scan.message(), None, rejected(sup.last_rate.as_ref()), "Claude", "claude") {
         return AgentResult {
             unavailable: true,
             retry_at: retry_at(sup.last_rate.as_ref()),
             ..stopped(reason, duration, transcript)
         };
     }
+    let stderr = sup.stderr.as_str();
     let tail = if stderr.is_empty() { "(no stderr)" } else { py::tail(stderr, 2000) };
     let code = exit_code(sup.status);
     stopped(format!("Claude Code exit {code} with no result event: {tail}"), duration, transcript)
+}
+
+/// Whether the process ended by SIGKILL (signal 9, or the shell's 137).
+fn stopped_by_kill(status: Option<ExitStatus>) -> bool {
+    status.is_some_and(|s| s.signal() == Some(SIGKILL) || s.code() == Some(EXIT_KILLED))
 }
 
 /// The exit code as Python reports it: the negative signal number when a signal stopped the process.
@@ -596,25 +677,48 @@ fn rejected(rate: Option<&Value>) -> bool {
     rate.and_then(|r| r.get("status")).and_then(Value::as_str) == Some("rejected")
 }
 
-/// The unix time a rejected rate limit resets, or None when the service did not say.
+/// The unix time a rejected rate limit resets, or None when the service did not say (or it is not a finite time).
 fn retry_at(rate: Option<&Value>) -> Option<f64> {
     if !rejected(rate) {
         return None;
     }
-    match rate?.get("resetsAt")? {
+    py_float(rate?.get("resetsAt")?).filter(|at| at.is_finite())
+}
+
+/// Python's `float(value)` for a value read from JSON: numbers, bools, and the texts Python reads. None otherwise.
+fn py_float(value: &Value) -> Option<f64> {
+    match value {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::String(text) => parse_py_float(text),
         _ => None,
     }
 }
 
+/// Python's `float(text)`: surrounding spaces, and underscores only between two digits.
+fn parse_py_float(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let chars: Vec<char> = text.chars().collect();
+    let mut plain = String::with_capacity(text.len());
+    for (i, c) in chars.iter().enumerate() {
+        if *c != '_' {
+            plain.push(*c);
+            continue;
+        }
+        let digit = |j: Option<usize>| j.and_then(|j| chars.get(j)).is_some_and(char::is_ascii_digit);
+        if !(digit(i.checked_sub(1)) && digit(Some(i + 1))) {
+            return None;
+        }
+    }
+    plain.parse().ok()
+}
+
 /// The answer of a call that ended with a result event.
-fn result_of(call: &AgentCall, event: &Value, duration: f64, transcript: &str, last_rate: Option<&Value>,
-             stderr: &str) -> AgentResult {
+fn result_of(call: &AgentCall, event: &Value, duration: f64, transcript: &str, sup: &Supervised) -> AgentResult {
     let is_error = event.get("is_error").is_some_and(py::truthy);
     let subtype = event.get("subtype").cloned().unwrap_or(Value::Null);
     let text = event.get("result").filter(|v| py::truthy(v)).map_or_else(String::new, py::str_of);
-    let cost = event.get("total_cost_usd").and_then(Value::as_f64).unwrap_or(0.0);
+    let cost = event.get("total_cost_usd").filter(|v| py::truthy(v)).and_then(py_float).unwrap_or(0.0);
     let model = event.get("modelUsage").and_then(Value::as_object).and_then(|usage| {
         (usage.len() == 1).then(|| usage.keys().next().cloned()).flatten()
     });
@@ -623,8 +727,11 @@ fn result_of(call: &AgentCall, event: &Value, duration: f64, transcript: &str, l
     if !ok {
         // A budget stop is the call's own limit, never the service being away.
         if subtype.as_str() != Some("error_max_budget_usd") {
+            let mut scan = sup.scan.clone();
+            scan.feed(&text);
+            let rate = sup.last_rate.as_ref();
             let status = event.get("api_error_status");
-            if let Some(reason) = away_reason(&format!("{text}\n{stderr}"), status, rejected(last_rate), "Claude", "claude") {
+            if let Some(reason) = away_sentence(scan.message(), status, rejected(rate), "Claude", "claude") {
                 return AgentResult {
                     ok: false,
                     text,
@@ -632,7 +739,7 @@ fn result_of(call: &AgentCall, event: &Value, duration: f64, transcript: &str, l
                     duration_s: duration,
                     error: Some(reason),
                     unavailable: true,
-                    retry_at: retry_at(last_rate),
+                    retry_at: retry_at(rate),
                     transcript_path: Some(transcript.to_string()),
                     model,
                     ..Default::default()

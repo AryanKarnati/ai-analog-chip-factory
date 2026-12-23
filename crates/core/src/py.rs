@@ -3,7 +3,9 @@
 //! The database compares stored JSON as text, and the messages were written with Python's number formats. Orders made by
 //! the Python factory must keep their meaning here, so JSON, floats and `repr` follow Python to the letter.
 
+use regex::Regex;
 use serde_json::{Map, Value};
+use std::sync::LazyLock;
 
 /// `json.loads(text)`. Python also reads what is not JSON: NaN and the infinities (written so by Python programs), numbers
 /// that are too large, and half of a surrogate pair. The first three become null, since nothing can be counted with them,
@@ -299,12 +301,43 @@ pub fn repr_str(text: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
+            c if printable(c) => out.push(c),
+            c => out.push_str(&match c as u32 {
+                n @ ..0x100 => format!("\\x{n:02x}"),
+                n @ ..0x10000 => format!("\\u{n:04x}"),
+                n => format!("\\U{n:08x}"),
+            }),
         }
     }
     out.push(quote);
     out
+}
+
+/// `ch.isprintable()`: no control, format, private or unassigned character, and no white space but the plain space.
+fn printable(ch: char) -> bool {
+    static HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}]").expect("a valid pattern"));
+    if ch.is_ascii() { !ch.is_ascii_control() } else { !HIDDEN.is_match(ch.encode_utf8(&mut [0; 4])) }
+}
+
+/// What `str.split()` and `str.strip()` take for white space.
+fn space(ch: char) -> bool {
+    ch.is_whitespace() || ('\x1c'..='\x1f').contains(&ch)
+}
+
+/// `text.strip()`
+pub fn strip(text: &str) -> &str {
+    text.trim_matches(space)
+}
+
+/// `text.rstrip()`
+pub fn strip_end(text: &str) -> &str {
+    text.trim_end_matches(space)
+}
+
+/// `" ".join(text.split())[:limit]`: the text on one line, cut to `limit` characters.
+pub fn one_line(text: &str, limit: usize) -> String {
+    let line = text.split(space).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    head(&line, limit).to_string()
 }
 
 /// Python's truth: what `if value:` decides for a value read from JSON.
@@ -411,10 +444,19 @@ mod tests {
     }
 
     #[test]
+    fn white_space() {
+        assert_eq!(strip("\x1c \u{2028}a b\x1f\n"), "a b");
+        assert_eq!(one_line(" a\x1cb\n\n\u{a0}é  c ", 5), "a b é");
+        assert_eq!(one_line(" \n ", 5), "");
+    }
+
+    #[test]
     fn repr_and_str() {
         assert_eq!(repr(&json!(["it's", "say \"it's\"", "a\\b", null, true, 1.0])),
                    "[\"it's\", 'say \"it\\'s\"', 'a\\\\b', None, True, 1.0]");
         assert_eq!(repr(&json!({"a": "b"})), "{'a': 'b'}");
+        assert_eq!(repr_str("é😀\u{a0}\u{ad}\u{200d}\u{2028}\u{3000}\u{feff}\u{e000}\u{e0001}\u{85}\u{1}\u{7f}"),
+                   "'é😀\\xa0\\xad\\u200d\\u2028\\u3000\\ufeff\\ue000\\U000e0001\\x85\\x01\\x7f'");
         assert_eq!(str_of(&json!("plain")), "plain");
         assert_eq!(round_to(2.67549, 4), 2.6755);
         assert_eq!(head("héllo", 2), "hé");

@@ -9,6 +9,7 @@ mod orders;
 mod pages;
 mod settings;
 mod tasks;
+mod transcripts;
 
 #[cfg(test)]
 pub(crate) mod testkit;
@@ -62,10 +63,11 @@ impl App {
         Ok(())
     }
 
-    /// Stops the supervisor and the loops, with the agents in flight.
+    /// Stops the supervisor and the loops, with the agents in flight. Nothing an agent started is left behind.
     pub fn stop(&self) {
         self.supervisor.stop(STOP_WITHIN);
         self.pool.stop(STOP_WITHIN);
+        self.factory.guard.stop_all();
     }
 
     pub fn router(self: &Arc<App>) -> Router {
@@ -106,11 +108,13 @@ pub fn serve(app: &Arc<App>, listener: std::net::TcpListener) -> factory_core::R
             let _ = stopped.wait_for(|stop| *stop).await;
         };
         let answer = axum::serve(listener, app.router()).with_graceful_shutdown(asked(stopped.clone()));
+        let guard = app.factory.guard.clone();
         tokio::spawn(async move {
             stop_signal().await;
             println!("Stopping: the agents at work are stopped, and everything that is finished is kept.");
             let _ = stop.send(true);
             stop_signal().await;
+            guard.stop_all();
             std::process::exit(130);
         });
         tokio::select! {

@@ -1,14 +1,29 @@
 use super::*;
+use crate::Place;
 use factory_core::Error;
-use std::process::Command;
+use std::os::unix::process::ExitStatusExt;
+use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::time::Duration;
+
+/// The lock is held while a test forks: a fork copies the open file for a moment, and the copy keeps the lock. The crash
+/// tests therefore run one at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn note_of(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join(LOCK_FILE)).unwrap()).unwrap()
+}
 
 #[test]
 fn test_second_take_fails_while_the_first_is_held() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let (first, last) = RunLock::take(dir.path(), "http://127.0.0.1:1").unwrap();
-    assert_eq!(last, LastEnd::Clean);
-    match RunLock::take(dir.path(), "http://127.0.0.1:2") {
+    let (first, last) = RunLock::take(dir.path(), "http://127.0.0.1:1", &Place::Watch).unwrap();
+    assert_eq!(last, LastEnd::NoNote);
+    match RunLock::take(dir.path(), "http://127.0.0.1:2", &Place::Watch) {
         Err(Error::Invalid(text)) => assert_eq!(
             text,
             format!(
@@ -25,58 +40,144 @@ fn test_second_take_fails_while_the_first_is_held() {
 
 #[test]
 fn test_clean_end_is_seen_by_the_next_factory() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let (lock, _) = RunLock::take(dir.path(), "http://a").unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://a", &Place::Watch).unwrap();
     lock.beat();
     drop(lock);
-    let (_next, last) = RunLock::take(dir.path(), "http://b").unwrap();
+    let (_next, last) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
     assert_eq!(last, LastEnd::Clean);
 }
 
 #[test]
+fn test_panic_is_not_a_clean_end() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let outcome = std::panic::catch_unwind(move || {
+        let (_lock, _) = RunLock::take(&path, "http://panics", &Place::Watch).unwrap();
+        panic!("the factory fails");
+    });
+    assert!(outcome.is_err());
+    let (_next, last) = RunLock::take(dir.path(), "http://b", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }), "{last:?}");
+}
+
+#[test]
 fn test_note_written_by_hand_without_clean_is_cut_off() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let note = r#"{"pid": 1, "address": "http://old", "started_at": 1.0, "seen_at": 5.0, "clean": false}"#;
-    std::fs::write(dir.path().join(LOCK_FILE), note).unwrap();
-    let (_lock, last) = RunLock::take(dir.path(), "http://new").unwrap();
+    fs::write(dir.path().join(LOCK_FILE), note).unwrap();
+    let (_lock, last) = RunLock::take(dir.path(), "http://new", &Place::Watch).unwrap();
     assert_eq!(last, LastEnd::CutOff { last_seen: 5.0 });
 }
 
 #[test]
 fn test_note_that_is_not_json_is_cut_off_at_its_modification_time() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(LOCK_FILE), "this is not json").unwrap();
-    let (_lock, last) = RunLock::take(dir.path(), "http://new").unwrap();
+    fs::write(dir.path().join(LOCK_FILE), "this is not json").unwrap();
+    let (_lock, last) = RunLock::take(dir.path(), "http://new", &Place::Watch).unwrap();
     let now = now();
     match last {
         LastEnd::CutOff { last_seen } => assert!(last_seen > now - 60.0 && last_seen <= now + 1.0, "{last_seen}"),
-        LastEnd::Clean => panic!("an unreadable note is a cut off factory"),
+        LastEnd::Clean | LastEnd::NoNote => panic!("an unreadable note is a cut off factory"),
     }
 }
 
 #[test]
-fn test_missing_or_empty_note_is_clean() {
+fn test_an_empty_note_is_cut_off_and_a_missing_one_is_no_note() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(LOCK_FILE), "").unwrap();
-    let (lock, last) = RunLock::take(dir.path(), "http://new").unwrap();
-    assert_eq!(last, LastEnd::Clean);
+    fs::write(dir.path().join(LOCK_FILE), "").unwrap();
+    let (lock, last) = RunLock::take(dir.path(), "http://new", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }), "an empty note is a cut off factory: {last:?}");
     drop(lock);
     let empty = tempfile::tempdir().unwrap();
-    let (_lock, last) = RunLock::take(empty.path(), "http://new").unwrap();
-    assert_eq!(last, LastEnd::Clean);
+    let (_lock, last) = RunLock::take(empty.path(), "http://new", &Place::Watch).unwrap();
+    assert_eq!(last, LastEnd::NoNote);
+}
+
+#[test]
+fn test_note_names_the_jobs_folder_and_the_mark() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _) = RunLock::take(dir.path(), "http://n", &Place::Watch).unwrap();
+    let note = note_of(dir.path());
+    assert!(note["jobs"].is_null());
+    assert_eq!(note["mark"], queue::process_mark());
+    assert_eq!(note["clean"], false);
+    drop(lock);
+    assert_eq!(note_of(dir.path())["clean"], true);
+    let groups = Place::Groups(PathBuf::from("/sys/fs/cgroup/x/jobs"));
+    let (_lock, _) = RunLock::take(dir.path(), "http://n", &groups).unwrap();
+    assert_eq!(note_of(dir.path())["jobs"], "/sys/fs/cgroup/x/jobs");
+}
+
+#[test]
+fn test_only_the_folder_shape_of_a_factory_scope_is_stopped() {
+    let _serial = serial();
+    let good = "/sys/fs/cgroup/user.slice/analog-chip-factory-123.scope/jobs";
+    assert!(is_jobs_folder(good));
+    assert!(!is_jobs_folder("/home/aryan/jobs"));
+    assert!(!is_jobs_folder("/sys/fs/cgroup/user.slice/app.scope/jobs"));
+    assert!(!is_jobs_folder("/sys/fs/cgroup/user.slice/analog-chip-factory-1.scope/server"));
+    assert!(!is_jobs_folder("/sys/fs/cgroup/analog-chip-factory-1.scope/../jobs"));
+}
+
+/// The sleeping child of the watch test: a program tagged with a mark that an earlier factory wrote into its note.
+fn tagged_sleep(tag: &str) -> Child {
+    Command::new("sh")
+        .arg("-c")
+        .arg("sleep 60")
+        .env(watch::TAG, tag)
+        .spawn()
+        .expect("sh starts")
+}
+
+fn ended_by_signal(child: &mut Child) -> Option<i32> {
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < until {
+        if let Ok(Some(status)) = child.try_wait() {
+            return status.signal();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+#[test]
+fn test_what_a_cut_off_factory_left_running_is_stopped_by_its_mark() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let mark = "f00dbeef00c0ffee";
+    let note = json!({"pid": 1, "address": "http://old", "started_at": 1.0, "seen_at": 5.0, "clean": false,
+                      "jobs": null, "mark": mark});
+    fs::write(dir.path().join(LOCK_FILE), note.to_string()).unwrap();
+    let mut left = tagged_sleep(&format!("{mark}-3"));
+    let mut other = tagged_sleep("0123456789abcdef-3");
+    let (_lock, last) = RunLock::take(dir.path(), "http://new", &Place::Watch).unwrap();
+    assert!(matches!(last, LastEnd::CutOff { .. }));
+    assert_eq!(ended_by_signal(&mut left), Some(libc::SIGKILL), "the left over program is stopped");
+    assert!(matches!(other.try_wait(), Ok(None)), "a program of another mark is kept");
+    let _ = other.kill();
+    let _ = other.wait();
 }
 
 /// Runs only in the child process that test_process_ended_without_drop starts: it takes the lock and forgets it, so
 /// that the process ends without the note being marked clean.
 #[test]
 fn cut_off_child() {
+    let _serial = serial();
     let Some(dir) = std::env::var_os("GUARD_CRASH_DIR") else { return };
-    let (lock, _) = RunLock::take(std::path::Path::new(&dir), "http://child").unwrap();
+    let (lock, _) = RunLock::take(Path::new(&dir), "http://child", &Place::Watch).unwrap();
     std::mem::forget(lock);
 }
 
 #[test]
 fn test_process_ended_without_drop_is_cut_off() {
+    let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash::tests::cut_off_child", "--test-threads=1", "--nocapture"])
@@ -85,9 +186,9 @@ fn test_process_ended_without_drop_is_cut_off() {
         .unwrap();
     assert!(status.success());
     std::thread::sleep(Duration::from_millis(10));
-    let (_lock, last) = RunLock::take(dir.path(), "http://parent").unwrap();
+    let (_lock, last) = RunLock::take(dir.path(), "http://parent", &Place::Watch).unwrap();
     match last {
         LastEnd::CutOff { last_seen } => assert!(last_seen > 0.0),
-        LastEnd::Clean => panic!("the child never said it stopped"),
+        LastEnd::Clean | LastEnd::NoNote => panic!("the child never said it stopped"),
     }
 }
