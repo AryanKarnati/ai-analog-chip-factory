@@ -97,9 +97,8 @@ fn status_code(status: Option<&Value>) -> Option<i64> {
 
 /// The start of an error message, on one line, for a person when no plain sentence fits.
 pub fn first_sentence(text: &str, n: usize) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let cut = py::head(&line, n);
-    if cut.is_empty() { "The agent failed.".to_string() } else { cut.to_string() }
+    let line = py::one_line(text, n);
+    if line.is_empty() { "The agent failed.".to_string() } else { line }
 }
 
 #[cfg(test)]

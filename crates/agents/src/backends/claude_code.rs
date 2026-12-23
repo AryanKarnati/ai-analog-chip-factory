@@ -613,8 +613,7 @@ fn describe(event: &Value) -> Vec<String> {
 
 /// The text on one line, at most 120 characters.
 fn short(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    py::head(&line, 120).to_string()
+    py::one_line(text, 120)
 }
 
 // ───────────────────────── the result ─────────────────────────

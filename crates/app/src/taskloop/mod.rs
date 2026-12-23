@@ -757,7 +757,7 @@ enum Ready {
 
 /// The text on one line, cut to `limit` characters.
 pub(crate) fn short(text: &str, limit: usize) -> String {
-    py::head(&text.split_whitespace().collect::<Vec<_>>().join(" "), limit).to_string()
+    py::one_line(text, limit)
 }
 
 fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {

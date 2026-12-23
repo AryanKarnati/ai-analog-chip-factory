@@ -1,7 +1,7 @@
 //! The council's prompts: the context of a question, and the answer, rank and vote prompts (DESIGN.md §5.5).
 use super::CouncilContext;
 use super::parts::*;
-use factory_core::py::{head, str_of, truthy};
+use factory_core::py::{head, str_of, strip, truthy};
 use indexmap::IndexMap;
 use serde_json::Value;
 
@@ -88,7 +88,7 @@ pub fn council_context(p: &CouncilContext) -> String {
         tail.push(String::new());
         tail.push(lines.join("\n"));
     }
-    let report = p.report.trim();
+    let report = strip(p.report);
     tail.push(String::new());
     tail.push("THE MAKER'S REPORT".to_string());
     tail.push(if report.is_empty() {
