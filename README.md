@@ -69,7 +69,7 @@ In the dashboard, click **New order** and pick a preset:
 
 Then watch the **Work graph** tab. When a task needs a person, the **Needs you** button appears.
 
-A dry run of an order takes about a minute, and you see every mechanism at work. The dashboard is the easy way to use
+A dry run of an order takes one to two minutes, and you see every mechanism at work. The dashboard is the easy way to use
 it. To run an order from the terminal instead:
 
 ```sh
