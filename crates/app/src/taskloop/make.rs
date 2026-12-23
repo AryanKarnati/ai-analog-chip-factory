@@ -3,7 +3,7 @@
 use super::files;
 use super::judge::whole;
 use super::read::text;
-use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, P8_BREACH, REJECTED_AGAIN, TaskLoop, Tests, short};
+use super::{Approach, CAP_CASE, FailKind, Flow, Halt, Inputs, Job, Mark, REJECTED_AGAIN, TaskLoop, Tests, short};
 use factory_agents::prompts::{self, MakerPrompt};
 use factory_agents::testrun;
 use factory_core::contracts::{AgentCall, AgentResult, Attempt, MAKER_SCHEMA, Step, TaskDef, schema_problem};
@@ -98,6 +98,7 @@ impl TaskLoop {
         let prompt = prompts::maker_prompt(&MakerPrompt {
             task: &job.task, order: &job.order, info: &inp.info, tools_index: &inp.tools_index, cases: &inp.cases,
             approach: ap.index, approach_hint: inp.hint.as_deref(), decisions: &decisions, rerun: inp.rerun.as_ref(),
+            in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
             minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
