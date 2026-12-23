@@ -198,7 +198,7 @@ impl TaskLoop {
 
     /// A maker that lists a ready ruler it does not build asks for a change: the council decides before the test, and the item
     /// leaves the answer either way (§5.5 A).
-    fn ruler_changes(&self, job: &Job, inp: &mut Inputs, ap: &mut Approach) -> Flow<()> {
+    pub(crate) fn ruler_changes(&self, job: &Job, inp: &mut Inputs, ap: &mut Approach) -> Flow<()> {
         let Some(mut answer) = ap.answer.clone() else {
             return Ok(());
         };
