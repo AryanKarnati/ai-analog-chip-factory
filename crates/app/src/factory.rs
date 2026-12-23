@@ -59,7 +59,7 @@ impl Factory {
     /// Sets an order running. A note that only said why it had been paused goes away.
     pub fn start_order(&self, id: &str) -> Result<()> {
         self.engine.set_order_status(id, OrderStatus::Running, "")?;
-        if self.store.get_order(id)?.is_some_and(|o| o.note.starts_with(CUT_OFF)) {
+        if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.starts_with(CUT_OFF))) {
             self.store.update_order(id, OrderUpdate { note: Some(String::new()), ..OrderUpdate::default() })?;
         }
         Ok(())
@@ -132,16 +132,17 @@ mod tests {
         let live = f.engine.place_order(&form).unwrap();
         f.start_order(&live).unwrap();
         let status = |id: &str| f.store.get_order(id).unwrap().unwrap();
+        let note = |id: &str| status(id).note.unwrap_or_default();
 
         assert!(f.pause_after_crash(LastEnd::Clean).unwrap().is_empty());
         assert_eq!(status(&live).status, OrderStatus::Running);
 
         assert_eq!(f.pause_after_crash(LastEnd::CutOff { last_seen: factory_core::util::now() }).unwrap(), [live.clone()]);
         assert_eq!((status(&live).status, status(&dry).status), (OrderStatus::Paused, OrderStatus::Running));
-        assert!(status(&live).note.starts_with(CUT_OFF) && status(&live).note.ends_with("Press Start to go on."));
+        assert!(note(&live).starts_with(CUT_OFF) && note(&live).ends_with("Press Start to go on."));
 
         f.start_order(&live).unwrap();
-        assert_eq!((status(&live).status, status(&live).note.as_str()), (OrderStatus::Running, ""));
+        assert_eq!((status(&live).status, note(&live).as_str()), (OrderStatus::Running, ""));
     }
 
     #[test]

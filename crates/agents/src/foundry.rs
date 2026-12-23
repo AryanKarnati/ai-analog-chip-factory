@@ -44,6 +44,9 @@ pub trait Foundry: Send + Sync {
     fn submit(&self, order_id: &str, bundle_dir: &Path, attempt: i64) -> Result<FoundryAnswer>;
 }
 
+/// Makes the adapter a setting names, as `make_foundry` with the computer filled in. The task loop's tests put their own here.
+pub type FoundryFactory = Arc<dyn Fn(&str, Option<&Value>, i64) -> Result<Box<dyn Foundry>> + Send + Sync>;
+
 /// Problems with the bundle's manifest, in plain words. Empty when every file matches.
 pub fn manifest_findings(bundle_dir: &Path) -> Vec<String> {
     let manifest = bundle_dir.join("manifest.json");
