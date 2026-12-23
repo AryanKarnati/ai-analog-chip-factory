@@ -374,3 +374,134 @@ fn test_relative_page_path_is_not_read_from_the_current_directory() {
     let out = reg.materialize("order-1", &store, &dest.path().join("t"), &["run-corners".to_string()]).unwrap();
     assert_eq!(out.index["run-corners"]["path"], builtin_dir().join("run_corners.py").to_string_lossy().as_ref());
 }
+
+#[test]
+fn test_materialize_sets_the_file_modes() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("trace.py");
+    std::fs::write(&src, "print(1)\n").unwrap();
+    let store = store_with(&[("order-1", "trace-model", json!({"path": src.to_string_lossy()}))]);
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let names = ["run-corners", "trace-model"].map(str::to_string);
+    reg.materialize("order-1", &store, &dest, &names).unwrap();
+    let mode = |p: PathBuf| p.metadata().unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(dest.join("run-corners/run_corners.py")), 0o444); // a ruler is read only
+    assert_eq!(mode(dest.join("trace-model/trace.py")), 0o644); // a maker tool stays writable by its owner
+}
+
+#[test]
+fn test_materialize_twice_replaces_the_older_folder() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let src = tempfile::tempdir().unwrap();
+    let one = src.path().join("one/one.py");
+    let two = src.path().join("two/two.py");
+    std::fs::create_dir_all(one.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(two.parent().unwrap()).unwrap();
+    std::fs::write(&one, "print(1)\n").unwrap();
+    std::fs::write(&two, "print(2)\n").unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let names = ["run-corners".to_string()];
+    let first = store_with(&[("order-1", "run-corners", json!({"path": one.to_string_lossy()}))]);
+    reg.materialize("order-1", &first, &dest, &names).unwrap();
+    let second = store_with(&[("order-1", "run-corners", json!({"path": two.to_string_lossy()}))]);
+    let out = reg.materialize("order-1", &second, &dest, &names).unwrap();
+    let files: Vec<String> = std::fs::read_dir(dest.join("run-corners"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, ["two.py"]);
+    assert!(reg.verify_rulers(&dest, &out.expected).is_empty());
+}
+
+#[test]
+fn test_verify_rulers_catches_a_file_that_became_a_link() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let out = reg.materialize("order-1", &store_with(&[]), &dest, &["run-corners".to_string()]).unwrap();
+    let copy = dest.join("run-corners/run_corners.py");
+    std::fs::remove_file(&copy).unwrap();
+    std::os::unix::fs::symlink(builtin_dir().join("run_corners.py"), &copy).unwrap();
+    assert_eq!(reg.verify_rulers(&dest, &out.expected), ["run-corners (file changed)"]);
+}
+
+#[test]
+fn test_verify_rulers_catches_a_folder_that_became_a_link() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let out = reg.materialize("order-1", &store_with(&[]), &dest, &["run-corners".to_string()]).unwrap();
+    let moved = dest.parent().unwrap().join("elsewhere");
+    std::fs::rename(dest.join("run-corners"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, dest.join("run-corners")).unwrap();
+    assert_eq!(reg.verify_rulers(&dest, &out.expected), ["run-corners (file changed)"]);
+}
+
+#[test]
+fn test_verify_rulers_catches_a_second_file_beside_the_good_one() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let out = reg.materialize("order-1", &store_with(&[]), &dest, &["run-corners".to_string()]).unwrap();
+    std::fs::write(dest.join("run-corners/extra.py"), "print('extra')\n").unwrap();
+    assert_eq!(reg.verify_rulers(&dest, &out.expected), ["run-corners (file changed)"]);
+}
+
+#[test]
+fn test_the_description_on_the_tools_page_is_used() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let store = store_with(&[("order-1", "run-corners", json!({"description": "My own words"}))]);
+    let dest = tempfile::tempdir().unwrap();
+    let out = reg.materialize("order-1", &store, &dest.path().join("t"), &["run-corners".to_string()]).unwrap();
+    assert_eq!(out.index["run-corners"]["description"], "My own words");
+}
+
+#[test]
+fn test_tools_json_is_written_with_sorted_keys() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let names = ["trace-model", "run-corners"].map(str::to_string);
+    reg.materialize("order-1", &store_with(&[]), &dest, &names).unwrap();
+    let text = std::fs::read_to_string(dest.join("tools.json")).unwrap();
+    assert!(text.ends_with("}\n"));
+    let at = |key: &str| text.find(&format!("\"{key}\"")).unwrap();
+    assert!(at("run-corners") < at("trace-model"), "top-level keys sorted");
+    assert!(at("builders") < at("description"), "record keys sorted");
+    assert!(at("description") < at("sha256"), "record keys sorted");
+}
+
+#[test]
+fn test_a_page_path_with_a_trailing_slash_finds_the_file() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("x.py");
+    std::fs::write(&src, "print(1)\n").unwrap();
+    let with_slash = format!("{}/", src.to_string_lossy());
+    let store = store_with(&[("order-1", "run-corners", json!({"path": with_slash}))]);
+    let dest = tempfile::tempdir().unwrap();
+    let out = reg.materialize("order-1", &store, &dest.path().join("t"), &["run-corners".to_string()]).unwrap();
+    assert_eq!(out.index["run-corners"]["path"], src.to_string_lossy().as_ref());
+}
+
+#[test]
+fn test_tools_json_written_by_python_may_hold_nan() {
+    let runs = tempfile::tempdir().unwrap();
+    let (_, reg) = registry(runs.path());
+    let dest = tempfile::tempdir().unwrap();
+    let dest = dest.path().join("tools");
+    let out = reg.materialize("order-1", &store_with(&[]), &dest, &["run-corners".to_string()]).unwrap();
+    std::fs::write(dest.join("tools.json"), "{\"run-corners\": {\"score\": NaN, \"big\": Infinity}}").unwrap();
+    assert!(reg.verify_rulers(&dest, &out.expected).is_empty());
+}

@@ -507,7 +507,7 @@ impl TaskLoop {
         facts["model"] = json!(self.machine.find_model(form));
         let per_job = guard.limits().per_job;
         if per_job > 0 {
-            facts["memory_gb"] = json!(py::round_to(per_job as f64 / GB as f64, 1));
+            facts["agent_memory_gb"] = json!(py::round_to(per_job as f64 / GB as f64, 1));
         }
         facts
     }
@@ -734,7 +734,7 @@ impl TaskLoop {
         if result.memory_kills == 0 {
             return Ok(());
         }
-        let limit = match job.machine["memory_gb"].as_f64() {
+        let limit = match job.machine["agent_memory_gb"].as_f64() {
             Some(gb) => format!("the {gb:.1} GB of memory one agent may use"),
             None => "the memory there is".into(),
         };

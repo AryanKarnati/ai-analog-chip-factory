@@ -7,6 +7,7 @@ use super::*;
 /// (input, low, high, whole, expected): the expected text is json.dumps of the result, or "ERR: " and the error text.
 const NUMBER_CASES: &[(&str, f64, Option<f64>, bool, &str)] = &[
     (r##"null"##, 0.0, None, false, r##"null"##),
+    (r##""x""##, 0.0, Some(1.0), false, r##"ERR: field must be a number above 0 and at most 1."##),
     (r##""""##, 0.0, None, false, r##"null"##),
     (r##"0"##, 0.0, None, false, r##"ERR: field must be a number above 0."##),
     (r##"5"##, 0.0, None, false, r##"5"##),
