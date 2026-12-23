@@ -2,8 +2,10 @@
 
 use parking_lot::{Condvar, Mutex};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,6 +90,87 @@ pub fn secret_below(n: u64) -> u64 {
     }
 }
 
+// ───────────────────────── paths ─────────────────────────
+
+/// The path with every link followed, as Python's `os.path.realpath`: `..` is applied to what the links before it led to, a
+/// part that does not exist stays as it is, and a circle of links is left alone from where it starts. Always absolute.
+pub fn realpath(path: &Path) -> PathBuf {
+    let start = if path.is_absolute() { PathBuf::from("/") } else { std::env::current_dir().unwrap_or_else(|_| "/".into()) };
+    plain_path(&follow(start, path, &mut HashMap::new()).0)
+}
+
+/// The path without `.`, `..` and doubled slashes, worked out on the text alone, as Python's `os.path.abspath`.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let mut out = if path.is_absolute() { PathBuf::from("/") } else { std::env::current_dir().unwrap_or_else(|_| "/".into()) };
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Follows `rest` from `path`. False when it ran into a circle of links. `seen`: per link where it led (None: not known yet).
+fn follow(mut path: PathBuf, rest: &Path, seen: &mut HashMap<PathBuf, Option<PathBuf>>) -> (PathBuf, bool) {
+    let mut parts = rest.components();
+    while let Some(part) = parts.next() {
+        let name = match part {
+            Component::Normal(name) => name,
+            Component::ParentDir => {
+                path.pop();
+                continue;
+            }
+            Component::RootDir => {
+                path = PathBuf::from("/");
+                continue;
+            }
+            Component::CurDir | Component::Prefix(_) => continue,
+        };
+        let next = path.join(name);
+        let Ok(target) = std::fs::read_link(&next) else {
+            path = next;        // no link, or nothing is there
+            continue;
+        };
+        match seen.get(&next) {
+            Some(Some(known)) => {
+                path = known.clone();
+                continue;
+            }
+            Some(None) => return (next.join(parts.as_path()), false),
+            None => {}
+        }
+        seen.insert(next.clone(), None);
+        let (led, whole) = follow(path, &target, seen);
+        if !whole {
+            return (led.join(parts.as_path()), false);
+        }
+        seen.insert(next, Some(led.clone()));
+        path = led;
+    }
+    (path, true)
+}
+
+/// Removes a file or a folder with all that is in it, as far as that goes: what cannot be removed is passed over, and a folder
+/// that was locked (chmod) is opened first. Links are removed, never followed. Call it when no program works in there any more.
+pub fn remove_tree(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return };
+    if !meta.is_dir() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if meta.permissions().mode() & 0o700 != 0o700 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
+        remove_tree(&entry.path());
+    }
+    let _ = std::fs::remove_dir(path);
+}
+
 // ───────────────────────── where things are ─────────────────────────
 
 /// The repository: $FACTORY_ROOT, else the first folder above this program (or above the current folder) that holds the
@@ -125,6 +208,62 @@ pub fn assets_dir() -> PathBuf {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    /// Python's os.path.realpath and abspath on 2,400 paths through random links, circles and dangling ones among them.
+    #[test]
+    fn paths_resolve_as_in_python() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dice = crate::pyrandom::Random::from_text("paths");
+        let mut asked: Vec<String> = Vec::new();
+        for tree in 0..6 {
+            let base = dir.path().canonicalize().unwrap().join(format!("tree{tree}"));
+            for folder in ["a", "a/b", "c", "c/d/e"] {
+                std::fs::create_dir_all(base.join(folder)).unwrap();
+            }
+            let parts = ["a", "b", "c", "d", "l0", "l1", "l2", "l3", "l4", "l5", "..", ".", "gone"];
+            for n in 0..6 {
+                let steps = 1 + dice.below(3);
+                let mut target = (0..steps).map(|_| *dice.choice(&parts)).collect::<Vec<_>>().join("/");
+                if dice.below(3) == 0 {
+                    target = format!("{}/{target}", base.display());
+                }
+                std::os::unix::fs::symlink(target, base.join(dice.choice(&["", "", "a", "c"])).join(format!("l{n}"))).unwrap();
+            }
+            asked.extend((0..400).map(|_| {
+                let tail = (0..4).map(|_| *dice.choice(&parts)).collect::<Vec<_>>().join("/");
+                format!("{}/{}{tail}", base.display(), dice.choice(&["", "", "a/", "c/"]))
+            }));
+        }
+        let code = "import json,os,sys; p=json.load(sys.stdin); print(json.dumps([[os.path.realpath(x), os.path.abspath(x)] for x in p]))";
+        let mut child = std::process::Command::new("python3")
+            .args(["-I", "-c", code]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), serde_json::to_string(&asked).unwrap().as_bytes()).unwrap();
+        let said: Vec<[String; 2]> = serde_json::from_slice(&child.wait_with_output().unwrap().stdout).unwrap();
+        for (path, [real, plain]) in asked.iter().zip(&said) {
+            assert_eq!(realpath(Path::new(path)).to_str().unwrap(), real, "realpath of {path}");
+            assert_eq!(plain_path(Path::new(path)).to_str().unwrap(), plain, "abspath of {path}");
+        }
+        let moved = said.iter().filter(|[real, plain]| real != plain).count();
+        assert!(said.len() == 2400 && moved > 400, "the links must matter: {moved}");
+        assert_eq!(realpath(Path::new("/usr//lib/.//")), realpath(Path::new("/usr/lib")));
+    }
+
+    #[test]
+    fn a_locked_folder_is_removed_and_links_are_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, other) = (dir.path().join("tree"), dir.path().join("other"));
+        std::fs::create_dir_all(tree.join("locked/deep")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("keep.txt"), "x").unwrap();
+        std::fs::write(tree.join("locked/deep/f"), "x").unwrap();
+        std::os::unix::fs::symlink(&other, tree.join("locked/link")).unwrap();
+        for folder in ["locked/deep", "locked"] {
+            std::fs::set_permissions(tree.join(folder), std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        remove_tree(&tree);
+        assert!(!tree.exists() && other.join("keep.txt").is_file());
+        remove_tree(&tree);     // nothing there: nothing happens
+    }
 
     #[test]
     fn a_signal_wakes_the_one_who_waits() {

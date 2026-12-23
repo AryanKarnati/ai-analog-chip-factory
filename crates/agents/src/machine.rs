@@ -2,6 +2,7 @@
 //! pre-flight check for a live order.
 
 use factory_core::contracts::Settings;
+use factory_core::util::{plain_path, realpath};
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use regex::Regex;
@@ -13,9 +14,10 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const LAB_PACKAGES: &[&str] = &["numpy", "scipy", "matplotlib", "torch", "transformers", "safetensors", "gdstk", "klayout"];
@@ -98,8 +100,7 @@ impl Machine {
         HERE.get_or_init(|| {
             let root = factory_core::util::repo_root().to_path_buf();
             let home = std::env::home_dir().unwrap_or_else(|| root.join(".no-home"));
-            let env = std::env::vars().collect();
-            Arc::new(Machine::new(root, home, env))
+            Arc::new(Machine::new(root, home, utf8_env(std::env::vars_os())))
         })
         .clone()
     }
@@ -212,6 +213,7 @@ impl Machine {
     }
 
     /// Test hook: fills the lab cache as if lab_packages had read these.
+    #[cfg(test)]
     pub(crate) fn fill_lab_cache(&self, python: &str, mtime: SystemTime, packages: Value) {
         *self.lab_cache.lock() = Some(LabCache { python: python.to_string(), mtime, packages });
     }
@@ -260,19 +262,22 @@ impl Machine {
         SECRET_HOME_PATHS.iter().map(|p| self.home.join(p)).filter(|p| p.exists()).map(|p| text(&p)).collect()
     }
 
-    /// Where a model's files live: models/<id with / as __>.
+    /// Where a model's files live: models/<id with / as __>. Only the normal parts of the id count, so the folder stays
+    /// inside models/ whatever the id says. find_model refuses such an id.
     pub fn model_folder(&self, model_id: &str) -> PathBuf {
-        self.models.join(model_id.replace('/', "__"))
+        let parts: Vec<&str> = model_id.split('/').filter(|p| !matches!(*p, "" | "." | "..")).collect();
+        self.models.join(parts.join("__"))
     }
 
-    /// An order's model folder: its model_path when that is a folder, else the model's own folder if it exists.
+    /// An order's model folder: its model_path when that is a folder, as the person typed it; else the model's own
+    /// folder when it exists. An id that is empty, absolute, or has a "." or ".." part never names a folder.
     pub fn find_model(&self, form: &Value) -> Option<String> {
         if let Some(path) = form.get("model_path").filter(|v| factory_core::py::truthy(v)).and_then(Value::as_str) {
-            if Path::new(path).is_dir() {
-                return Some(text(&pystr_path(path)));
+            if plain_path(Path::new(path)).is_dir() {
+                return Some(path.to_string());
             }
         }
-        let model = form.get("model").and_then(Value::as_str).filter(|m| !m.is_empty())?;
+        let model = form.get("model").and_then(Value::as_str).filter(|m| valid_model_id(m))?;
         let own = self.model_folder(model);
         own.is_dir().then(|| text(&own))
     }
@@ -469,7 +474,7 @@ impl Machine {
     fn kit_paths(&self) -> IndexMap<&'static str, Option<String>> {
         let pdk_root = self.env.get("PDK_ROOT").filter(|p| !p.is_empty());
         let sky = pdk_root
-            .map(|root| Path::new(root).join("sky130A"))
+            .map(|root| pystr_path(root).join("sky130A"))
             .into_iter()
             .chain([self.home.join(".volare").join("sky130A")])
             .find(|p| p.is_dir());
@@ -527,7 +532,7 @@ impl Machine {
             if !Path::new(&raw).exists() {
                 continue;
             }
-            let path = text(&normalize(Path::new(&raw)));
+            let path = text(&plain_path(Path::new(&raw)));
             let real = text(&realpath(Path::new(&path)));
             if hidden.contains(&path) || hidden.contains(&real) || inside(&text(&home), &real) || !covered(&path, &hidden) {
                 continue;
@@ -636,6 +641,16 @@ impl Machine {
     }
 }
 
+/// The environment as text. A variable whose name or value is not UTF-8 is left out.
+fn utf8_env(vars: impl Iterator<Item = (OsString, OsString)>) -> BTreeMap<String, String> {
+    vars.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect()
+}
+
+/// A model id names a folder inside models/: not empty, not absolute, and no part is "." or "..".
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && !id.starts_with('/') && id.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+}
+
 /// The text of a path, as the factory writes it (lossy for a name that is not UTF-8).
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
@@ -699,44 +714,9 @@ fn agent_drops(name: &str, value: &str) -> bool {
     !lower.ends_with("_proxy") && URL_LOGIN.is_match(value)
 }
 
-/// os.path.normpath of an absolute path: "." and repeated slashes go, ".." goes with the part before it.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// os.path.realpath: the longest part of the path that exists is resolved through its links, and the rest is added
-/// as it is. So it works for paths that do not exist yet.
-fn realpath(path: &Path) -> PathBuf {
-    let norm = normalize(path);
-    let mut existing = norm.clone();
-    let mut rest: Vec<OsString> = Vec::new();
-    while existing.symlink_metadata().is_err() {
-        let Some(name) = existing.file_name().map(OsString::from) else { return norm };
-        rest.push(name);
-        if !existing.pop() {
-            return norm;
-        }
-    }
-    let mut resolved = fs::canonicalize(&existing).unwrap_or(existing);
-    for name in rest.iter().rev() {
-        resolved.push(name);
-    }
-    resolved
-}
-
 /// A path as given and, when it goes through a link, its real path too.
 fn spellings(raw: &Path) -> Vec<String> {
-    let path = normalize(raw);
+    let path = plain_path(raw);
     let mut out = vec![text(&path)];
     let real = text(&realpath(&path));
     if !out.contains(&real) {
@@ -791,8 +771,10 @@ struct Ran {
     stderr: String,
 }
 
-/// Runs a program with no shell, in a process group of its own. When it does not end within the time, the whole group
-/// is killed. None when it cannot start or does not end in time.
+/// Runs a program with no shell, in a process group of its own, and reads what it prints as it goes. The whole run has
+/// one time limit: when the program has not ended, or a program or a child of it still holds its output open, when the
+/// limit passes, the group is killed and the result is None, as Python left such a program out. A child that called
+/// setsid is not in the group, so only the program itself is stopped then.
 fn run_timed(argv: &[String], timeout: Duration) -> Option<Ran> {
     let (program, args) = argv.split_first()?;
     let mut child = Command::new(program)
@@ -803,33 +785,64 @@ fn run_timed(argv: &[String], timeout: Duration) -> Option<Ran> {
         .process_group(0)
         .spawn()
         .ok()?;
-    let out = child.stdout.take().map(read_all);
-    let err = child.stderr.take().map(read_all);
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
-            _ => {
-                kill_group(&child);
-                let _ = child.wait();
-                return None;
+    let (tx, rx) = mpsc::channel();
+    let mut wanted = 0;
+    if let Some(pipe) = child.stdout.take() {
+        read_pipe(pipe, 0, tx.clone());
+        wanted += 1;
+    }
+    if let Some(pipe) = child.stderr.take() {
+        read_pipe(pipe, 1, tx.clone());
+        wanted += 1;
+    }
+    drop(tx);
+    let mut texts: [String; 2] = Default::default();
+    let mut got = 0;
+    let mut status = None;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(done) => status = done,
+                Err(_) => {
+                    stop(&mut child);
+                    return None;
+                }
             }
         }
-    };
-    Some(Ran { success: status.success(), stdout: joined(out), stderr: joined(err) })
+        if let (Some(status), true) = (status, got == wanted) {
+            let [stdout, stderr] = texts;
+            return Some(Ran { success: status.success(), stdout, stderr });
+        }
+        if Instant::now() >= deadline {
+            stop(&mut child);
+            return None;
+        }
+        match rx.recv_timeout(Duration::from_millis(5)) {
+            Ok((index, text)) => {
+                texts[index] = text;
+                got += 1;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
-fn read_all<R: Read + Send + 'static>(mut pipe: R) -> JoinHandle<String> {
+/// Reads a pipe to its end on a thread of its own, and sends what it read with its index. A thread whose pipe is held
+/// open by a child that outlives the run is left to end with that child: nobody waits for it.
+fn read_pipe<R: Read + Send + 'static>(mut pipe: R, index: usize, tx: mpsc::Sender<(usize, String)>) {
     thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = pipe.read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    })
+        let _ = tx.send((index, String::from_utf8_lossy(&buf).into_owned()));
+    });
 }
 
-fn joined(handle: Option<JoinHandle<String>>) -> String {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+/// Kills the program's group and takes the program away.
+fn stop(child: &mut Child) {
+    kill_group(child);
+    let _ = child.wait();
 }
 
 /// Stops the program and everything it started (they share its process group).

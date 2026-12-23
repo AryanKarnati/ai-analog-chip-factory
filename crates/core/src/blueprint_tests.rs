@@ -3,6 +3,7 @@
 use super::*;
 use crate::contracts::TaskDef;
 use crate::util::blueprint_json;
+use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
 const DERIVED_JSON: &str = "parallel/src/data_derived.json";
@@ -307,4 +308,75 @@ fn test_a_blueprint_without_a_needed_part_is_invalid() {
     let err = Blueprint::new(raw).unwrap_err();
     assert_eq!(err.kind(), "ValueError");
     assert_eq!(err.to_string(), "the blueprint has no makerTools");
+}
+
+/// The real blueprint with one change, read back and checked: the problems validate reports.
+fn broken(change: impl FnOnce(&mut Value)) -> Vec<String> {
+    let mut raw: Value = serde_json::from_str(&std::fs::read_to_string(blueprint_json()).unwrap()).unwrap();
+    change(&mut raw);
+    Blueprint::new(raw).unwrap().validate()
+}
+
+fn task_of<'a>(raw: &'a mut Value, id: &str) -> &'a mut Value {
+    raw["tasks"].as_array_mut().unwrap().iter_mut().find(|t| t["id"] == id).unwrap()
+}
+
+#[test]
+fn test_validate_reports_each_kind_of_problem() {
+    let unknown_need = broken(|r| task_of(r, "sign-access")["needs"] = json!(["ghost-task"]));
+    assert_eq!(unknown_need, ["sign-access: unknown need 'ghost-task'"]);
+    assert_eq!(broken(|r| task_of(r, "sign-access")["uses"] = json!(["ghost-task"])), ["sign-access: unknown use 'ghost-task'"]);
+    assert_eq!(
+        broken(|r| {
+            let t = task_of(r, "sign-access");
+            t["needs"] = json!(["survey-prior"]);
+            t["uses"] = json!(["survey-prior"]);
+        }),
+        ["sign-access: 'survey-prior' is both a need and a use"]
+    );
+    assert_eq!(broken(|r| task_of(r, "sign-access")["reads"] = json!(["nowhere"])), ["sign-access: unknown page 'nowhere'"]);
+    assert_eq!(broken(|r| task_of(r, "sign-access")["writes"] = json!(["nowhere"])), ["sign-access: unknown page 'nowhere'"]);
+    assert_eq!(broken(|r| task_of(r, "sign-access")["stage"] = json!("nowhere")), ["sign-access: unknown stage 'nowhere'"]);
+    assert_eq!(
+        broken(|r| task_of(r, "sign-access")["lane"] = json!("nowhere")),
+        ["sign-access: unknown lane 'nowhere' in stage 'spec'"]
+    );
+    let cycle = concat!(
+        "cycle in needs among: assemble-chip, attn-circuit, attn-layout, bias-circuit, bias-layout, compile-weights, ",
+        "cost-schedule, device-data, dft-circuit, dft-layout, elem-circuit, elem-layout, embed-circuit, event-chain, ",
+        "fault-sim, finish-gdsii, floorplan, flow-check, foundry-accept, freeze-spec, kv-circuit, lab-argmax, lab-kv, ",
+        "lab-link, lab-restore, link-circuit, link-layout, mvm-circuit, mvm-layout, package-plan, pad-ring, ",
+        "physics-budget, pick-circuit, pick-plan, pick-process, predict-lock, restore-circuit, restore-layout, ",
+        "sign-access, sign-tapeout, survey-prior, timing-circuit, timing-layout, tokenio-layout"
+    );
+    assert_eq!(broken(|r| task_of(r, "survey-prior")["needs"] = json!(["sign-access"])), [cycle]);
+}
+
+#[test]
+fn test_dependents_list_feeds_before_users() {
+    let bp = load();
+    let (stage, lane) = first_stage_and_lane(&bp);
+    let mut user = task("user", &stage, &lane, &[]);
+    user.uses = vec!["x".into()];
+    let mut feed = task("feed", &stage, &lane, &["x"]);
+    feed.uses = vec!["x".into()];
+    // the user comes first in the file, yet the feed is listed first, and the task that both feeds and uses appears once
+    let tasks = [user, task("x", &stage, &lane, &[]), feed];
+    let g = Graph::new(&tasks, &bp.stage_order, &IndexMap::new()).unwrap();
+    assert_eq!(g.dependents("x"), ["feed", "user"]);
+}
+
+#[test]
+fn test_extra_uses_given_twice_count_once() {
+    let bp = load();
+    let (stage, lane) = first_stage_and_lane(&bp);
+    let mut lab = task("lab-q24", &stage, &lane, &[]);
+    lab.kind = "lab".into();
+    lab.dynamic = true;
+    let mut tasks = task_list(&bp);
+    tasks.push(lab);
+    let extra = IndexMap::from([("plan-current".to_string(), vec!["lab-q24".to_string(), "lab-q24".to_string()])]);
+    let g = Graph::new(&tasks, &bp.stage_order, &extra).unwrap();
+    assert_eq!(g.used_by["lab-q24"].iter().filter(|u| *u == "plan-current").count(), 1);
+    assert_eq!(g.uses_of("plan-current").iter().filter(|u| *u == "lab-q24").count(), 1);
 }
