@@ -92,7 +92,7 @@ fn collect_texts(item: &Value, found: &mut IndexSet<String>) {
 /// How a text can stand in a file: as plain UTF-8, or as JSON writes it (escaped).
 pub fn byte_forms(text: &str) -> IndexSet<Vec<u8>> {
     let value = Value::from(text);
-    let inner = |s: String| s[1..s.len() - 1].as_bytes().to_vec();      // without the quotes JSON puts around it
+    let inner = |s: String| s.as_bytes()[1..s.len() - 1].to_vec();      // without the quotes JSON puts around it
     IndexSet::from([text.as_bytes().to_vec(), inner(py::dumps(&value)), inner(py::dumps_text(&value))])
 }
 

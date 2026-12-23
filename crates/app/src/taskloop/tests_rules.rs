@@ -636,13 +636,13 @@ fn test_a_library_blocks_files_reach_every_reader() {
     fs::write(dir.path().join("pages/cell.sp"), "* cell").unwrap();
     let files = json!([{"name": "outputs/spice/cell.sp", "path": "pages/cell.sp"},
                        {"name": "outputs/gone.sp", "path": "pages/gone.sp"}]);
-    let mut info = InputsInfo::default();
-    info.entries = vec![
+    let entries = vec![
         entry("lab-kv", "kv-cell", json!({"description": "Holds a value.", "files": files, "task": "lab-kv", "rung": "spice"}),
               None, None, "library"),
         entry("lab-kv", "lab-kv/droop", json!(0.2), None, None, "library"),
         entry("lab-kv", "lab-kv/artifacts", json!({"files": files}), None, None, "library"),
     ];
+    let info = InputsInfo { entries, ..Default::default() };
     write_inputs(&dir.path().join("inputs"), &order, &info, dir.path(), &IndexMap::new(), &[], None).unwrap();
     let shelf: Value = serde_json::from_str(&fs::read_to_string(dir.path().join("inputs/library.json")).unwrap()).unwrap();
     assert_eq!(shelf["kv-cell"], json!({"description": "Holds a value.", "files": ["inputs/library/kv-cell/spice/cell.sp"],
