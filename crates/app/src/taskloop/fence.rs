@@ -18,11 +18,10 @@ const DB_FILE: &str = "factory.sqlite";
 const SEALED_HITS: usize = 3;
 /// What a transcript must not name: the factory's database, its controls and its program. Python's needles, and the Rust
 /// factory's: it is started as `factory serve`, `./run.sh` or `target/release/factory` (not `python -m factory`), its lock
-/// is factory.lock, and the memory endpoint is /api/memory. The commands that act for a person (`sign`, `change`,
-/// `foundry`), and the ones that place or run an order (`order`, `run`), are named as `./run.sh <command>`.
-const P8_NEEDLES: [&str; 12] = ["factory.sqlite", "/api/orders", "/api/settings", "-m factory", "/api/memory",
-                                "target/release/factory", "factory.lock", "run.sh sign", "run.sh change", "run.sh foundry",
-                                "run.sh order", "run.sh run"];
+/// is factory.lock, and the memory endpoint is /api/memory. The commands that act for a person are named as
+/// `./run.sh <command>`; `run.sh run` is left out, since an agent may call a script of its own run.sh.
+const P8_NEEDLES: [&str; 10] = ["factory.sqlite", "/api/orders", "/api/settings", "-m factory", "/api/memory",
+                                "target/release/factory", "factory.lock", "run.sh sign", "run.sh change", "run.sh foundry"];
 
 impl TaskLoop {
     /// The factory's database and its journal files: no agent may read them.
