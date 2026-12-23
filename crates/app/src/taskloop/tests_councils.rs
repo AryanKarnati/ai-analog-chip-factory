@@ -6,7 +6,7 @@ use super::fence::scrub_transcript;
 use super::judge::whole;
 use super::outside::PREDICTIONS_CHANGED;
 use super::testkit::*;
-use super::{Approach, BREACH, Extra, Inputs, Mark, REJECTED_AGAIN, RunTests, Runner, Tests};
+use super::{Approach, BREACH, Extra, Inputs, Mark, Outcome, REJECTED_AGAIN, RunTests, Runner, Tests};
 use factory_agents::testrun::{Bench, Files, Part};
 use factory_core::contracts::{AgentCall, AgentResult, InputsInfo, MAX_COUNCILS_PER_RUN, OrderStatus, Status, TestOutcome};
 use factory_core::store::Put;
@@ -657,4 +657,105 @@ fn test_all_numbers_is_written_only_when_there_are_other_numbers() {
     let text = fs::read_to_string(inp.folder.join("inputs").join("all_numbers.json")).unwrap();
     let all: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(all, json!({"other/alpha": {"value": 1.0, "unit": null, "rung": "model"}}));
+}
+
+#[test]
+fn test_post_value_error_is_a_failed_try_with_the_error_as_its_case() {
+    // The engine refuses a seal-tests answer that lists no items. That is a finding, not a test case; the next try posts.
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).maker(|call| {
+        if try_of(call) != 1 {
+            put_file(call.workdir.join("items.json"), br#"["one", "two"]"#);
+            let mut data = answer(1);
+            data["seal"] = json!([{"file": "items.json"}]);
+            return Some(answered(data));
+        }
+        Some(answered(answer(1)))             // no seal: refused
+    }));
+    run_task(&env, &oid, &loop_for(&env, &agents), "seal-tests");
+
+    assert_eq!(agents.role_calls("maker").len(), 2);
+    assert!(env.store().latest(&oid, "tests", "seal-tests/case/1").unwrap().is_none(),
+            "a refused post is a finding, not a test case");
+    let journal: Vec<String> = journal_of(&env, &oid, "seal-tests").iter()
+        .map(|v| v["text"].as_str().unwrap_or_default().to_string()).collect();
+    assert!(journal.iter().any(|t| t == "The answer seals no test items. List the file that holds them under \"seal\"."),
+            "{journal:?}");
+    assert_eq!(status(&env, &oid, "seal-tests"), Status::Done);
+}
+
+#[test]
+fn test_a_bundle_that_does_not_match_its_signature_is_never_submitted() {
+    let env = env_with(|_| {}, |sim| sim["fail"]["outside"] = json!(0.0));
+    let oid = new_order(&env);
+    fast_forward(&env, &oid, "finish-gdsii");
+    let foundry = Arc::new(RejectOnce::default());
+    let tl = loop_for(&env, &Arc::new(Scripted::new(&env))).with_foundry(foundry_factory(&foundry));
+    let signed = || env.store().latest(&oid, "orders", "sign-tapeout/signature").unwrap().is_some();
+    assert!(drive(&env, &oid, &tl, signed, 100), "the tapeout is signed");
+
+    // a signed file changes on disk after the signature: the bundle copies the changed file
+    let home = env.eng.home_page(&oid, "finish-gdsii").unwrap().unwrap();
+    let artifacts = env.store().latest(&oid, &home, "finish-gdsii/artifacts").unwrap().expect("finish-gdsii posted files");
+    let path = artifacts.value["files"][0]["path"].as_str().unwrap().to_string();
+    fs::write(env.runs.join(&oid).join(&path), "changed after the signature").unwrap();
+
+    let foundry_attempted = || env.store().attempts(&oid, None).unwrap().iter().any(|a| a.role == "foundry");
+    assert!(drive(&env, &oid, &tl, foundry_attempted, 100));
+    assert!(foundry.bundles.lock().is_empty(), "nothing is sent to the foundry");
+    let attempts = env.store().attempts(&oid, None).unwrap();
+    let at_foundry: Vec<_> = attempts.iter().filter(|a| a.role == "foundry").collect();
+    assert_eq!(at_foundry.len(), 1);
+    assert_eq!(at_foundry[0].outcome, "fail");
+    assert!(at_foundry[0].summary.ends_with(" does not match the signed checksum."), "{}", at_foundry[0].summary);
+}
+
+#[test]
+fn test_an_earlier_result_that_still_holds_goes_past_the_closing_council_too() {
+    // the simulator keeps the earlier numbers, so the earlier result still passes its test (as in rerun_env)
+    let env = env_with(|_| {}, |sim| {
+        sim["staleKeep"] = json!(1.0);
+        sim["fail"] = json!({});
+    });
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env));
+    fast_forward(&env, &oid, "survey-prior");
+    run_task(&env, &oid, &loop_for(&env, &agents), "survey-prior");
+    fast_forward(&env, &oid, "predict-lock");
+    let sits = council_with(Some("recommend tapeout"), "Try again with more budget.", &[]);
+    let tl = loop_with(&env, &agents, sits.clone());
+    run_task(&env, &oid, &tl, "predict-lock");
+    assert_eq!(sits.asked.lock().len(), 1, "the first sitting");
+
+    // the earlier result holds and its recommendation still stands: it is posted again, and nobody is asked
+    move_number(&env, &oid, "assemble-chip", 6);
+    assert_eq!(status(&env, &oid, "predict-lock"), Status::Ready);
+    take(&env, &oid, "predict-lock");
+    let job = job_for(&tl, &oid, "predict-lock");
+    let mut inp = ok(tl.read(&job, 1, None));
+    let mut tests = ok(tl.testfirst(&job, &mut inp));
+    let got = ok(tl.recheck(&job, &mut inp, &mut tests));
+    assert!(matches!(got, Some(Outcome::Post)));
+    assert_eq!(sits.asked.lock().len(), 1, "a recommendation that still holds is not asked again");
+
+    // a change of decision makes the council sit again; this council cannot decide, so the order is parked
+    env.eng.apply_decision(&oid, "predict-lock", &json!({"question": closing_question(&env, &oid),
+                                                         "choice": "change something first", "argument": "x"})).unwrap();
+    let parks = loop_with(&env, &agents, council_that(None, &[]));
+    move_number(&env, &oid, "assemble-chip", 7);
+    take(&env, &oid, "predict-lock");
+    let job = job_for(&parks, &oid, "predict-lock");
+    let mut inp = ok(parks.read(&job, 1, None));
+    let mut tests = ok(parks.testfirst(&job, &mut inp));
+    assert!(matches!(ok(parks.recheck(&job, &mut inp, &mut tests)), Some(Outcome::Stop)), "the council parked the order");
+    assert_eq!(order_status(&env, &oid), OrderStatus::Parked);
+
+    // only a closing task has this council: survey-prior's earlier result is posted without a sitting
+    claim_by_hand(&env, &oid, "survey-prior");
+    let job = job_for(&tl, &oid, "survey-prior");
+    let mut inp = ok(tl.read(&job, 1, None));
+    let mut tests = ok(tl.testfirst(&job, &mut inp));
+    assert!(matches!(ok(tl.recheck(&job, &mut inp, &mut tests)), Some(Outcome::Post)));
+    assert_eq!(sits.asked.lock().len(), 1, "only a closing task has this council");
 }

@@ -188,7 +188,7 @@ impl TaskLoop {
 
     /// Closes the approach's attempt as expired and holds the task (§5.5 E). Its cost is booked already.
     fn unavailable(&self, ap: &mut Approach, result: &AgentResult) -> Flow<()> {
-        let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable."), 300);
+        let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(super::UNAVAILABLE_REASON), 300);
         if let Some(id) = ap.attempt_id.take() {
             self.engine.store.finish_attempt(id, "expired", ap.cost, &reason)?;
         }

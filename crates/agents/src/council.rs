@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const NO_ANSWER: &str = "(no answer: error)";
-pub const NO_QUORUM: &str = "The council could not reach a quorum.";
+pub use factory_core::contracts::NO_QUORUM;
 const NO_SERVICE: &str = "The council's agent service is unavailable.";
 
 /// One question for the council.

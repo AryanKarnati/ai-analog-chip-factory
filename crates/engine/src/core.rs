@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-pub(crate) const NO_QUORUM: &str = "The council could not reach a quorum.";
+pub(crate) use factory_core::contracts::NO_QUORUM;
 /// A hold with no known retry time: first wait, then doubling.
 pub(crate) const HOLD_FIRST_S: f64 = 60.0;
 pub(crate) const HOLD_MAX_S: f64 = 900.0;

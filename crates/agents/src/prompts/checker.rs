@@ -229,6 +229,6 @@ pub fn redteam_prompt(p: &RedteamPrompt) -> String {
     parts.push("- findings: what you checked and what you found, one line each.".to_string());
     parts.push("- case: if it fails, the case that broke the claim, written so it can become a test.".to_string());
     parts.push(String::new());
-    parts.push("End with the JSON answer the schema describes.".to_string());
+    parts.push(ANSWER_LAST.to_string());
     parts.join("\n")
 }

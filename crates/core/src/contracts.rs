@@ -18,7 +18,11 @@ pub const PAGES: [&str; 6] = ["orders", "tests", "library", "requests", "journal
 pub const RUNGS: [&str; 5] = ["ref", "guess", "model", "spice", "layout"]; // R G M S L, lowest to highest
 pub const KINDS: [&str; 4] = ["make", "lab", "person", "outside"];
 pub const ORACLES: [&str; 5] = ["exact", "rule deck", "inside a band", "share that passes", "judgment"];
-pub const COUNCIL_CAP_OPTIONS: [&str; 4] = ["more budget", "another approach", "the fallback", "park the order"];
+/// The council's choice that stops the order for a person.
+pub const PARK_OPTION: &str = "park the order";
+/// The argument written when a council could not reach a quorum.
+pub const NO_QUORUM: &str = "The council could not reach a quorum.";
+pub const COUNCIL_CAP_OPTIONS: [&str; 4] = ["more budget", "another approach", "the fallback", PARK_OPTION];
 pub const FOUNDRY_LEASE: &str = "foundry"; // lease name while the files sit at the foundry
 
 /// An enum whose values are stored and shown as one word each.
