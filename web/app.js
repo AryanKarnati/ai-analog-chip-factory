@@ -1157,7 +1157,7 @@
       ST.council = await api('GET', base() + '/council');
       const list = ST.council.map(c => {
         const r = Object.assign({}, c, c.record || {});
-        const answers = (r.answers || []).map(a => `<tr><td class="mono">${esc(a.label)}</td><td class="mono">${esc(a.seat)}</td><td>${esc(a.choice)}</td><td>${esc(a.argument)}</td></tr>`).join('');
+        const answers = (r.answers || []).map(a => `<tr><td class="mono">${esc(a.label)}</td><td class="mono">${esc(a.seat)}</td><td>${esc(a.choice)}</td><td>${esc(a.why ? `No answer: ${a.why}` : a.argument)}</td></tr>`).join('');
         const rank = Object.keys(r.rankings || {}).map(label => `<li>The seat behind answer ${esc(label)} ranked: ${esc((r.rankings[label] || []).join(', ') || 'none')}</li>`).join('');
         const votes = (r.votes || []).map(v => `<li>Seat ${esc(v.seat)} voted for <b>${esc(v.choice)}</b></li>`).join('');
         return `<article class="d-card" aria-labelledby="c-${esc(c.id)}">

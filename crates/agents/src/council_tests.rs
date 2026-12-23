@@ -401,6 +401,12 @@ fn test_one_failed_seat_is_excluded_and_the_others_decide() {
         assert_eq!(failed[0]["seat"], 2);
         assert!(failed[0]["choice"].is_null());
         assert_eq!(failed[0]["argument"], NO_ANSWER);
+        let why = failed[0]["why"].as_str().expect("a reason");
+        match failure {
+            "raise" => assert_eq!(why, "The call broke off."),
+            "no-option" => assert_eq!(why, "It named none of the options."),
+            _ => assert!(!why.is_empty() && why != "The call broke off." && why != "It named none of the options.", "{why}"),
+        }
         let failed_label = failed[0]["label"].as_str().unwrap_or_default().to_string();
         // The failed seat does not rank, is not ranked, does not vote and cannot be the tripwire.
         let rankings = rec["rankings"].as_object().cloned().unwrap_or_default();
@@ -1036,6 +1042,7 @@ fn plain_answer(label: &str, choice: &str) -> Answer {
         second: String::new(),
         against: String::new(),
         failed: false,
+        why: None,
     }
 }
 

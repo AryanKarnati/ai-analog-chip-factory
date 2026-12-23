@@ -87,12 +87,18 @@ struct Answer {
     second: String,
     against: String,
     failed: bool,
+    /// of a failed answer: what went wrong, for the person who reads the record
+    why: Option<String>,
 }
 
 impl Answer {
     fn json(&self) -> Value {
-        json!({"label": self.label, "seat": self.seat, "family": self.family, "choice": self.choice,
-               "argument": self.argument, "second": self.second, "against": self.against, "failed": self.failed})
+        let mut out = json!({"label": self.label, "seat": self.seat, "family": self.family, "choice": self.choice,
+                             "argument": self.argument, "second": self.second, "against": self.against, "failed": self.failed});
+        if let Some(why) = &self.why {
+            out["why"] = json!(why);
+        }
+        out
     }
 }
 
@@ -326,6 +332,7 @@ impl Council {
             second: String::new(),
             against: String::new(),
             failed: true,
+            why: None,
         };
         if let Some(data) = usable_data(res.as_ref()) {
             if let Some(choice) = pick_option(&text_of(data.get("choice")), q.options) {
@@ -338,6 +345,11 @@ impl Council {
         }
         if answer.failed {
             answer.argument = NO_ANSWER.into();
+            answer.why = Some(match &res {
+                None => "The call broke off.".into(),
+                Some(r) if r.ok => "It named none of the options.".into(),
+                Some(r) => r.error.clone().filter(|e| !e.is_empty()).unwrap_or_else(|| "It gave no reason.".into()),
+            });
         }
         Ok((answer, cost, res))
     }
