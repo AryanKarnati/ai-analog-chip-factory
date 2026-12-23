@@ -16,6 +16,7 @@ mod people;
 mod post;
 mod requests;
 mod rulers;
+mod sha1;
 mod stash;
 mod view;
 
