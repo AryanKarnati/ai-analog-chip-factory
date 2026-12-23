@@ -37,7 +37,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const NO_ANSWER: &str = "(no answer: error)";
-pub const NO_QUORUM: &str = "The council could not reach a quorum.";
+pub use factory_core::contracts::NO_QUORUM;
 const NO_SERVICE: &str = "The council's agent service is unavailable.";
 
 /// One question for the council.
@@ -498,7 +498,7 @@ impl Decide for Council {
             return Err(Error::invalid("a council decision needs at least one option"));
         }
         let mut seats = q.seats.to_vec();
-        if seats.len() % 2 == 0 {
+        if seats.len().is_multiple_of(2) {
             seats.pop();
         }
         if seats.is_empty() {

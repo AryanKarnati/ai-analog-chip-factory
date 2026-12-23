@@ -263,7 +263,7 @@ impl ToolRegistry {
             return false;
         }
         if self.is_ruler(tool_name) {
-            return self.builders(tool_name).iter().any(|builder| *builder == task.id);
+            return self.builders(tool_name).contains(&task.id);
         }
         true
     }

@@ -915,7 +915,7 @@ fn test_realpath_is_the_question_the_link_check_asks() {
     let outputs = realpath(&tmp.path().join("o"));
     fs::create_dir_all(&outputs).unwrap();
     symlink(".", outputs.join("d")).unwrap();
-    assert_eq!(realpath(&outputs.join("d").join("..")), realpath(&outputs.parent().unwrap()));
+    assert_eq!(realpath(&outputs.join("d").join("..")), realpath(outputs.parent().unwrap()));
 }
 
 #[test]
@@ -941,8 +941,13 @@ fn in_a_scope(test: &str) -> Option<bool> {
         return None;
     }
     let exe = std::env::current_exe().ok()?;
+    let scope = ["--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes", "--"];
+    let probe = std::process::Command::new("systemd-run").args(scope).arg("true").status();
+    if !probe.is_ok_and(|status| status.success()) {
+        return None;
+    }
     let status = std::process::Command::new("systemd-run")
-        .args(["--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes", "--"]).arg(exe)
+        .args(scope).arg(exe)
         .args(["--exact", test, "--nocapture"])
         .env("TESTRUN_IN_SCOPE", "1").env("FACTORY_OWN_PLACE", "1")
         .status().ok()?;

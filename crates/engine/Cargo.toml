@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 factory-core.workspace = true
 serde.workspace = true
@@ -12,6 +15,8 @@ indexmap.workspace = true
 parking_lot.workspace = true
 regex.workspace = true
 chrono.workspace = true
+memchr = "2.8.4"
+aho-corasick = "1.1.5"
 
 [dev-dependencies]
 tempfile.workspace = true

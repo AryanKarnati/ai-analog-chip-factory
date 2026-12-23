@@ -107,10 +107,13 @@ impl Machine {
 
     pub fn new(root: impl Into<PathBuf>, home: impl Into<PathBuf>, env: BTreeMap<String, String>) -> Machine {
         let root = root.into();
+        // A person may keep these large folders on another disk and leave a link here. An agent's sandbox shows the folder
+        // where it really is and not the link, so the link is followed before anybody hears of the path.
+        let folder = |name: &str| realpath(&root.join(name));
         Machine {
-            lab: root.join(".lab"),
-            tools: root.join(".tools"),
-            models: root.join("models"),
+            lab: folder(".lab"),
+            tools: folder(".tools"),
+            models: folder("models"),
             home: home.into(),
             env,
             version_call: VERSION_CALL,
@@ -676,7 +679,7 @@ fn version_args(name: &str) -> &'static [&'static str] {
 }
 
 /// True for a Linux that runs inside Windows (WSL).
-fn under_wsl() -> bool {
+pub fn under_wsl() -> bool {
     static WSL: OnceLock<bool> = OnceLock::new();
     *WSL.get_or_init(|| fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_lowercase().contains("microsoft")))
 }

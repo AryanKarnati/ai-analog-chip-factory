@@ -154,9 +154,15 @@ fn lock_exclusive(file: &File) -> bool {
 /// The text for a folder whose factory is still running: its address and pid, from its note.
 fn busy_text(path: &Path) -> String {
     let note: Value = fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let address = note["address"].as_str().unwrap_or("?");
+    let shown = note["address"].as_str().unwrap_or("?");
     let pid = note["pid"].as_i64().map_or("?".to_string(), |p| p.to_string());
-    format!("The factory already works in this folder: {address} (process {pid}). Use its website, or stop it first.")
+    // The other factory is a website when its address starts with http. A `run` gives its command instead.
+    let way_out = if shown.starts_with("http") {
+        "Use its website, or stop it first."
+    } else {
+        "Stop it first, or wait until it has finished."
+    };
+    format!("The factory already works in this folder: {shown} (process {pid}). {way_out}")
 }
 
 /// How the factory that wrote the note ended. An empty or unreadable note is a factory that was cut off.
@@ -192,16 +198,12 @@ fn stop_left_over(path: &Path, folder: &str, inode: (u64, u64)) {
     if !old.is_object() || !left_over_is_ours(&old, folder, inode) {
         return;
     }
-    if let Some(jobs) = old["jobs"].as_str() {
-        if is_jobs_folder(jobs) {
-            let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
-            let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
-        }
+    if let Some(jobs) = old["jobs"].as_str().filter(|j| is_jobs_folder(j)) {
+        let _ = fs::write(Path::new(jobs).join("cgroup.kill"), "1");
+        let _ = groups::wait_empty(Path::new(jobs), std::time::Duration::from_secs(2));
     }
-    if let Some(mark) = old["mark"].as_str() {
-        if !mark.is_empty() && mark.chars().all(|c| c.is_ascii_alphanumeric()) {
-            watch::stop_marked(mark);
-        }
+    if let Some(mark) = old["mark"].as_str().filter(|m| !m.is_empty() && m.chars().all(|c| c.is_ascii_alphanumeric())) {
+        watch::stop_marked(mark);
     }
 }
 

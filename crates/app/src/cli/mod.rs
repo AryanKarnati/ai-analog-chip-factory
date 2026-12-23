@@ -67,19 +67,36 @@ pub enum Command {
 #[derive(Args, Debug, Clone, Default)]
 pub struct Runs {
     /// the runs folder (default: ./runs)
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", overrides_with = "runs", value_parser = runs_folder)]
     runs: Option<PathBuf>,
 }
 impl Runs {
+    /// The runs folder; an empty name means the default one.
     pub fn dir(&self) -> PathBuf {
-        self.runs.clone().unwrap_or_else(default_runs_dir)
+        self.runs.clone().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(default_runs_dir)
     }
+}
+
+/// A folder name as typed, an empty one included (it means the default folder).
+fn runs_folder(text: &str) -> std::result::Result<PathBuf, String> {
+    Ok(PathBuf::from(text))
+}
+
+/// A time limit in seconds. 0 means no limit; nan is no time at all.
+fn parse_timeout(text: &str) -> std::result::Result<f64, String> {
+    let seconds: f64 = text.parse().map_err(|_| format!("`{text}` is not a number of seconds, such as 200"))?;
+    if seconds.is_nan() {
+        return Err("--timeout needs a number of seconds, such as 200 (0 means no limit); nan is not a time".into());
+    }
+    Ok(seconds)
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct Serve {
+    /// the address to open (127.0.0.1 is this computer only; 0.0.0.0 is every address)
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
+    /// the port of the web address
     #[arg(long, default_value_t = 8765)]
     pub port: u16,
     /// another host name the dashboard may be reached by (with --host 0.0.0.0; repeatable)
@@ -97,10 +114,10 @@ pub struct Order {
     #[arg(long)]
     pub live: bool,
     /// the order's name
-    #[arg(long, value_name = "TEXT")]
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true, overrides_with = "name")]
     pub name: Option<String>,
     /// a folder with the model's files (default: models/<id> when it exists)
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", overrides_with = "model_path")]
     pub model_path: Option<String>,
     #[command(flatten)]
     pub runs: Runs,
@@ -113,7 +130,7 @@ pub struct Run {
     #[arg(long)]
     pub auto_sign: bool,
     /// give up after S seconds
-    #[arg(long, value_name = "S")]
+    #[arg(long, value_name = "S", allow_hyphen_values = true, overrides_with = "timeout", value_parser = parse_timeout)]
     pub timeout: Option<f64>,
     /// start a live order: its real agents cost money
     #[arg(long)]
@@ -129,10 +146,10 @@ pub struct Run {
 pub struct Sign {
     pub order: String,
     pub task: String,
-    /// who signs
-    #[arg(long = "as", value_name = "NAME")]
+    /// the name of the person who signs
+    #[arg(long = "as", value_name = "NAME", allow_hyphen_values = true, overrides_with = "name")]
     pub name: String,
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true, overrides_with = "note")]
     pub note: String,
     #[command(flatten)]
     pub runs: Runs,
@@ -143,14 +160,16 @@ pub struct Sign {
 #[command(group = clap::ArgGroup::new("sums").args(["checksums", "no_checksums"]))]
 pub struct Foundry {
     pub order: String,
+    /// the foundry accepted the files
     #[arg(long)]
     pub accept: bool,
+    /// the foundry rejected the files
     #[arg(long)]
     pub reject: bool,
-    #[arg(long, value_name = "TEXT", default_value = "")]
+    #[arg(long, value_name = "TEXT", default_value = "", allow_hyphen_values = true, overrides_with = "report")]
     pub report: String,
     /// a text file with the SHA-256 checksums the foundry shows, one per file
-    #[arg(long, value_name = "FILE")]
+    #[arg(long, value_name = "FILE", overrides_with = "checksums")]
     pub checksums: Option<PathBuf>,
     /// the foundry shows no checksums
     #[arg(long)]
@@ -178,7 +197,7 @@ pub struct Setup {
     #[arg(long)]
     pub lab: bool,
     /// fetch a Hugging Face model into models/
-    #[arg(long, value_name = "HF_ID")]
+    #[arg(long, value_name = "HF_ID", overrides_with = "model")]
     pub model: Option<String>,
 }
 

@@ -111,6 +111,20 @@ fn test_lab_python_prefers_factory_python_then_the_lab() {
     assert_eq!(pinned.lab_python(), "/opt/py");
 }
 
+/// An agent's sandbox shows a linked folder where it really is, so the link's own name leads nowhere in it.
+#[test]
+fn a_linked_lab_is_named_by_the_folder_it_leads_to() {
+    let (_guard, base) = tmp();
+    let root = mkdirs(&base.join("root"));
+    let lab = mkdirs(&base.join("other-disk/lab"));
+    script(&lab.join("bin"), "python", "exit 0");
+    symlink("../other-disk/lab", root.join(".lab")).unwrap();
+    let m = make(&root, &base, &[]);
+    assert_eq!(m.lab_dir(), lab);
+    assert_eq!(m.lab_python(), s(lab.join("bin/python")));
+    assert_eq!(m.models_dir(), root.join("models"), "a folder that is not there yet keeps its name");
+}
+
 #[test]
 fn test_lab_packages_reads_versions_without_importing_them() {
     let Some(python) = host_python() else { return };
@@ -301,10 +315,11 @@ fn test_facts_has_the_keys_the_prompts_use() {
 }
 
 fn live_settings() -> Settings {
-    let mut settings = Settings::default();
-    settings.maker = AgentConfig::new("claude-code", Some("opus"), "anthropic");
-    settings.checker = AgentConfig::new("claude-code", Some("sonnet"), "openai");
-    settings
+    Settings {
+        maker: AgentConfig::new("claude-code", Some("opus"), "anthropic"),
+        checker: AgentConfig::new("claude-code", Some("sonnet"), "openai"),
+        ..Settings::default()
+    }
 }
 
 #[test]

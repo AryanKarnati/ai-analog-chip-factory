@@ -10,7 +10,7 @@
 //! part was cut, only an object that starts a whole line of the kept part counts.
 
 use crate::backends::away::away_reason;
-use crate::backends::thread_vars;
+use crate::backends::{CANCELLED, thread_vars};
 use crate::machine::Machine;
 use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult, Settings};
 use factory_core::py;
@@ -36,7 +36,6 @@ const KEEP_OUTPUT: usize = 64 << 20;
 const KEEP_ERRORS: usize = 4 << 20;
 /// Kept text may grow this much past its limit before it is cut, so that cutting is not done for every read.
 const SLACK: usize = 4 << 20;
-const CANCELLED: &str = "cancelled: the lease was lost";
 const LONG_OUTPUT: &str = "the output was longer than 64 MB, and its end holds no JSON object";
 
 pub struct CommandBackend {
@@ -478,7 +477,7 @@ impl Reader {
         while !self.kept.is_char_boundary(at) {
             at += 1;
         }
-        self.line_start = self.kept[..at].chars().next_back() == Some('\n');
+        self.line_start = self.kept[..at].ends_with('\n');
         self.kept.drain(..at);
         self.cut = true;
     }

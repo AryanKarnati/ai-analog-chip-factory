@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-pub(crate) const NO_QUORUM: &str = "The council could not reach a quorum.";
+pub(crate) use factory_core::contracts::NO_QUORUM;
 /// A hold with no known retry time: first wait, then doubling.
 pub(crate) const HOLD_FIRST_S: f64 = 60.0;
 pub(crate) const HOLD_MAX_S: f64 = 900.0;
@@ -96,30 +96,21 @@ pub fn byte_forms(text: &str) -> IndexSet<Vec<u8>> {
     IndexSet::from([text.as_bytes().to_vec(), inner(py::dumps(&value)), inner(py::dumps_text(&value))])
 }
 
-/// True when the bytes hold one of the texts in any of its byte forms.
+/// True when the bytes hold one of the texts in any of its byte forms. One search for all of them at once.
 pub fn holds_sealed<'a>(data: &[u8], texts: impl IntoIterator<Item = &'a String>) -> bool {
-    texts.into_iter().flat_map(|t| byte_forms(t)).any(|form| contains(data, &form))
+    let forms: Vec<Vec<u8>> = texts.into_iter().flat_map(|t| byte_forms(t)).collect();
+    if forms.is_empty() {
+        return false;
+    }
+    if forms.iter().any(|form| form.is_empty()) {
+        return true;
+    }
+    aho_corasick::AhoCorasick::new(&forms).is_ok_and(|search| search.is_match(data))
 }
 
 /// Whether `part` occurs in `data` (Python's `part in data`).
 pub fn contains(data: &[u8], part: &[u8]) -> bool {
-    let Some(first) = part.first() else { return true };
-    if part.len() > data.len() {
-        return false;
-    }
-    let last_start = data.len() - part.len();
-    let mut at = 0;
-    while let Some(i) = data[at..=last_start].iter().position(|b| b == first) {
-        at += i;
-        if &data[at..at + part.len()] == part {
-            return true;
-        }
-        at += 1;
-        if at > last_start {
-            return false;
-        }
-    }
-    false
+    part.is_empty() || memchr::memmem::find(data, part).is_some()
 }
 
 /// A form as one level of keys: {"targets": {"tokens_per_s": 1}} becomes {"targets.tokens_per_s": 1}.

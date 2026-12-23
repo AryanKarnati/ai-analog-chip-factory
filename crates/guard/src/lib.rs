@@ -56,7 +56,7 @@ impl Limits {
         let per_job = if agent_memory_gb > 0.0 {
             gb_bytes(agent_memory_gb).min(total)
         } else {
-            (total / 2).max(GB).min(8 * GB).min(total)
+            (total / 2).clamp(GB, 8 * GB).min(total)
         };
         Limits { total, per_job: per_job.max(MIN_PER_JOB).min(total) }
     }

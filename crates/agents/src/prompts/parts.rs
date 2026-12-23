@@ -12,6 +12,8 @@ pub(super) const FORM_VALUE_MAX: usize = 200;
 pub(super) const VALUE_MAX: usize = 200; // long numbers and values in a rerun are shortened to this many characters
 pub(super) const COUNCIL_CONTEXT_MAX: usize = 8000;
 pub const SEAL_TOOL: &str = "seal-tests";
+/// The last line of every maker and checker prompt: the answer it must end with.
+pub(super) const ANSWER_LAST: &str = "End with the JSON answer the schema describes.";
 
 /// The cards speak of the blueprint's example order. On any other order its numbers stand for that order's own (§6.2).
 pub(super) const OTHER_ORDER: &str = "The blueprint's words below were written for its example order, Llama 3.1 8B at 20,000 \
@@ -98,7 +100,7 @@ pub(super) fn same_value(a: Option<&Value>, b: Option<&Value>) -> bool {
 
 pub(super) fn order_lines(order: &OrderRow) -> Vec<String> {
     let title = format!("Order {} — {}", order.id, order.name);
-    let mut lines = vec![title.trim_end_matches(|c: char| c == ' ' || c == '—').to_string()];
+    let mut lines = vec![title.trim_end_matches([' ', '—']).to_string()];
     if let Some(form) = order.form.as_object() {
         for (key, value) in form {
             if value.is_null() || value.as_str() == Some("") || value.as_array().is_some_and(|a| a.is_empty()) {
@@ -285,7 +287,7 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
     let ngspice = machine
         .get("programs")
         .and_then(|p| p.get("ngspice"))
-        .is_some_and(|v| truthy(v));
+        .is_some_and(truthy);
     if let (Some(ihp), true) = (ihp, ngspice) {
         // tried here with ngspice 42 (DESIGN §5.8)
         let ihp = str_of(ihp);
@@ -297,7 +299,7 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
              XM1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1."
         ));
     }
-    if machine.get("sandbox").is_some_and(|v| truthy(v)) {
+    if machine.get("sandbox").is_some_and(truthy) {
         lines.push(
             "Your shell has no network. It can write only in your folder. It can read your folder, the programs, the Python, \
              the process kits and the model named here. Your Read, Glob and Grep tools reach only your folder: use the shell \
@@ -411,7 +413,7 @@ pub(super) fn numbered(items: &[String]) -> Vec<String> {
 }
 
 pub(super) fn truthy_key(value: &Value, key: &str) -> bool {
-    value.get(key).is_some_and(|v| truthy(v))
+    value.get(key).is_some_and(truthy)
 }
 
 pub(super) fn arr(value: Option<&Value>) -> &[Value] {

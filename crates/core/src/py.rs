@@ -352,6 +352,18 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
+/// Text as Python reads it in text mode (universal newlines): `\r\n` and a lone `\r` both become `\n`. Bytes that are not
+/// UTF-8 become the replacement character, as Python's `errors="replace"` does.
+pub fn universal_newlines(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The pieces of one line of bytes, split the way Python's text-mode lines are: a line ends at `\n`, `\r\n` or `\r`. The
+/// piece is what `split(b'\n')` gave (without its newline); a trailing `\r` of it is part of the newline.
+pub fn line_pieces(piece: &[u8]) -> impl Iterator<Item = &[u8]> {
+    piece.strip_suffix(b"\r").unwrap_or(piece).split(|&b| b == b'\r')
+}
+
 /// `text[:n]`: at most n characters (never a part of one).
 pub fn head(text: &str, n: usize) -> &str {
     text.char_indices().nth(n).map_or(text, |(i, _)| &text[..i])
@@ -401,6 +413,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::excessive_precision)]       // the digits beyond a float's precision are the point
     fn of_two_shortest_texts_the_even_one_is_taken() {
         for (f, want) in [(111659285584252.125, "111659285584252.12"), (1184456753338030.25, "1184456753338030.2"),
                           (9007199254740993.0, "9007199254740992.0"), (2f64.powi(70), "1.1805916207174113e+21")] {

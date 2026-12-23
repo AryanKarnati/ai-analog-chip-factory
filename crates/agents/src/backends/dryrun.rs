@@ -4,6 +4,7 @@
 //! and the council step/seat, so the same inputs always give the same answer. It draws its numbers in the same order as
 //! the Python factory (factory/backends/dryrun.py), so the two give the same answers and the same files.
 
+use crate::backends::CANCELLED;
 use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult, COUNCIL_CAP_OPTIONS, Settings};
 use factory_core::py;
 use factory_core::pyrandom::Random;
@@ -21,7 +22,6 @@ const DEFAULT_OPTIONS: [&str; 2] = ["keep the leading option", "switch to the ru
 const LOWER_SHARE: f64 = 0.4; // a lower-rung estimate is drawn within this share of the earlier value
 const PROMPT_COUNT: usize = 20; // the sealed prompts a dry-run maker writes
 const CAP_WEIGHTS: [f64; 4] = [0.55, 0.25, 0.15, 0.05];
-const CANCELLED: &str = "cancelled: the lease was lost";
 
 const TOOL_TEMPLATE: &str = r##""""Dry-run tool (written by the dry run): prints one JSON object."""
 import json

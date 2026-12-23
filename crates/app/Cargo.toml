@@ -12,6 +12,9 @@ path = "src/lib.rs"
 name = "factory"
 path = "src/main.rs"
 
+[lints]
+workspace = true
+
 [dependencies]
 factory-core.workspace = true
 factory-guard.workspace = true

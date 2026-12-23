@@ -121,7 +121,8 @@ One thread looks every half second.
 ```json
 {"mode": "limits", "total_gb": 6.1, "per_agent_gb": 3.0, "used_gb": 1.2, "computer_gb": 7.6, "free_gb": 4.3,
  "running": [{"label": "trace-ops", "kind": "agent", "used_gb": 0.6, "peak_gb": 1.1, "since": 1797986852.3}],
- "waiting": ["survey-prior"], "stopped": 2, "last_stopped": {"label": "trace-ops", "at": 1797986852.3}}
+ "waiting": ["survey-prior"], "stopped": 2, "last_stopped": {"label": "trace-ops", "at": 1797986852.3},
+ "disk_free_gb": 14.0, "disk_low": false}
 ```
 
 `mode` is `limits` (control groups), `watching` (no control groups) or `off`. `stopped` counts programs stopped for memory
@@ -151,6 +152,14 @@ length, so a cut in between never leaves it empty.
   this happens only without the sandbox.
 - Without control groups, the watch looks every half second. A program that takes gigabytes within that time is stopped late,
   and a program that clears its environment and leaves its parent before the first look is not found.
+
+### 3.8 Disk space (`crates/app/src/disk.rs`)
+
+On 2026-12-23 every Linux program on the computer died in the same second, while drive C: was almost full. Under Windows, this
+Linux keeps its files in one large file on that drive, and Linux itself goes on reporting hundreds of free gigabytes. So the
+factory asks for the free space of the runs folder and, under WSL, of drive C: too. With less than 5 GB on either (or a tenth of a disk under 50 GB), live
+orders start no new task; the Memory card says so, and they go on by themselves when there is room. Agents at work are not
+stopped.
 
 ## 4. Other rules that keep memory and the plan's allowance low
 

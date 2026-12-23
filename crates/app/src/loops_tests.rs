@@ -399,6 +399,19 @@ fn guard_with_a_waiting_job() -> (Arc<Guard>, Option<factory_guard::Job>, Arc<Si
 }
 
 #[test]
+fn a_live_order_starts_no_task_while_the_disk_is_almost_full() {
+    let s = setup();
+    s.engine.update_settings(&settings_preset("live").unwrap()).unwrap();
+    let live = s.engine.place_order(&json!({"name": "Live order", "model": "tiny"})).unwrap();
+    s.engine.set_order_status(&live, OrderStatus::Running, "").unwrap();
+    let pool = LoopPool::new(s.engine.clone(), Guard::off(), PostingTaskLoop::new(&s.engine, 0), 1);
+    pool.disk.pretend(true);
+    assert!(pool.pick("loop-01").unwrap().is_none());
+    pool.disk.pretend(false);
+    assert_eq!(pool.pick("loop-01").unwrap().map(|(order, _)| order), Some(live));
+}
+
+#[test]
 fn test_a_live_order_waits_while_a_job_waits_for_memory() {
     let s = setup();
     let engine = &s.engine;

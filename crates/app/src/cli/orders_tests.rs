@@ -276,8 +276,8 @@ fn test_show_lists_done_tasks_and_one_task_with_its_files() {
 
     let said = shell(&["show", "order-1", "--runs", r]);
     assert_eq!(said.code, 0, "{}", said.err);
-    assert!(said.out.contains(&tid) && said.out.contains("<b>made</b>"));
-    let said = shell(&["show", "order-1", &tid, "--runs", r]);
+    assert!(said.out.contains(tid) && said.out.contains("<b>made</b>"));
+    let said = shell(&["show", "order-1", tid, "--runs", r]);
     assert_eq!(said.code, 0, "{}", said.err);
     let out: Vec<&str> = said.out.lines().collect();
     assert!(out[0].ends_with(&format!("({tid}): done")));

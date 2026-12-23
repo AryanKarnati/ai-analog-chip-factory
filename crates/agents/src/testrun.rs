@@ -352,7 +352,7 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
 /// What the test itself did wrong, whatever was made: it broke a rule of made.py, or its verdict cannot be read.
 fn fault_text(exit: Option<i64>, said: Option<&Value>, stderr: &str) -> Option<String> {
     if exit == Some(FAULT_EXIT) {
-        let marked = split_lines(stderr).into_iter().filter_map(|line| line.strip_prefix(FAULT_MARK)).last();
+        let marked = split_lines(stderr).into_iter().filter_map(|line| line.strip_prefix(FAULT_MARK)).next_back();
         return Some(marked.unwrap_or("It broke a rule of made.py.").to_string());
     }
     if exit == Some(0) && !matches!(said, Some(Value::Bool(_))) {
@@ -760,7 +760,7 @@ fn check_texts(job: &Job, bench: &Bench, python: &str, parts: &[Part], limit_s: 
         return Err(format!("it did not finish in {} s", py::fmt_g(limit_s)));
     }
     if got.exit != Some(0) {
-        let last = split_lines(&got.stderr).into_iter().map(py::strip).filter(|l| !l.is_empty()).last();
+        let last = split_lines(&got.stderr).into_iter().map(py::strip).rfind(|l| !l.is_empty());
         return Err(last.map_or_else(|| format!("it ended with exit code {}", exit_text(got.exit)), str::to_string));
     }
     serde_json::from_str(&got.stdout).map_err(|e| e.to_string())
@@ -824,7 +824,7 @@ fn selftest_within(bench: &Bench, path: &Path, timeout_s: f64) -> Option<String>
         }
         if got.exit != Some(0) {
             let text = format!("{}\n{}", got.stdout, got.stderr);
-            let last = split_lines(&text).into_iter().map(py::strip).filter(|l| !l.is_empty()).last()
+            let last = split_lines(&text).into_iter().map(py::strip).rfind(|l| !l.is_empty())
                 .map_or_else(|| "no output".to_string(), str::to_string);
             return Some(format!("{name} {flag} failed with exit code {}: {last}", exit_text(got.exit)));
         }

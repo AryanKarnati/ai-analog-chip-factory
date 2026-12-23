@@ -81,7 +81,7 @@ pub(crate) fn test_files(folder: &Path) -> Files {
         let (Ok(rel), Ok(bytes)) = (path.strip_prefix(folder), fs::read(&path)) else { continue };
         let name = rel.to_string_lossy().into_owned();
         if name != MADE {
-            out.insert(name, String::from_utf8_lossy(&bytes).into_owned());
+            out.insert(name, py::universal_newlines(&bytes));
         }
     }
     out
@@ -146,7 +146,7 @@ pub(crate) fn head_of(path: Option<&Path>) -> String {
     if read.is_none_or(|r| r.is_err()) {
         return String::new();
     }
-    py::head(&String::from_utf8_lossy(&bytes), TEXT_HEAD).to_string()
+    py::head(&py::universal_newlines(&bytes), TEXT_HEAD).to_string()
 }
 
 #[cfg(test)]

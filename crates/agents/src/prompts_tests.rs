@@ -1809,6 +1809,38 @@ fn test_agents_learn_how_ngspice_loads_the_ihp_kit_only_when_both_are_here() {
     assert!(!m.text().contains("pre_osdi"));
 }
 
+/// The very lines of the prompt, on the real program and kit when this computer has them.
+#[test]
+fn test_the_lines_agents_get_for_the_ihp_kit_simulate_a_transistor() {
+    let here = crate::machine::Machine::here();
+    let facts = here.facts();
+    let (kit, ngspice) = (facts["pdks"]["ihp-sg13g2"].as_str(), here.which("ngspice"));
+    let (Some(kit), Some(ngspice)) = (kit, ngspice) else {
+        eprintln!("skipped: ngspice or the IHP kit is not installed");
+        return;
+    };
+    let text = parts::machine_lines(&json!({"programs": {"ngspice": ngspice}, "pdks": {"ihp-sg13g2": kit}})).join("\n");
+    let part = |from: &str, to: &str| {
+        let start = text.find(from).unwrap_or_else(|| panic!("no {from} in {text}"));
+        let end = start + text[start..].find(to).unwrap_or_else(|| panic!("no {to} after {from} in {text}"));
+        text[start..end].to_string()
+    };
+    let load = part("pre_osdi", "`");
+    let lib = part(".lib '", ", and");
+    let fet = part("XM1 ", " m=1").replace("d g s b", "d g 0 0") + " m=1";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("t.cir"),
+        format!("* t\n{lib}\n{fet}\nVd d 0 1.2\nVg g 0 0.6\n.op\n.control\n{load}\nrun\nprint i(Vd)\nquit\n.endc\n.end\n"),
+    )
+    .unwrap();
+    let done = std::process::Command::new(&ngspice).args(["-b", "t.cir"]).current_dir(dir.path()).output().unwrap();
+    let out = String::from_utf8_lossy(&done.stdout).into_owned();
+    let current = out.split("i(vd) = ").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|n| n.parse::<f64>().ok());
+    let amps = -current.unwrap_or_else(|| panic!("{out}\n{}", String::from_utf8_lossy(&done.stderr)));
+    assert!((1e-6..1e-3).contains(&amps), "{amps} A through the transistor");
+}
+
 // ───────────────────────── the memory line and the approaches in turn (coordinator's changes) ─────────────────────────
 
 #[test]

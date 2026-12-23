@@ -14,7 +14,7 @@
 //! with unavailable set (DESIGN §5.5 E). The job's memory is kept inside its limit by the guard (DESIGN-RUST.md §3).
 
 use crate::backends::away::{TextScan, away_sentence};
-use crate::backends::thread_vars;
+use crate::backends::{CANCELLED, thread_vars};
 use crate::machine::Machine;
 use factory_core::contracts::{AgentBackend, AgentCall, AgentConfig, AgentResult, SANDBOX_MODES, Settings};
 use factory_core::py;
@@ -117,7 +117,7 @@ impl ClaudeCodeBackend {
         };
         let kind = if call.role == "council" { Kind::Seat } else { Kind::Agent };
         let Some(job) = self.guard.start(kind, &call.task_id, call.cancel.as_deref(), Some(&wait_note)) else {
-            return stopped("cancelled: the lease was lost".into(), 0.0, &transcript_text);
+            return stopped(CANCELLED.into(), 0.0, &transcript_text);
         };
         let started = Instant::now();
 
@@ -631,7 +631,7 @@ fn stopped(error: String, duration: f64, transcript: &str) -> AgentResult {
 /// The result of a call whose process is over: cancelled, timed out, stopped for memory, away, failed, or the answer.
 fn settle(call: &AgentCall, sup: &Supervised, kills: u64, limit: u64, duration: f64, transcript: &str) -> AgentResult {
     if sup.cancelled {
-        return stopped("cancelled: the lease was lost".into(), duration, transcript);
+        return stopped(CANCELLED.into(), duration, transcript);
     }
     if sup.timed_out {
         return stopped(format!("timed out after {} s", py::fmt_g(call.timeout_s)), duration, transcript);

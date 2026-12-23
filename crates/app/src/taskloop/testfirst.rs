@@ -197,7 +197,7 @@ impl TaskLoop {
         };
         self.book(job, &result)?;
         if result.unavailable {
-            let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("The agent service is unavailable."), 300);
+            let reason = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(super::UNAVAILABLE_REASON), 300);
             self.engine.store.finish_attempt(attempt, "expired", result.cost_usd, &reason)?;
             scrub_transcript(workdir, &[], &[canary])?;
             return Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }));
@@ -220,6 +220,7 @@ impl TaskLoop {
             if problems.is_empty() {
                 let bench = job.bench(&inp.sealed, CHECK_S);
                 problems = self.tester.check(&bench, &tests.parts(), &inp.folder);
+                job.run.beat(None, None)?;      // a stop during the check is seen before the attempt is closed
             }
             only_landed = false;
         }
@@ -289,6 +290,7 @@ impl TaskLoop {
                 continue;
             };
             let self_test = self.tester.selftest(&job.bench(&Files::new(), RULER_SELFTEST_S), &source).filter(|p| !p.is_empty());
+            job.run.beat(None, None)?;          // a stop during the self-test is seen before it counts as a failure
             if let Some(problem) = self_test {
                 problems.push(format!("The ruler {name} failed its self-test: {problem}"));
                 continue;
@@ -382,7 +384,7 @@ impl TaskLoop {
             }
         }
         let Ok(text) = fs::read_to_string(ap.folder.join(ANSWER_FILE)) else { return Ok(None) };
-        let Ok(answer) = serde_json::from_str::<Value>(&text) else { return Ok(None) };
+        let Ok(answer) = py::loads(&text) else { return Ok(None) };
         ap.answer = Some(answer);        // tested whole (§5.5 U); post leaves what it asked for out again
         ap.summary = "The earlier result still holds.".into();
         Ok(Some(ap))
