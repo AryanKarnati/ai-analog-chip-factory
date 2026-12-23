@@ -100,7 +100,7 @@ impl TaskLoop {
             approach: ap.index, approach_hint: inp.hint.as_deref(), decisions: &decisions, rerun: inp.rerun.as_ref(),
             in_turn: job.settings.approaches_in_turn,
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
-            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
+            minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget), in_turn: job.settings.approaches_in_turn,
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
             in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
         });
