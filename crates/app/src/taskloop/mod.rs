@@ -648,6 +648,10 @@ impl TaskLoop {
         {
             return Ok(Ready::Ended(outcome));
         }
+        // an input moved while the test was written: start again now, not after a make that would be thrown away (F18)
+        if self.engine.restart_requested(job.oid(), job.tid())? {
+            return Ok(Ready::Ended(self.start_over(job, &mut [])?));
+        }
         let approaches = self.make(job, inp, &tests)?;
         Ok(Ready::Made(tests, approaches))
     }

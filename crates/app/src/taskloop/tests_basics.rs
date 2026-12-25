@@ -266,6 +266,27 @@ fn test_restart_reruns_the_try_without_counting_it() {
 }
 
 #[test]
+fn test_an_input_that_moved_while_the_test_was_written_costs_no_make() {
+    let env = env();
+    let oid = new_order(&env);
+    let flipped = AtomicBool::new(false);
+    let eng = env.eng.clone();
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        if !flipped.swap(true, Ordering::SeqCst) {
+            let mut st = eng.store.get_state(&call.order_id, &call.task_id).unwrap();
+            st.restart = true;
+            eng.store.save_state(&st).unwrap();
+        }
+        None
+    }));
+    let tid = claim_and_run(&env, &oid, &loop_for(&env, &agents));
+
+    assert_eq!(agents.role_calls("maker").len(), 1, "the try starts over before anything is made");
+    let st = env.eng.state(&oid, &tid).unwrap();
+    assert_eq!((st.status, st.tries, st.restart), (Status::Done, 1, false));
+}
+
+#[test]
 fn test_lost_lease_during_a_run_stops_quietly() {
     let env = env();
     let oid = new_order(&env);

@@ -341,7 +341,8 @@ while True:
              Canary scan: any hidden canary of this order in the folder or transcript → outcome 'void', journal
              "P5 breach", that approach counts as failed.
              add_spend for every call.
-  if state.restart: engine clears restart (re-claim inputs); continue  (a rerun on the real numbers, not a failed try)
+  if state.restart: engine clears restart (re-claim inputs); continue  (a rerun on the real numbers, not a failed try;
+             looked at before MAKE and after it, so that an input that moved during TESTFIRST costs no make)
   TEST:      for each approach with ok=True: outcome = testrun.run_tests(open files + cases + hidden files, ...)
              if passed and 'judgment' in oracle: red team (checker backend, role 'redteam', VERDICT_SCHEMA) in
              redteam/<task>/<n>-<a>/; without a verdict it is asked once more
