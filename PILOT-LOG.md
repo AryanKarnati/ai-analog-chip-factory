@@ -9,9 +9,11 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 8 of 65 tasks
-  are done at 15:10 for $38.52: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`, `define-evals`,
-  `cost-schedule`, `physics-budget`. `noise-probe` and `set-targets` run.
+- 13:50: the factory was restarted with the repairs F9 to F14. F15 and F16 are committed in `.wt/main` and wait for the next
+  restart.
+- 15:42: 9 of 65 tasks are done for $42.42 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+  `set-envelope`, `define-evals`, `cost-schedule`, `physics-budget`, `set-targets`. `noise-probe` (its test) and `device-data`
+  (its make) run. No chip design exists yet: all of this is the specification.
 
 ## Plan
 
@@ -78,4 +80,6 @@ owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
 14:24 `define-evals` passed on try 2; `run-reference` ran again on its real benchmark and passed at 14:39.
 14:38 `cost-schedule` passed on try 2 (about 230,000 USD for a real run, if anyone ever ordered it). 15:07 `physics-budget` passed on
 try 1 ($4.73). Its two warnings matter for the choice of process and plan: with capacitors as weights the chip would need 71 times
-the capacitor area that IHP recommends, and the layers need about 10-bit cells, which brings the chip to about 227 mm2.
+the capacitor area that IHP recommends, and the layers need about 10-bit cells, which brings the chip to about 227 mm2. 15:31 `set-targets` passed on try 1 ($3.14): no target was
+relaxed. The hard one is 99% agreement with the original model: cells large enough for it need about 345 mm2, with little room left
+for noise.
