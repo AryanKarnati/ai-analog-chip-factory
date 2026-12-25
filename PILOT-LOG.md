@@ -11,7 +11,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
   task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
-- 17:59: the factory was restarted with all repairs up to F21. `set-targets` was sent back, because it still demanded 99%.
+- 18:25: the factory was restarted with all repairs up to F22. `set-targets` was sent back, because it still demanded 99%.
 - 18:00: 10 of 65 tasks are done on the 95%: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`,
   `define-evals`, `cost-schedule`, `physics-budget`, `device-data`, `fold-weights`. 18:18: `clear-rights` passed too, on its third try. `noise-probe`
   gets a corrected test (F22). No chip design exists yet.
