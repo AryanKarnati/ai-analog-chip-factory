@@ -8,13 +8,15 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 ## Now
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
-  task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 16:48: the factory was restarted with all repairs up to F18.
-- 16:58: the owner lowered the accuracy floor from 99% to 95%. By the blueprint's rule every finished task is tested again on the
-  changed order, so the count of finished tasks starts low again; most results should hold without new work.
-- 16:50: 11 of 65 tasks were done for about $55 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
-  `set-envelope`, `define-evals`, `cost-schedule`, `physics-budget`, `set-targets`, `device-data`, `fold-weights`.
-  `noise-probe` (will ask the council what to do about the 99%) and `clear-rights` run. No chip design exists yet.
+  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used).
+- 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
+- 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
+- 17:59: the factory was restarted with all repairs up to F21. `set-targets` was sent back, because it still demanded 99%.
+- 18:00: 10 of 65 tasks are done on the 95%: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`,
+  `define-evals`, `cost-schedule`, `physics-budget`, `device-data`, `fold-weights`. `noise-probe` (measures the council's choice on
+  many more simulated chips) and `clear-rights` (missed a patent on its first try) run. No chip design exists yet.
+- To watch: `physics-budget` and `cost-schedule` still count all weights as analog cells. When `noise-probe` has posted, see
+  whether they need to be sent back with the council's choice as the reason.
 
 ## Plan
 
