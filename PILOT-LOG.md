@@ -10,7 +10,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
 - 16:48: the factory was restarted with all repairs up to F18.
-- 16:50: 11 of 65 tasks are done for about $55 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+- 16:58: the owner lowered the accuracy floor from 99% to 95%. By the blueprint's rule every finished task is tested again on the
+  changed order, so the count of finished tasks starts low again; most results should hold without new work.
+- 16:50: 11 of 65 tasks were done for about $55 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `cost-schedule`, `physics-budget`, `set-targets`, `device-data`, `fold-weights`.
   `noise-probe` (will ask the council what to do about the 99%) and `clear-rights` run. No chip design exists yet.
 
@@ -73,7 +75,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 14:24 | `cost-schedule`, try 1: the reviewer found that the upper end of the chip's area was cut off at the margin, and that the area per weight rests on memory cells that this process does not have | Two real mistakes of the work | None needed in the factory. Try 2 repairs them |
 | 15:10 | F16: the checker of `noise-probe` took more than half an hour for its test | To see that the test can pass, it did the maker's whole work itself, in runs of up to 25 minutes, and slept while it waited | A checker is now told to try its test on a small stand-in and to start nothing that takes more than five minutes. Comes with the next restart |
 | 16:43 | F17: `noise-probe` cannot pass: its card wants the noise model to match a published chip's measured error, and its agent could not open any paper | Only tasks with a search tool got the web | Tasks whose card asks for something published, or for a defect density, get the web too (`needs_web`) |
-| 16:45 | `noise-probe` finds a **no-go for the order as written**: at 99% agreement the model bears weight noise of 0.005% of full scale, real cells give about 0.1% to 1%; it needs 11 input bits and 13 output bits | A property of the model, not a fault: it was trained without any noise, and the order forbids retraining | The council decides, as the blueprint says: lower the accuracy floor, make only the output layer analog, or park |
+| 16:45 | `noise-probe` finds a **no-go for the order as written**: at 99% agreement the model bears weight noise of 0.005% of full scale, real cells give about 0.1% to 1%; it needs 11 input bits and 13 output bits | A property of the model, not a fault: it was trained without any noise, and the order forbids retraining | Three options: lower the accuracy floor, make only the output layer analog, or park. **The owner chose the first in chat at 16:55.** The floor is 0.95 now (order form changed at 16:58, with the reason in its notes). Measured with all errors at once: 0.05% weight error, 11 bits in and out give 97.6%; 0.1% and 11 bits give 95.3%. So 95% is just within reach, with little to spare |
 | 16:46 | F18: `noise-probe` started all over after two hours and $3.56, with its result in hand | One of its inputs (`run-reference`) got a new version 46 seconds after it had begun. The factory noted that, but only looked at the note after the maker had finished | The note is now looked at before the make as well. The finished measurement is handed on to the next maker through `earlier/` |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
