@@ -163,6 +163,9 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
     lines.extend(
         [
             "- Every journal case below becomes an open regression test.",
+            // F22: a test failed for every note of the council, which had come into the journal after it was written
+            "- Never fail for an entry in inputs/ that your test does not know. New ones come in after you wrote it (the council's \
+             decisions and tripwires, findings, numbers of other tasks), and the maker may not change its inputs.",
             "- Every number name, file name, unit and format the hidden part reads must also appear in the open part, so the \
              maker can see the whole interface.",
             "- The test must fail on an empty result: no numbers and no outputs.",
