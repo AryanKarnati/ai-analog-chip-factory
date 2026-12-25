@@ -9,11 +9,10 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 13:50: the factory was restarted with the repairs F9 to F14. F15 and F16 are committed in `.wt/main` and wait for the next
-  restart.
-- 15:42: 9 of 65 tasks are done for $42.42 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
-  `set-envelope`, `define-evals`, `cost-schedule`, `physics-budget`, `set-targets`. `noise-probe` (its test) and `device-data`
-  (its make) run. No chip design exists yet: all of this is the specification.
+- 16:48: the factory was restarted with all repairs up to F18.
+- 16:50: 11 of 65 tasks are done for about $55 (order limit $100): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+  `set-envelope`, `define-evals`, `cost-schedule`, `physics-budget`, `set-targets`, `device-data`, `fold-weights`.
+  `noise-probe` (will ask the council what to do about the 99%) and `clear-rights` run. No chip design exists yet.
 
 ## Plan
 
