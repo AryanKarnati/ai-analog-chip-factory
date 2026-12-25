@@ -61,4 +61,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 |---|---|---|---|
 | 12:43 | `survey-prior`, try 1: the reviewer found three real mistakes (an energy figure from another read mode than the precision beside it; two shuttle rows that offer a memory cell the shuttle does not have) | The maker checked that each quote exists, not that it holds under the same conditions as the number beside it | None needed in the factory. All faults came at once, and the council said what to keep and what to repair. Try 2 repairs the file |
 | 12:43 | F10: the council was called after one try, with $4.31 of $10 left | My repair F1 asked for the money of a whole make ($4.39). A repair costs less | Half a make is enough now |
-| 12:41 | F11: no new tasks start since drive C: is below 3 GB | Windows fills it, most likely the update that is installing; the Linux disk file has not grown | Asked the owner to free space |
+| 12:41 | F11: no new tasks start since drive C: is below 3 GB | Windows filled it, most likely the update that was installing; the Linux disk file had not grown | Windows freed the space itself at 12:46 (1.6 GB, then 4.9 GB). It can come back with the next update |
+
+Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
+owner" (approved in chat).
