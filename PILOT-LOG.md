@@ -9,9 +9,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 13:12: 2 of 65 tasks are done (`survey-prior`, `sign-access`). `define-evals` and `run-reference` run. The repairs in `.wt/main` wait
-  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 1 GB disk limit (F11), listed folders (F12),
-  the kit's random spread (F13).
+- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 4 of 65 tasks
+  are done: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`. `define-evals` (try 2) and `set-envelope` run.
 
 ## Plan
 
@@ -70,3 +69,4 @@ tries, went to the council three times, and the order was parked. The agents' wo
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
+13:50 `trace-ops` passed on try 1 ($2.02).
