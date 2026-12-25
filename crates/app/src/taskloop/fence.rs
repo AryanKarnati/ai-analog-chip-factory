@@ -277,7 +277,7 @@ fn scanned_files(folder: &Path) -> io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(folder)? {
         let top = entry?.path();
-        if matches!(name_of(&top).as_str(), "inputs" | "tools" | "previous") {
+        if matches!(name_of(&top).as_str(), "inputs" | "tools" | "previous" | "earlier") {
             continue;
         }
         if top.is_dir() {

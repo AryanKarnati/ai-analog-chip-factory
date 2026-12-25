@@ -144,6 +144,8 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
     );
     lines.extend(
         [
+            "- Check everything before you print that line, and put everything that broke into case, not only the first thing: \
+             each failed try costs a whole new make.",
             "- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. Never quote a line \
              of the hidden files, a sealed item, or what a program printed or gave back: that can hold the hidden input in \
              other words.",
@@ -168,7 +170,9 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
             "- Never loosen a pass band unless a council decision above says so.",
             "- When an input number has a band and this task measures the same thing, the open part checks that the answer's \
              number names it in \"checks\".",
-            "- Tests should finish in a few minutes.",
+            "- Tests should finish in a few minutes. The maker runs the open part again and again while it works, so keep that \
+             part under two minutes on this computer: load a model once, and test on samples. Give a pass band that honest \
+             work can meet, and test what the card asks for, not how it is written down.",
         ]
         .map(String::from),
     );
@@ -225,9 +229,30 @@ pub fn redteam_prompt(p: &RedteamPrompt) -> String {
     if p.web {
         parts.push("With web search: open the sources the maker cites and check the quotes against them.".to_string());
     }
-    parts.push("- pass: true if the claim holds, false if you broke it.".to_string());
+    if !p.cases.is_empty() {
+        parts.push("Earlier tries broke on the cases below. Check first that they are repaired, then the rest:".to_string());
+        parts.extend(numbered(p.cases));
+    }
+    parts.push(
+        "Go through all of it before you answer, and report every fault in one go: a fault you keep for later costs a whole \
+         new try."
+            .to_string(),
+    );
+    parts.push(
+        "A fault breaks the claim when it changes a number, a choice or a statement that later work builds on by more than its \
+         rung allows. Wording, rounding within the stated precision, and what you would have done another way go into findings \
+         only."
+            .to_string(),
+    );
+    parts.push(
+        "- pass: true if the claim holds, false if you broke it, null if something kept you from checking it. Never false \
+         without a case."
+            .to_string(),
+    );
     parts.push("- findings: what you checked and what you found, one line each.".to_string());
-    parts.push("- case: if it fails, the case that broke the claim, written so it can become a test.".to_string());
+    parts.push(
+        "- case: if it fails, every case that broke the claim, numbered, each written so it can become a test.".to_string(),
+    );
     parts.push(String::new());
     parts.push(ANSWER_LAST.to_string());
     parts.join("\n")

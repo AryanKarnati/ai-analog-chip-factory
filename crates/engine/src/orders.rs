@@ -444,13 +444,15 @@ impl Engine {
     pub fn money_left(&self, order_id: &str, task_id: &str) -> Result<f64> {
         let _lock = self.store.lock();
         let st = self.store.get_state(order_id, task_id)?;
-        let mut left = st.cap_usd - st.spent_usd;
+        let left = st.cap_usd - st.spent_usd;
+        Ok(self.stage_rest(order_id, task_id)?.map_or(left, |rest| left.min(rest)))
+    }
+
+    /// What the task's stage may still spend, when the stage has a cap.
+    pub(crate) fn stage_rest(&self, order_id: &str, task_id: &str) -> Result<Option<f64>> {
         let stage = self.stage_of(order_id, task_id)?;
         let fig = self.stage_money(order_id)?.get(&stage).copied().ok_or_else(|| Error::not_found(&stage))?;
-        if let Some(cap) = fig.cap {
-            left = left.min(cap - fig.spent);
-        }
-        Ok(left)
+        Ok(fig.cap.map(|cap| cap - fig.spent))
     }
 
     /// The newest spend cap each stage was given by a task's post, from numbers named spend_cap_<stage>_usd.

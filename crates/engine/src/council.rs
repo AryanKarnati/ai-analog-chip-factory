@@ -10,6 +10,9 @@ use factory_core::{Error, Result, py};
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{Value, json};
 
+/// A whole try costs this many times its make: the test before it and the red team after it cost too.
+const CHECKED_MAKE: f64 = 1.5;
+
 /// `str(record.get(key) or "")`: a field as text, empty when it is missing or falsy.
 pub(crate) fn text_of(record: &Value, key: &str) -> String {
     match record.get(key) {
@@ -88,16 +91,48 @@ impl Engine {
             self.note_with(order_id, "fail", msg, Some(task_id), Some(loop_id), json!({"try": n}))?;
             st.tries = n + 1;
             st.last_outcome = Some("fail".into());
-            let graph = self.graph(order_id)?;
-            let stage = &task_of(&graph, task_id)?.stage;
-            let fig = self.stage_money(order_id)?.get(stage.as_str()).copied().unwrap_or_default();
-            let stage_used = fig.cap.is_some_and(|cap| fig.spent >= cap);
-            let council = st.tries > st.max_tries || st.spent_usd >= st.cap_usd || stage_used;
+            let council = self.used_up(order_id, &st)?;
             st.step = if council { Step::Council } else { Step::Journal };
             self.store.save_state(&st)?;
             self.mark(order_id);
             Ok(if council { "council" } else { "retry" }.to_string())
         })
+    }
+
+    /// What one make of this task has cost so far, on average: only makes that ended with something to judge. 0 before the
+    /// first one.
+    pub fn make_cost(&self, order_id: &str, task_id: &str) -> Result<f64> {
+        let costs: Vec<f64> = self.store.attempts(order_id, Some(task_id))?.iter()
+            .filter(|a| a.role == "maker" && (a.outcome == "pass" || a.outcome == "fail")).map(|a| a.cost_usd).collect();
+        Ok(if costs.is_empty() { 0.0 } else { costs.iter().sum::<f64>() / costs.len() as f64 })
+    }
+
+    /// Whether the council decides what comes next: the retries are used up, or the money that is left (the task's or its
+    /// stage's) would not pay for one more make such as the ones before. A try that starts with too little money dies in the
+    /// middle and counts as a failure of the work, which it is not (PILOT-LOG.md, F1).
+    pub fn used_up(&self, order_id: &str, st: &TaskState) -> Result<bool> {
+        if st.tries > st.max_tries {
+            return Ok(true);
+        }
+        let left = st.cap_usd - st.spent_usd;
+        let left = match self.stage_rest(order_id, &st.task_id)? {
+            Some(rest) => left.min(rest),
+            None => left,
+        };
+        Ok(left <= 0.0 || left < self.make_cost(order_id, &st.task_id)?)
+    }
+
+    /// The two tries that a decision promises need money too: raises the task's cap, and its stage's, when what is left would
+    /// not pay for them.
+    fn pay_for_two(&self, order_id: &str, st: &mut TaskState) -> Result<()> {
+        let need = 2.0 * CHECKED_MAKE * self.make_cost(order_id, &st.task_id)?;
+        if st.cap_usd - st.spent_usd < need {
+            st.cap_usd = st.spent_usd + need;
+        }
+        if self.stage_rest(order_id, &st.task_id)?.is_some_and(|rest| rest < need) {
+            self.raise_stage_cap(order_id, &st.task_id, st.cap_usd)?;
+        }
+        Ok(())
     }
 
     /// Put a posted task back to work with the reason. A run in progress starts over, so that it reads the reason.
@@ -161,14 +196,17 @@ impl Engine {
                         st.cap_usd *= 2.0;
                         st.max_tries += 2;
                         self.raise_stage_cap(order_id, task_id, st.cap_usd)?;
+                        self.pay_for_two(order_id, &mut st)?;
                     }
                     Some("the fallback") => {
                         st.max_tries += 2;
                         st.approach_hint = Some(self.fallback_hint(order_id, task_id, decision, &argument)?);
+                        self.pay_for_two(order_id, &mut st)?;
                     }
                     Some("another approach") => {
                         st.max_tries += 2;
                         st.approach_hint = Some(argument.clone());
+                        self.pay_for_two(order_id, &mut st)?;
                     }
                     _ => {}
                 }

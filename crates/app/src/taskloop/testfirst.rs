@@ -166,7 +166,7 @@ impl TaskLoop {
         }
         let mut sealed_names: Vec<String> = inp.sealed.keys().cloned().collect();
         sealed_names.sort();
-        let budget = self.budget(job)?;
+        let budget = self.check_budget(job)?;
         let prompt = prompts::checker_prompt(&CheckerPrompt {
             task: &job.task, order: &job.order, info: &inp.info, cases: &inp.cases, canary, tools_index: Some(&inp.tools_index),
             decisions: &inp.decisions, problems: problems_in, earlier: earlier.is_some(), rerun: inp.rerun.as_ref(),

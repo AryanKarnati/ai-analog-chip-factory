@@ -147,6 +147,7 @@ struct Maker {
     asked: Vec<String>,
     tasks: Vec<TaskDef>,
     in_turn: bool,
+    earlier: Option<String>,
 }
 
 impl Maker {
@@ -172,6 +173,7 @@ impl Maker {
             asked: Vec::new(),
             tasks: Vec::new(),
             in_turn: false,
+            earlier: None,
         }
     }
 
@@ -197,6 +199,7 @@ impl Maker {
             asked: &self.asked,
             tasks: &self.tasks,
             in_turn: self.in_turn,
+            earlier: self.earlier.as_deref(),
         };
         maker_prompt(&p)
     }
@@ -303,6 +306,7 @@ struct Redteam {
     machine: Option<Value>,
     web: bool,
     blueprint: Option<Value>,
+    cases: Vec<String>,
 }
 
 impl Redteam {
@@ -315,6 +319,7 @@ impl Redteam {
             machine: None,
             web: false,
             blueprint: None,
+            cases: Vec::new(),
         }
     }
 
@@ -327,6 +332,7 @@ impl Redteam {
             machine: self.machine.as_ref(),
             web: self.web,
             blueprint_raw: self.blueprint.as_ref(),
+            cases: &self.cases,
         };
         redteam_prompt(&p)
     }
@@ -746,20 +752,22 @@ fn first_difference(a: &str, b: &str) -> usize {
         .unwrap_or(a.len().min(b.len()))
 }
 
-/// Recorded from the Python factory, commit df2a85f: the text of each case, in the order of comparison_cases(). The
-/// recording holds the Python prompts with the two changes that the Rust code makes too: the memory line of the machine
-/// and the sentence of the approaches in turn.
+/// The recorded text of each case, in the order of comparison_cases(), so that no prompt changes by accident. After a
+/// change that is meant, record them again: FACTORY_RECORD=1 ./test.sh prompts, and read the difference.
 #[test]
-fn test_prompts_are_the_python_prompts_letter_for_letter() {
+fn test_the_prompts_are_the_recorded_ones_letter_for_letter() {
     let cases = comparison_cases();
     assert!(cases.len() >= 25, "the comparison has {} cases", cases.len());
-    let python: Vec<String> = serde_json::from_str(
-        &std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/prompts_from_python.json"))
-            .expect("the recording exists"),
-    )
-    .expect("the recording is a JSON list of texts");
-    assert_eq!(python.len(), cases.len());
-    for (i, ((_, rust), py)) in cases.iter().zip(&python).enumerate() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/prompts_recorded.json");
+    if std::env::var_os("FACTORY_RECORD").is_some() {
+        let texts: Vec<&String> = cases.iter().map(|(_, text)| text).collect();
+        std::fs::write(&file, serde_json::to_string_pretty(&texts).unwrap() + "\n").expect("the recording is written");
+    }
+    let recorded: Vec<String> =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("the recording exists"))
+            .expect("the recording is a JSON list of texts");
+    assert_eq!(recorded.len(), cases.len());
+    for (i, ((_, rust), py)) in cases.iter().zip(&recorded).enumerate() {
         if rust != py {
             let at = first_difference(rust, py);
             let snippet = |text: &str| {
@@ -768,7 +776,7 @@ fn test_prompts_are_the_python_prompts_letter_for_letter() {
                     .to_string()
             };
             panic!(
-                "case {i}: the Rust text differs from Python at byte {at}\nRust:   ...{}...\nPython: ...{}...",
+                "case {i}: the text differs from the recorded one at byte {at}\nNow:      ...{}...\nRecorded: ...{}...",
                 snippet(rust),
                 snippet(py)
             );
@@ -1116,6 +1124,27 @@ fn test_redteam_prompt_has_claim_and_verdict_fields() {
         assert!(text.contains(field));
     }
     assert!(text.contains("Try to break the claim"));
+}
+
+#[test]
+fn test_the_red_team_reports_every_fault_at_once_and_may_say_it_could_not_check() {
+    let mut r = Redteam::new();
+    assert!(!r.text().contains("Earlier tries broke"));
+    r.cases = s(&["the energy of chip A is misquoted"]);
+    let text = r.text();
+    assert!(text.contains("report every fault in one go"));
+    assert!(text.contains("null if something kept you from checking it"));
+    assert!(text.contains("Earlier tries broke on the cases below.") && text.contains("the energy of chip A is misquoted"));
+}
+
+#[test]
+fn test_the_maker_is_told_what_its_last_try_left_only_when_there_is_one() {
+    let mut m = Maker::new();
+    assert!(!m.text().contains("earlier/"));
+    m.earlier = Some("the gain was 3 dB too low".into());
+    let text = m.text();
+    assert!(text.contains("YOUR LAST TRY IS IN earlier/") && text.contains("the gain was 3 dB too low"));
+    assert!(text.contains("copy what is right into outputs/ and repair what broke"));
 }
 
 #[test]
@@ -1594,9 +1623,9 @@ fn test_council_context_gives_what_each_choice_does_before_the_report_only_when_
     for line in [
         "WHAT EACH CHOICE DOES",
         "- more budget: the task's spend cap doubles, and it gets two more tries.",
-        "- another approach: two more tries. The next maker starts afresh and reads your argument as its direction.",
-        "- the fallback: two more tries with the runner-up that an earlier decision kept or, when there is none, with the \
-         plainest \
+        "- another approach: two more tries, with the money for them. The next maker reads your argument as its direction.",
+        "- the fallback: two more tries, with the money for them, for the runner-up that an earlier decision kept or, when \
+         there is none, for the plainest \
          known way to do this task. The next maker reads your argument, so name what the fallback is.",
         "- park the order: everything stops until a person resumes it.",
     ] {

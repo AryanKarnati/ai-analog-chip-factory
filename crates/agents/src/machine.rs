@@ -140,17 +140,23 @@ impl Machine {
         self.root.join("assets/bin")
     }
 
-    /// PATH with the lab's and the unpacked tools' bin folders first (only the folders that exist), and without the folders of
-    /// Windows.
+    /// PATH with the bin folders of the lab, the unpacked tools and the kits' tools first (only the folders that exist), and
+    /// without the folders of Windows.
     pub fn search_path(&self) -> String {
-        let mut parts: Vec<String> = [self.lab.join("bin"), self.tools.join("bin")]
-            .iter()
-            .filter(|p| p.is_dir())
-            .map(|p| text(p))
-            .collect();
+        let mut own = vec![self.lab.join("bin"), self.tools.join("bin")];
+        own.extend(self.kit_tools());
+        let mut parts: Vec<String> = own.iter().filter(|p| p.is_dir()).map(|p| text(p)).collect();
         parts.push(self.path_var());
         parts.retain(|p| !p.is_empty());
         parts.join(":")
+    }
+
+    /// The bin folders of the chip tools that lie beside the process kits: ~/pdk/tools/<tool>/bin, sorted.
+    fn kit_tools(&self) -> Vec<PathBuf> {
+        let Ok(found) = fs::read_dir(self.home.join("pdk").join("tools")) else { return Vec::new() };
+        let mut bins: Vec<PathBuf> = found.flatten().map(|e| e.path().join("bin")).collect();
+        bins.sort();
+        bins
     }
 
     /// Where a program is, looking in search_path() first.

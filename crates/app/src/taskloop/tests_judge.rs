@@ -4,7 +4,7 @@
 
 use super::testkit::{
     Env, Hook, LOOP, Scripted, answer, answered, council, council_that, env_with, fast_forward, job_for, journal_of, loop_for,
-    loop_with, new_order, ok, outcomes, run_task, status, take,
+    loop_with, new_order, ok, outcomes, run_task, status, take, verdict, wrong,
 };
 use super::files;
 use super::{Approach, Inputs, RunTests, Runner, TaskLoop};
@@ -480,7 +480,36 @@ fn test_a_result_posted_new_is_put_to_the_closing_council_even_after_a_recommend
 // ───────────────────────── the red team's verdict needs a pass ─────────────────────────
 
 #[test]
-fn test_a_red_team_verdict_without_a_pass_fails_the_approach() {
+fn test_a_red_team_that_could_not_check_is_no_verdict() {
+    let env = env_with(|s| s.max_tries = 1, |_| {});
+    let oid = new_order(&env);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    // the first red team could not check the claim, the second one could: the work passes, and no case is made of the first
+    let hook: Hook = Box::new(move |call: &AgentCall| {
+        (call.role == "redteam").then(|| {
+            assert!(call.max_budget_usd.unwrap() >= 1.0, "a check is never cut short: {:?}", call.max_budget_usd);
+            match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => answered(json!({"pass": null, "findings": ["no money left"], "case": "No failing case found."})),
+                _ => verdict(true, ""),
+            }
+        })
+    });
+    let agents: Arc<dyn AgentBackend> = Arc::new(Routed { inner: Arc::new(Scripted::new(&env)), hook });
+    let tl = TaskLoop::new(env.eng.clone(), env.tools.clone(), &env.runs, Guard::off(), Machine::here(),
+                           Arc::new(move |_, _| Ok(agents.clone())))
+        .with_council(council("more budget"))
+        .with_tester(tester(|_| None));
+    let mut st = env.eng.state(&oid, JUDGED).unwrap();
+    st.spent_usd = st.cap_usd - 0.05;
+    env.store().save_state(&st).unwrap();
+    run_task(&env, &oid, &tl, JUDGED);
+    assert_eq!(status(&env, &oid, JUDGED), Status::Done);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn test_a_red_team_verdict_without_a_pass_never_passes_the_approach() {
     let env = env_with(|s| s.max_tries = 1, |_| {});
     let oid = new_order(&env);
     let scripted = Arc::new(Scripted::new(&env));
@@ -495,5 +524,62 @@ fn test_a_red_team_verdict_without_a_pass_fails_the_approach() {
         .with_tester(tester(|_| None));
     run_task(&env, &oid, &tl, JUDGED);
     assert_ne!(status(&env, &oid, JUDGED), Status::Done, "a verdict with no pass does not pass the claim");
-    assert!(outcomes(&env, &oid, JUDGED).iter().any(|(role, o)| role == "redteam" && o == "fail"));
+    assert!(outcomes(&env, &oid, JUDGED).iter().any(|(role, o)| role == "redteam" && o == "error"));
+}
+
+// ───────────────────────── a new try starts from what the last one left ─────────────────────────
+
+#[test]
+fn test_the_next_try_gets_what_the_last_one_left() {
+    let env = env_with(|s| s.max_tries = 3, |_| {});
+    let oid = new_order(&env);
+    let makes = Arc::new(AtomicUsize::new(0));
+    let seen = makes.clone();
+    let agents = Arc::new(Scripted::new(&env).maker(move |call: &AgentCall| {
+        let earlier = call.workdir.join("earlier");
+        let prompt = &call.prompt;
+        match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                assert!(!earlier.exists() && !prompt.contains("YOUR LAST TRY"), "the first try has nothing before it");
+                fs::create_dir_all(call.workdir.join("outputs")).unwrap();
+                fs::write(call.workdir.join("outputs").join("plan.txt"), "half right").unwrap();
+                Some(wrong())
+            }
+            1 => {
+                assert_eq!(fs::read_to_string(earlier.join("outputs").join("plan.txt")).unwrap(), "half right");
+                assert!(earlier.join("answer.json").is_file());
+                assert!(prompt.contains("YOUR LAST TRY IS IN earlier/"));
+                assert!(!call.workdir.join("outputs").join("plan.txt").exists(), "nothing is posted that the maker did not take");
+                Some(AgentResult { ok: false, error: Some("timed out after 3600 s".into()), ..AgentResult::default() })
+            }
+            // the second try left nothing in outputs/, so the third one gets the first one's work
+            _ => {
+                assert_eq!(fs::read_to_string(earlier.join("outputs").join("plan.txt")).unwrap(), "half right");
+                None
+            }
+        }
+    }));
+    run_task(&env, &oid, &loop_for(&env, &agents), TASK);
+    assert_eq!(makes.load(Ordering::SeqCst), 3);
+    assert_eq!(status(&env, &oid, TASK), Status::Done);
+}
+
+#[test]
+fn test_work_that_broke_a_rule_is_never_handed_on() {
+    let env = env_with(|s| s.max_tries = 3, |_| {});
+    let oid = new_order(&env);
+    let makes = Arc::new(AtomicUsize::new(0));
+    let (seen, store, order) = (makes.clone(), env.eng.store.clone(), oid.clone());
+    let agents = Arc::new(Scripted::new(&env).maker(move |call: &AgentCall| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+            fs::create_dir_all(call.workdir.join("outputs")).unwrap();
+            fs::write(call.workdir.join("outputs").join("x.txt"), store.canaries(&order).unwrap()[0].clone()).unwrap();
+            return Some(answered(answer(1)));
+        }
+        assert!(!call.workdir.join("earlier").exists());
+        None
+    }));
+    run_task(&env, &oid, &loop_for(&env, &agents), TASK);
+    assert!(outcomes(&env, &oid, TASK).iter().any(|(role, o)| role == "maker" && o == "void"));
+    assert!(makes.load(Ordering::SeqCst) >= 2);
 }

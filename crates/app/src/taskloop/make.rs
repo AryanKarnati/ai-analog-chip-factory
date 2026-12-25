@@ -13,6 +13,15 @@ use factory_core::{Error, py};
 use indexmap::IndexMap;
 use serde_json::{Map, Value, json};
 use std::fs;
+use std::path::PathBuf;
+
+/// A checker or a red team always gets at least this much.
+const CHECK_USD: f64 = 1.0;
+/// The folder with what the last try left, and in it the text of how that try ended.
+pub(crate) const EARLIER: &str = "earlier";
+const ENDED: &str = "ended.txt";
+/// The maker's answer as it was given, kept for the next try.
+const GIVEN: &str = "given.json";
 
 impl TaskLoop {
     /// Makes the approaches. Halt::TryFailed when the money is used up. One after another
@@ -70,7 +79,11 @@ impl TaskLoop {
 
     /// The approach folder: inputs/, tools/, the open tests, the cases, outputs/ and the previous run's files.
     pub(crate) fn prepare(&self, job: &Job, ap: &Approach, inp: &Inputs, tests: &Tests) -> Flow<()> {
+        let kept = self.keep_earlier(job, ap, inp)?;
         files::reset(&ap.folder)?;
+        if let Some(kept) = kept {
+            fs::rename(kept, ap.folder.join(EARLIER))?;
+        }
         for sub in ["inputs", "tools"] {
             testrun::copy_folder(&inp.folder.join(sub), &ap.folder.join(sub))?;
         }
@@ -94,6 +107,7 @@ impl TaskLoop {
         let mut stopped = self.stopped(job, inp)?;
         stopped.extend(job.memory_notes.lock().iter().cloned());
         let asked = self.engine.asked_for(job.oid(), job.tid())?;
+        let earlier = fs::read_to_string(ap.folder.join(EARLIER).join(ENDED)).ok();
         let tasks: Vec<TaskDef> = self.engine.task_defs(job.oid())?.values().cloned().collect();
         let prompt = prompts::maker_prompt(&MakerPrompt {
             task: &job.task, order: &job.order, info: &inp.info, tools_index: &inp.tools_index, cases: &inp.cases,
@@ -101,7 +115,7 @@ impl TaskLoop {
             open_description: &tests.description, machine: Some(&job.machine), web: job.web, approaches: job.approaches(),
             minutes: Some(job.settings.agent_timeout_s / 60.0), budget_usd: Some(budget),
             blueprint_raw: Some(&self.blueprint().raw), stopped: &stopped, asked: &asked, tasks: &tasks,
-            in_turn: job.settings.approaches_in_turn && job.approaches() > 1,
+            in_turn: job.settings.approaches_in_turn && job.approaches() > 1, earlier: earlier.as_deref(),
         });
         files::write(&ap.folder.join("TASK.md"), &prompt)?;
         let attempt = Attempt::new(job.oid(), job.tid(), inp.n, ap.index as i64, "maker", ap.folder.to_string_lossy());
@@ -144,7 +158,9 @@ impl TaskLoop {
             return Ok(());
         }
         let page = self.engine.home_page(job.oid(), job.tid())?;
-        ap.answer = Some(whole(data, job.task.rung.as_deref(), page.as_deref()));
+        let given = whole(data, job.task.rung.as_deref(), page.as_deref());
+        files::dump(&ap.folder.join(GIVEN), &given)?;
+        ap.answer = Some(given);
         if let Some(report) = self.rejected_again(job, inp, ap)? {
             ap.answer = None;                 // nothing of these files is posted or tested again (round 6)
             ap.fail(format!("{REJECTED_AGAIN}{report}"), Mark::Error);
@@ -166,6 +182,12 @@ impl TaskLoop {
     /// What one call may still spend: never less than a cent.
     pub(crate) fn budget(&self, job: &Job) -> Flow<f64> {
         Ok(self.remaining(job)?.max(0.01))
+    }
+
+    /// What a checker or a red team may spend: enough to finish, also when the task's money is nearly used up. A check that
+    /// is cut short throws away the make it checks (PILOT-LOG.md, F2).
+    pub(crate) fn check_budget(&self, job: &Job) -> Flow<f64> {
+        Ok(self.remaining(job)?.max(CHECK_USD))
     }
 
     /// Makes every approach given: one thread each when there are several (§5.5 D). Waits for all of them.
@@ -193,6 +215,41 @@ impl TaskLoop {
             self.engine.store.finish_attempt(id, "expired", ap.cost, &reason)?;
         }
         Err(Halt::Err(Error::Unavailable { reason, retry_at: result.retry_at, cost_usd: 0.0 }))
+    }
+
+    /// Puts what the last try of this approach left aside, for the next maker's earlier/ folder: its outputs, its answer and
+    /// how it ended. So the next maker repairs it, instead of making everything anew (PILOT-LOG.md, F3). Also a try that was
+    /// cut short, by a usage limit or its own time, hands on what it had. None when there is none since the last pass, or when
+    /// it broke a rule: such work is never handed on.
+    fn keep_earlier(&self, job: &Job, ap: &Approach, inp: &Inputs) -> Flow<Option<PathBuf>> {
+        let mut last = None;
+        for a in self.engine.store.attempts(job.oid(), Some(job.tid()))?.into_iter().rev() {
+            if a.role != "maker" || a.approach != ap.index as i64 {
+                continue;
+            }
+            let folder = PathBuf::from(&a.workdir);
+            if a.outcome == "pass" {
+                break;               // a posted result: a rerun finds it in previous/
+            }
+            if a.outcome != "void" && fs::read_dir(folder.join("outputs")).is_ok_and(|mut d| d.next().is_some()) {
+                last = Some((a, folder));
+                break;
+            }
+        }
+        let Some((attempt, folder)) = last else { return Ok(None) };
+        let kept = inp.folder.join(format!("{EARLIER}-{}", ap.index));
+        files::reset(&kept)?;
+        testrun::copy_folder(&folder.join("outputs"), &kept.join("outputs"))?;
+        if folder.join(GIVEN).is_file() {
+            files::copy(&folder.join(GIVEN), &kept.join("answer.json"))?;
+        }
+        let ended = match attempt.outcome.as_str() {
+            "fail" => attempt.summary.clone(),
+            "running" | "expired" => format!("it was cut short before it was finished. {}", attempt.summary),
+            _ => format!("it stopped. {}", attempt.summary),
+        };
+        files::write(&kept.join(ENDED), short(&ended, 700).trim())?;
+        Ok(Some(kept))
     }
 
     /// The previous run's files, read-only, in previous/ (§5.5 D): the rerun's artifacts, and the library blocks this

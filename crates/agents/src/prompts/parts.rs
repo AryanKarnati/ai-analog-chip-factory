@@ -389,8 +389,9 @@ pub(super) fn limit_lines(minutes: Option<f64>, budget_usd: Option<f64>) -> Vec<
         return Vec::new();
     }
     vec![format!(
-        "YOUR LIMITS: {}. An answer that is not finished when they run out is lost, so finish in time. Run long jobs in \
-         the background with a time limit of their own.",
+        "YOUR LIMITS: {}. An answer that is not finished when they run out is lost, so finish in time. Your time began when \
+         inputs/order.json was written: compare it with `date`. Run long jobs in the background with a time limit of their \
+         own.",
         limits.join(" and ")
     )]
 }

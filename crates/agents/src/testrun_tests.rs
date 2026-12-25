@@ -141,9 +141,19 @@ fn test_verify_hook_returning_nothing_lets_tests_run() {
 }
 
 #[test]
+fn test_every_file_that_breaks_gives_its_case() {
+    let broken = |case: &str| format!("import json, sys\nprint(json.dumps({{'pass': False, 'case': '{case}'}}))\nsys.exit(1)\n");
+    let tmp = tempfile::tempdir().unwrap();
+    let out = run(&bench(30.0), &[part!("open", [("test_a.py", &broken("the gain is low")), ("test_b.py", &broken("the noise is high"))]),
+                                  part!("hidden", [("test_hidden.py", &broken("it breaks when hot"))])],
+                  &approach(tmp.path(), &[]), &json!({}));
+    assert_eq!(out.case.as_deref(), Some("the gain is low\nAlso: the noise is high\nAlso: Hidden test: it breaks when hot"));
+}
+
+#[test]
 fn test_hidden_output_is_redacted_and_case_prefixed() {
     let secret = "SECRET-HIDDEN-SEED-4411";
-    let long_case = "x".repeat(400);
+    let long_case = "x".repeat(2000);
     let script = format!("import json, sys\nprint('{secret}')\n\
                           print(json.dumps({{'pass': False, 'case': '{long_case}'}}))\nsys.exit(1)\n");
     let tmp = tempfile::tempdir().unwrap();
@@ -153,7 +163,7 @@ fn test_hidden_output_is_redacted_and_case_prefixed() {
     assert!(!out.passed);
     let case = out.case.clone().unwrap_or_default();
     assert!(case.starts_with("Hidden test: "));
-    assert!(case.chars().count() <= 300);
+    assert!(case.chars().count() <= 900);
     let hidden = out.details.iter().find(|d| d["part"] == "hidden").unwrap();
     assert_eq!(hidden["tail"], json!("(hidden)"));
     assert_eq!(hidden["passed"], json!(false));

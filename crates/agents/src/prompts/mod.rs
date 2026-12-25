@@ -43,6 +43,8 @@ pub struct MakerPrompt<'a> {
     pub tasks: &'a [TaskDef],
     /// the approaches are made one after another; the next one is made only when this one does not pass
     pub in_turn: bool,
+    /// how the last try ended, when what it left is in earlier/
+    pub earlier: Option<&'a str>,
 }
 impl<'a> MakerPrompt<'a> {
     pub fn new(task: &'a TaskDef, order: &'a OrderRow, info: &'a InputsInfo, tools_index: &'a Value) -> MakerPrompt<'a> {
@@ -67,6 +69,7 @@ impl<'a> MakerPrompt<'a> {
             asked: &[],
             tasks: &[],
             in_turn: false,
+            earlier: None,
         }
     }
 }
@@ -123,6 +126,8 @@ pub struct RedteamPrompt<'a> {
     pub machine: Option<&'a Value>,
     pub web: bool,
     pub blueprint_raw: Option<&'a Value>,
+    /// what broke the earlier tries
+    pub cases: &'a [String],
 }
 
 /// What the CONTEXT part of a council question is built from.

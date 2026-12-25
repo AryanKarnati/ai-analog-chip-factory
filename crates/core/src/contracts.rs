@@ -664,9 +664,9 @@ pub static VERDICT_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
         "additionalProperties": false,
         "required": ["pass", "findings", "case"],
         "properties": {
-            "pass": {"type": "boolean"},
+            "pass": {"anyOf": [{"type": "null"}, {"type": "boolean"}]},
             "findings": {"type": "array", "items": text()},
-            "case": said("If it fails: the case that broke the claim, written so it can become a test.")
+            "case": said("If it fails: every case that broke the claim, numbered, each written so it can become a test.")
         }
     })
 });

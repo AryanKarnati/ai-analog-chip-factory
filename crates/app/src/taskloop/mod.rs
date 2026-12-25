@@ -587,7 +587,7 @@ impl TaskLoop {
     /// Runs tries until one posts, the order parks, or the run stops.
     fn tries(&self, job: &Job) -> Flow<()> {
         let st = self.engine.state(job.oid(), job.tid())?;
-        if st.last_outcome.as_deref() == Some("fail") && (st.tries > st.max_tries || st.spent_usd >= st.cap_usd) {
+        if st.last_outcome.as_deref() == Some("fail") && self.engine.used_up(job.oid(), &st)? {
             let last_case = self.cases(job)?.pop().unwrap_or_default();
             if !self.council_cap(job, &Failure::new(st.tries, last_case, FailKind::Case))? {
                 return Ok(());

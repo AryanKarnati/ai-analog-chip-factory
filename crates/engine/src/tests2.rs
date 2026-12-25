@@ -573,3 +573,33 @@ fn test_stash_leaves_no_tmp_files_and_concurrent_stashes_make_one_complete_file(
 
 // Not ported: test_fallback_registry_gets_the_engines_runs_dir. The Python engine builds its own ToolRegistry when it is
 // not handed one. In Rust the caller always hands the registry to Engine::new, so there is no fallback to test.
+
+/// A make of `task` that ended with something to judge and cost `usd`, booked on the task.
+fn made(eng: &Engine, oid: &str, task: &str, n: i64, usd: f64) {
+    let id = eng.store.start_attempt(&Attempt::new(oid, task, n, 0, "maker", format!("/w/{n}"))).unwrap();
+    eng.store.finish_attempt(id, "fail", usd, "it broke").unwrap();
+    eng.add_spend(oid, task, usd, true).unwrap();
+}
+
+#[test]
+fn a_try_that_the_rest_of_the_money_cannot_pay_for_goes_to_the_council() {
+    let eng = eng();
+    let oid = new_order(&eng);
+    let task = eng.claim(&oid, "loop-01").unwrap().unwrap();
+    let mut st = eng.state(&oid, &task).unwrap();
+    (st.cap_usd, st.max_tries) = (5.0, 10);
+    eng.store.save_state(&st).unwrap();
+    assert_eq!(eng.make_cost(&oid, &task).unwrap(), 0.0);
+    made(&eng, &oid, &task, 1, 2.0);
+    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "retry");       // 3.00 are left
+    made(&eng, &oid, &task, 2, 2.0);
+    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "council");     // 1.00 is left
+    // each choice that promises two more tries also gives the money for them
+    eng.apply_council(&oid, &task, &json!({"choice": "another approach", "argument": "do it another way"})).unwrap();
+    let st = eng.state(&oid, &task).unwrap();
+    assert!(near(st.cap_usd - st.spent_usd, 6.0), "two checked makes of 2.00 each: {}", st.cap_usd - st.spent_usd);
+    assert!(!eng.used_up(&oid, &st).unwrap());
+    // and money that is there already is left alone
+    eng.apply_council(&oid, &task, &json!({"choice": "the fallback", "argument": "the plain way"})).unwrap();
+    assert!(near(eng.state(&oid, &task).unwrap().cap_usd, st.cap_usd));
+}

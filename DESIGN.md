@@ -391,6 +391,8 @@ approach-<a>/
   cases/             cases.json: every case that broke an earlier try (each is also an open test)
   outputs/           the maker writes here
   previous/          only in a rerun: the files of the earlier post, library blocks included (read-only)
+  earlier/           only after a failed try or one that was cut short: its outputs/, its answer.json and ended.txt, how it
+                     ended (§5.9). Never of a try that broke a rule
   result.json        a draft of the answer, for trying the open test; the factory reads only the final answer
 ```
 
@@ -845,6 +847,21 @@ it. These rules close what was missing. The blueprint's words come first.
 - **Real folders of the kits.** The SKY130 kit is a link, and the sandbox shows only what it points to. Agents now get
   the real folder.
 - **Numbers in an order are numbers.** The form refuses anything else, in plain words.
+
+### 5.9 What the first Pilot run added (round 11, PILOT-LOG.md)
+
+- **A try needs money to finish.** `engine.make_cost` is what one make of the task has cost so far. When less than that is
+  left, `engine.used_up` sends the task to the council instead of starting a try that dies in the middle. A decision that
+  promises two more tries raises the cap to pay for them (1.5 times a make each, for its test and its review).
+- **A check is never cut short.** A checker and a red team get at least $1.00, also when the cap is nearly used up.
+- **No verdict is not a "no".** A red team that could not check the claim answers `pass: null`: it is asked once more, and
+  no case is made of it.
+- **A new try repairs the last one.** Its maker finds `earlier/`: the outputs, the answer and the end of the last try of the
+  same approach, also when a usage limit or the clock cut it short. The agent is new, so its context is still fresh. Work
+  that broke a rule (void) is never handed on.
+- **Every fault at once.** Each test file that breaks gives its case, a test collects all that broke, and a red team reports
+  every fault it finds, only faults that change a number, a choice or a statement by more than its rung allows.
+- **Tools beside the kits.** `~/pdk/tools/<tool>/bin` is on the search path (magic lives there).
 
 ## 6. Agents (agents/src/backends/, prompts/, council.rs)
 

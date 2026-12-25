@@ -6,7 +6,7 @@ use super::{
     TaskLoop, Tests, short,
 };
 use factory_agents::prompts::{self, RedteamPrompt};
-use factory_agents::testrun::copy_folder;
+use factory_agents::testrun::{ALSO, copy_folder};
 use factory_core::contracts::{
     AgentCall, AgentResult, Attempt, PARK_OPTION, RULER_OPTIONS, Step, TaskDef, TestOutcome, VERDICT_SCHEMA,
 };
@@ -309,22 +309,22 @@ impl TaskLoop {
     /// are stored, journaled and read by makers (§5.5 H, Y).
     pub(crate) fn case(&self, job: &Job, outcome: &TestOutcome) -> Flow<String> {
         let case = outcome.case.clone().filter(|c| !c.is_empty()).unwrap_or_else(|| "The test failed.".into());
-        let Some(first) = outcome.details.iter().find(|d| !py::truthy(&d["passed"])) else {
+        let broke = |d: &&Value| !py::truthy(&d["passed"]) && d["part"].as_str() == Some(HIDDEN_PART);
+        let Some(first) = outcome.details.iter().find(broke) else {
             return Ok(case);
         };
-        if first["part"].as_str() != Some(HIDDEN_PART) {
-            return Ok(case);
-        }
         let mut texts: Vec<String> = Vec::new();
         for entry in self.engine.sealed_items(job.oid())? {
             for item in entry["items"].as_array().into_iter().flatten() {
                 texts.extend(sealed_texts(item));
             }
         }
-        if holds_sealed(case.as_bytes(), &texts) {
-            return Ok(format!("Hidden test: {} failed.", py::str_of(&first["name"])));
-        }
-        Ok(case)
+        // several files can break at once: only the text that holds a sealed item is replaced
+        let safe = case.split(ALSO).map(|text| {
+            if holds_sealed(text.as_bytes(), &texts) { format!("Hidden test: {} failed.", py::str_of(&first["name"])) }
+            else { text.to_string() }
+        });
+        Ok(safe.collect::<Vec<_>>().join(ALSO))
     }
 
     /// A checker from the red team tries to break the claim. Its 'pass' false fails the approach. A call without a verdict (an
@@ -339,7 +339,7 @@ impl TaskLoop {
         }
         match verdict {
             None => ap.fail(NO_VERDICT, Mark::Error),
-            Some(verdict) if verdict["pass"] != true => ap.fail(verdict_case(&verdict), Mark::Fail),
+            Some(verdict) if verdict["pass"] == false => ap.fail(verdict_case(&verdict), Mark::Fail),
             Some(_) => {}
         }
         Ok(())
@@ -360,12 +360,12 @@ impl TaskLoop {
         files::dump(&workdir.join("result.json"), &answer)?;
         let prompt = prompts::redteam_prompt(&RedteamPrompt {
             task: &job.task, order: &job.order, answer: &answer, decisions: &inp.decisions, machine: Some(&job.machine),
-            web: job.web, blueprint_raw: Some(&self.blueprint().raw),
+            web: job.web, blueprint_raw: Some(&self.blueprint().raw), cases: &inp.cases,
         });
         let mut call = AgentCall::new("redteam", oid, tid, prompt, &workdir);
         call.schema = Some((*VERDICT_SCHEMA).clone());
         call.timeout_s = job.settings.agent_timeout_s;
-        call.max_budget_usd = Some(self.budget(job)?);
+        call.max_budget_usd = Some(self.check_budget(job)?);
         call.cancel = Some(job.run.cancel.clone());
         call.meta = json!({"try": inp.n, "approach": ap.index, "kind": job.task.kind, "rung": job.task.rung})
             .as_object().cloned().unwrap_or_default();
@@ -439,9 +439,10 @@ impl TaskLoop {
     }
 }
 
-/// The verdict of a red team call: its data when the call worked and gave an object.
+/// The verdict of a red team call: its data when the call worked and says true or false. A red team that could not check the
+/// claim says null: that is no verdict, and it must not count against the work (PILOT-LOG.md, F2).
 fn verdict_of(result: &AgentResult) -> Option<Value> {
-    result.data.clone().filter(|d| result.ok && d.is_object())
+    result.data.clone().filter(|d| result.ok && d["pass"].is_boolean())
 }
 
 /// The case of a red team that broke the claim: its own words, or the fixed sentence when it gave none.

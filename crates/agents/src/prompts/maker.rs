@@ -40,6 +40,19 @@ pub fn maker_prompt(p: &MakerPrompt) -> String {
         parts.push("WHAT STOPPED EARLIER TRIES (no test comes from these):".to_string());
         parts.extend(p.stopped.iter().map(|text| format!("- {text}")));
     }
+    if let Some(ended) = p.earlier {
+        parts.push(String::new());
+        parts.push("YOUR LAST TRY IS IN earlier/".to_string());
+        parts.push(format!(
+            "earlier/outputs/ is what it left, and earlier/answer.json is its answer, when it gave one. It ended like this: \
+             {ended}"
+        ));
+        parts.push(
+            "Start from it: copy what is right into outputs/ and repair what broke, instead of making everything anew. Look \
+             for the same kind of fault in the rest of it too. Leave behind what was wrong as a whole."
+                .to_string(),
+        );
+    }
     let steer = APPROACHES[p.approach % APPROACHES.len()];
     let others = match (p.approaches > 1, p.in_turn) {
         (false, _) => "",
@@ -113,6 +126,7 @@ pub(super) fn maker_rules(p: &MakerPrompt, bp: &Value) -> Vec<String> {
          your scripts from a folder that holds just these, without a network. So write paths such as inputs/order.json and \
          outputs/plan.py, and no links that lead out of outputs/.",
         "- Before you answer, write your draft answer to result.json and run `python tests/open/made.py`.",
+        "- Checkers will go through everything you claim. Claim what the task asks for and what you can back, and no more.",
         "- List every number you post with its rung. Report each number at the rung that was really reached, never higher.",
         "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\". When it falls outside \
          the band of that estimate, the task that made the estimate runs again.",

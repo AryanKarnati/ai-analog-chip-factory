@@ -48,7 +48,9 @@ pub struct Bench {
 }
 
 const TAIL_LINES: usize = 20;
-const HIDDEN_CASE_MAX: usize = 300;
+const HIDDEN_CASE_MAX: usize = 900;
+/// Between the cases of the test files that broke in one run: the next maker gets all of them, not only the first.
+pub const ALSO: &str = "\nAlso: ";
 const HIDDEN_LINE_MIN: usize = 12; // a line of a hidden file this long tells it apart from ordinary words
 const HIDDEN_PART: &str = "hidden";
 const CHECK_JOBS: usize = 4;
@@ -93,7 +95,7 @@ pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Va
 
     let mut metrics = Map::new();
     let mut details = Vec::new();
-    let mut case = None;
+    let mut cases: Vec<String> = Vec::new();
     let mut fault = None;
     let mut ran = 0;
     let mut all_passed = true;
@@ -120,8 +122,9 @@ pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Va
                         fault = Some(format!("{name}: {text}"));
                     }
                 }
-                if case.is_none() {
-                    case = Some(case_text(name, res, hidden, files, job.limit()));
+                let case = case_text(name, res, hidden, files, job.limit());
+                if !cases.contains(&case) {
+                    cases.push(case);
                 }
             }
             details.push(json!({
@@ -139,6 +142,7 @@ pub fn run_tests(bench: &Bench, parts: &[Part], approach_dir: &Path, answer: &Va
             ..TestOutcome::default()
         };
     }
+    let case = (!cases.is_empty()).then(|| cases.join(ALSO));
     TestOutcome { passed: all_passed, metrics, case, fault, details }
 }
 

@@ -9,8 +9,9 @@ use serde_json::Value;
 pub(super) const CHOICE_LINES: [&str; 5] = [
     "WHAT EACH CHOICE DOES",
     "- more budget: the task's spend cap doubles, and it gets two more tries.",
-    "- another approach: two more tries. The next maker starts afresh and reads your argument as its direction.",
-    "- the fallback: two more tries with the runner-up that an earlier decision kept or, when there is none, with the \
+    "- another approach: two more tries, with the money for them. The next maker reads your argument as its direction. It \
+     finds what the last try left in its folder, so say what to keep of it and what to do another way.",
+    "- the fallback: two more tries, with the money for them, for the runner-up that an earlier decision kept or, when there is none, for the \
      plainest known way to do this task. The next maker reads your argument, so name what the fallback is.",
     "- park the order: everything stops until a person resumes it.",
 ];

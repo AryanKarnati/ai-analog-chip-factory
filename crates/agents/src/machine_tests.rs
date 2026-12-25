@@ -88,6 +88,18 @@ fn the_folders_of_windows_are_not_searched() {
 }
 
 #[test]
+fn test_a_tool_beside_the_process_kits_is_found_and_shown_to_the_agents() {
+    let (_guard, base) = tmp();
+    let home = base.join("home");
+    let magic = script(&home.join("pdk/tools/magic/bin"), "magic", "echo 8.3.617");
+    let lib = mkdirs(&home.join("pdk/tools/magic/lib"));
+    let m = make(&base.join("root"), &home, &[("PATH", "/usr/bin:/bin")]);
+    assert_eq!(m.which("magic"), Some(s(&magic)));
+    let needs = m.test_needs(None);
+    assert!(needs.contains(&s(&lib)), "its libraries are shown too: {needs:?}");
+}
+
+#[test]
 fn test_search_path_puts_the_lab_and_tools_first_when_they_exist() {
     let (_dir, base) = tmp();
     let m = make(&base, &base, &[("PATH", "/usr/bin:/bin")]);
