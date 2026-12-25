@@ -36,11 +36,18 @@ const SECRET_HOME_PATHS: &[&str] = &[
     ".password-store", ".local/share/keyrings", ".bash_history", ".zsh_history", ".python_history",
     ".claude/projects", ".claude/history.jsonl", ".claude/.credentials.json", ".claude.json",
 ];
-pub const PROGRAMS: &[&str] = &["ngspice", "klayout", "magic", "netgen"];
-/// What makes each program print its version and stop. Seen on this computer: ngspice and KLayout. The other two are from
-/// their documentation; a program that answers in another way is left out.
-const VERSION_ARGS: &[(&str, &[&str])] =
-    &[("ngspice", &["-v"]), ("klayout", &["-v"]), ("magic", &["--version"]), ("netgen", &["-batch", "quit"])];
+pub const PROGRAMS: &[&str] = &["ngspice", "klayout", "magic", "netgen", "yosys", "openroad", "iverilog"];
+/// What makes each program print its version and stop. Seen on this computer: all but netgen, which is from its
+/// documentation; a program that answers in another way is left out.
+const VERSION_ARGS: &[(&str, &[&str])] = &[
+    ("ngspice", &["-v"]),
+    ("klayout", &["-v"]),
+    ("magic", &["--version"]),
+    ("netgen", &["-batch", "quit"]),
+    ("yosys", &["-V"]),
+    ("openroad", &["-version"]),
+    ("iverilog", &["-V"]),
+];
 /// The longest a version call may take (DESIGN 7.4).
 const VERSION_CALL: Duration = Duration::from_secs(10);
 const LAB_CALL: Duration = Duration::from_secs(30);
@@ -157,6 +164,21 @@ impl Machine {
         let mut bins: Vec<PathBuf> = found.flatten().map(|e| e.path().join("bin")).collect();
         bins.sort();
         bins
+    }
+
+    /// The whole folder ~/pdk/tools/<tool> of a program that lies in one. It holds that chip tool and nothing private, so
+    /// a test may see all of it: some tools keep their files in places that prefix_needs does not know.
+    fn kit_tool_of(&self, program: &str) -> Option<String> {
+        let tools = self.home.join("pdk").join("tools");
+        let tool = Path::new(program).strip_prefix(&tools).ok()?.components().next()?;
+        Some(text(&tools.join(tool)))
+    }
+
+    /// The kit's logic cells in a form that Icarus Verilog can run, kept beside the program (PILOT-LOG.md, F19).
+    fn icarus_cells(&self) -> Option<String> {
+        let program = self.which("iverilog")?;
+        let file = Path::new(&program).parent()?.parent()?.join("share").join("sg13g2_stdcell_iverilog.v");
+        file.is_file().then(|| text(&file))
     }
 
     /// Where a program is, looking in search_path() first.
@@ -352,6 +374,7 @@ impl Machine {
             "python": self.lab_python(),
             "packages": self.lab_packages(),
             "programs": programs,
+            "icarus_cells": self.icarus_cells(),
             "pdks": pdks,
             "cpus": std::thread::available_parallelism().ok().map(|n| n.get()),
             "memory_gb": memory_gb(),
@@ -464,6 +487,9 @@ impl Machine {
             "klayout": self.which("klayout"),
             "magic": self.which("magic"),
             "netgen": self.which("netgen"),
+            "yosys": self.which("yosys"),
+            "openroad": self.which("openroad"),
+            "iverilog": self.which("iverilog"),
             "claude": self.which(claude),
             "gemini": self.which("gemini"),
         });
@@ -528,6 +554,7 @@ impl Machine {
         for name in PROGRAMS.iter().copied().chain(["bwrap"]) {
             if let Some(program) = self.which(name) {
                 found.extend(prefix_needs(&program, name));
+                found.extend(self.kit_tool_of(&program));
             }
         }
         found.push(text(&self.tools));

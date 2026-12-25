@@ -332,6 +332,33 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
             ));
         }
     }
+    if let (Some(ihp), true) = (ihp, has("yosys") && has("openroad")) {
+        // tried here with yosys 0.33 and OpenROAD 26Q4 on an 8-bit multiply-and-add unit (PILOT-LOG.md, F19)
+        let cells = format!("{}/libs.ref/sg13g2_stdcell", str_of(ihp));
+        let lib = format!("{cells}/lib/sg13g2_stdcell_typ_1p20V_25C.lib");
+        lines.push(format!(
+            "Digital blocks with the kit's logic cells: yosys (synth -flatten -top x; dfflibmap -liberty LIB; abc -liberty LIB; \
+             setundef -zero; hilomap -hicell sg13g2_tiehi L_HI -locell sg13g2_tielo L_LO; clean; write_verilog -noattr \
+             -noexpr -nohex -nodec x_net.v; stat -liberty LIB), with LIB = {lib} (slow and fast corners lie beside it). Then \
+             openroad -exit -threads 3 x.tcl: read_lef {cells}/lef/sg13g2_tech.lef and sg13g2_stdcell.lef, read_liberty, \
+             read_verilog, link_design, create_clock, initialize_floorplan -site CoreSite, make_tracks, place_pins -hor_layers \
+             Metal3 -ver_layers Metal2, global_placement, repair_design, clock_tree_synthesis, repair_timing, \
+             detailed_placement, set_routing_layers -signal Metal2-Metal5, global_route, detailed_route -output_drc x.drc, \
+             report_worst_slack, write_def, write_verilog. An empty x.drc means no wiring errors. For the GDS let KLayout's \
+             Python read the DEF with the kit's technology sg13g2.lyt and its sg13g2.map, the two LEF files, and \
+             {cells}/gds/sg13g2_stdcell.gds as macro_layout_files with macro_resolution_mode 2. Then check it with \
+             run_drc.py. Ready memories (SRAM, 64 to 8192 words) are in {}/libs.ref/sg13g2_sram. A block of a few hundred \
+             cells takes under a minute; build a big one from repeated small blocks.",
+            str_of(ihp)
+        ));
+    }
+    if let Some(cells) = shown(machine.get("icarus_cells")) {
+        lines.push(format!(
+            "Logic simulation: iverilog -g2012 -o x.vvp tb.v x_net.v {cells}, then vvp x.vvp. Use that file for the kit's logic \
+             cells: with the kit's own Verilog models every register stays unknown (x) in Icarus. It has no delays, so take \
+             the timing from OpenROAD."
+        ));
+    }
     if machine.get("sandbox").is_some_and(truthy) {
         lines.push(
             "Your shell has no network. It can write only in your folder. It can read your folder, the programs, the Python, \

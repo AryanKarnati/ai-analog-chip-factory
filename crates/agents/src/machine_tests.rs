@@ -95,8 +95,11 @@ fn test_a_tool_beside_the_process_kits_is_found_and_shown_to_the_agents() {
     let lib = mkdirs(&home.join("pdk/tools/magic/lib"));
     let m = make(&base.join("root"), &home, &[("PATH", "/usr/bin:/bin")]);
     assert_eq!(m.which("magic"), Some(s(&magic)));
+    mkdirs(&home.join("pdk/tools/dl"));
     let needs = m.test_needs(None);
-    assert!(needs.contains(&s(&lib)), "its libraries are shown too: {needs:?}");
+    assert!(needs.iter().any(|n| lib.starts_with(n)), "its libraries are shown too: {needs:?}");
+    let own = home.join("pdk/tools/magic");
+    assert!(needs.iter().filter(|n| Path::new(n).starts_with(&home)).all(|n| Path::new(n).starts_with(&own)), "{needs:?}");
 }
 
 #[test]
@@ -320,7 +323,7 @@ fn test_facts_has_the_keys_the_prompts_use() {
     let m = make(&base, &base, &[("PATH", &s(mkdirs(&base.join("empty")))), ("FACTORY_PYTHON", "/no/such/python")]);
     let f = m.facts();
     let keys: BTreeSet<&str> = f.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["python", "packages", "programs", "pdks", "cpus", "memory_gb", "sandbox"].into_iter().collect());
+    assert_eq!(keys, ["python", "packages", "icarus_cells", "programs", "pdks", "cpus", "memory_gb", "sandbox"].into_iter().collect());
     let programs: BTreeSet<&str> = f["programs"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(programs, PROGRAMS.iter().copied().collect());
     assert_eq!(f["sandbox"], json!(false));
@@ -566,6 +569,13 @@ fn real_machine(home: &Path) -> Machine {
     Machine::new(factory_core::util::repo_root(), home, env)
 }
 
+/// The computer as the factory itself sees it: with the real home, where the chip tools and the process kits lie.
+fn this_computer() -> Machine {
+    let env: BTreeMap<String, String> = std::env::vars().collect();
+    let home = env.get("HOME").cloned().unwrap_or_default();
+    Machine::new(factory_core::util::repo_root(), home, env.into_iter().collect())
+}
+
 /// A real-sandbox test runs only where the sandbox starts: false (and a line that says so) when it does not.
 fn sandbox_here(m: &Machine) -> bool {
     if !m.sandbox_available() {
@@ -665,11 +675,13 @@ fn test_real_lab_python_imports_json_in_the_jail() {
 #[test]
 fn test_installed_programs_run_in_the_jail() {
     let (_dir, base) = tmp();
-    let m = real_machine(&base);
+    let m = this_computer();
     if !sandbox_here(&m) {
         return;
     }
-    for (program, flag) in [("ngspice", "--version"), ("klayout", "-v")] {
+    for (program, flag) in
+        [("ngspice", "--version"), ("klayout", "-v"), ("yosys", "-V"), ("openroad", "-version"), ("iverilog", "-V")]
+    {
         let Some(exe) = m.which(program) else {
             eprintln!("skipped: {program} is not on the search path");
             continue;
@@ -680,6 +692,39 @@ fn test_installed_programs_run_in_the_jail() {
         let out = Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(m.test_env()).output().unwrap();
         assert!(out.status.success(), "{program}: {}", String::from_utf8_lossy(&out.stderr));
     }
+}
+
+#[test]
+fn test_a_small_digital_block_is_built_and_simulated_in_the_jail() {
+    let (_dir, base) = tmp();
+    let m = this_computer();
+    let facts = m.facts();
+    let (Some(kit), Some(cells)) = (facts["pdks"]["ihp-sg13g2"].as_str(), facts["icarus_cells"].as_str()) else {
+        eprintln!("skipped: the kit or Icarus Verilog is not on this computer");
+        return;
+    };
+    let lib = format!("{kit}/libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_typ_1p20V_25C.lib");
+    if !sandbox_here(&m) || m.which("yosys").is_none() || !Path::new(&lib).exists() {
+        return;
+    }
+    let root = mkdirs(&base.join("run"));
+    let count = "module x(input clk, input rst_n, output reg [3:0] q);\n\
+                 always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else q <= q + 3;\nendmodule\n";
+    let bench = "module tb; reg clk = 0, rst_n = 0; wire [3:0] q; x d(.clk(clk), .rst_n(rst_n), .q(q));\n\
+                 initial begin #2 rst_n = 1; repeat (7) begin #5 clk = 1; #5 clk = 0; end\n\
+                 $display(\"q=%0d\", q); $finish; end endmodule\n";
+    let steps = format!(
+        "read_verilog x.v; synth -flatten -top x; dfflibmap -liberty {lib}; abc -liberty {lib}; \
+         write_verilog -noattr -noexpr x_net.v"
+    );
+    fs::write(root.join("x.v"), count).unwrap();
+    fs::write(root.join("tb.v"), bench).unwrap();
+    let run = format!("yosys -q -p '{steps}' && iverilog -g2012 -o x.vvp tb.v x_net.v {cells} && vvp x.vvp");
+    let mut argv = m.jail(&root, &[], &IndexMap::new(), &m.test_needs(None));
+    argv.extend(["sh".into(), "-c".into(), run]);
+    let out = Command::new(&argv[0]).args(&argv[1..]).env_clear().envs(m.test_env()).current_dir(&root).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("q=5"), "7 x 3 = 21 is 5 in four bits: {said} {}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -829,7 +874,7 @@ fn test_health_shape() {
     let m = make(&base, &base, &[("PATH", &host_path())]);
     let h = m.health();
     let programs: BTreeSet<&str> = h["programs"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(programs, ["ngspice", "klayout", "magic", "netgen", "claude", "gemini"].into_iter().collect());
+    assert_eq!(programs, ["ngspice", "klayout", "magic", "netgen", "yosys", "openroad", "iverilog", "claude", "gemini"].into_iter().collect());
     let pdks: BTreeSet<&str> = h["pdks"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(pdks, ["sky130A", "ihp-sg13g2", "PDK_ROOT"].into_iter().collect());
     if m.which("ngspice").is_some() {

@@ -865,7 +865,8 @@ it. These rules close what was missing. The blueprint's words come first.
   every fault it finds, only faults that change a number, a choice or a statement by more than its rung allows.
 - **The web for published figures.** Besides the tasks with `search-papers` or `cost-model`, a task gets the web when its card
   asks for something published or for a defect density (`TaskDef::needs_web`): `noise-probe` has to match a published chip.
-- **Tools beside the kits.** `~/pdk/tools/<tool>/bin` is on the search path (magic lives there).
+- **Tools beside the kits.** `~/pdk/tools/<tool>/bin` is on the search path (magic, OpenROAD, and yosys with Icarus Verilog
+  live there). A test sees the whole folder `~/pdk/tools/<tool>` of a program it may use, and no other folder of the home.
 
 ## 6. Agents (agents/src/backends/, prompts/, council.rs)
 
@@ -935,7 +936,7 @@ stored with `store.add_council`, returned with `"choice"`, `"argument"` (the win
   ({tool name: sha256}), which `materialize` **returns** and the task loop keeps in memory. Never trust the folder's own
   tools.json (a maker can edit it). Mismatches, missing files and a malformed tools.json are all listed, never raised.
 - `health()` is on `Machine` (§7.4): which external programs and process kits exist: `ngspice`, `klayout`, `magic`, `netgen`,
-  `claude`, `gemini`, and PDKs (`$PDK_ROOT`, `~/.volare/sky130A`, `~/pdk/IHP-Open-PDK/ihp-sg13g2`).
+  `yosys`, `openroad`, `iverilog`, `claude`, `gemini`, and PDKs (`$PDK_ROOT`, `~/.volare/sky130A`, `~/pdk/IHP-Open-PDK/ihp-sg13g2`).
 
 ### 7.2 Who may change a tool
 
@@ -980,7 +981,8 @@ sandbox_available() -> bool              bwrap and socat are found by which() an
 facts() -> Value                         {"python","packages","programs","pdks","cpus","memory_gb","sandbox"} for the prompts
 versions() -> Value                      the installed programs' versions and the kits' real paths and commits (§5.6)
 preflight(settings, form) -> Vec<Value>  [{"id","ok","name","why","fix"}]: is this machine ready for this order?
-health() -> Value                        which programs and process kits exist: ngspice, klayout, magic, netgen, claude, gemini, PDKs
+health() -> Value                        which programs and process kits exist: ngspice, klayout, magic, netgen, yosys, openroad,
+                                         iverilog, claude, gemini, PDKs
 test_needs(form) -> Vec<String>          the folders outside the system's own that a test and an agent's shell may read:
                                          lab Python, programs, process kits, the order's model (§5.5 K, R)
 jail(root, hide, shown, needs) -> Vec<String>  the bubblewrap prefix that runs one test: it sees the system, needs
