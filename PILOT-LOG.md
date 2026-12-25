@@ -10,7 +10,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
 - 13:12: 2 of 65 tasks are done (`survey-prior`, `sign-access`). `define-evals` and `run-reference` run. The repairs in `.wt/main` wait
-  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 1 GB disk limit (F11), listed folders (F12).
+  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 1 GB disk limit (F11), listed folders (F12),
+  the kit's random spread (F13).
 
 ## Plan
 
@@ -64,6 +65,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 12:43 | F10: the council was called after one try, with $4.31 of $10 left | My repair F1 asked for the money of a whole make ($4.39). A repair costs less | Half a make is enough now |
 | 12:41 | F11: no new tasks started while drive C: was below 3 GB | Not mainly the update, as first thought. Windows keeps a restore point and copies every block that Linux changes into it: a test at 13:10 wrote 200 MB in Linux, and C: lost 225 MB. At 12:44 Windows threw its oldest restore point away by itself (1.6 GB free, then 4.9 GB) | The limit is 1 GB now: Windows cleaned up at 1.6 GB, so with a higher limit the factory would stop for good just before that. Fewer builds of the factory while an order runs. The owner can lower the room for restore points (System Protection in Windows) |
 | 13:21 | F12: `run-reference` passed, but its folder `outputs/traces` (41 files with the model's exact inner values) was "missing" and not handed on | The factory only took single files; the maker listed the folder | A listed folder now stands for the files in it, up to 500. The 41 files of this run are added to its page by hand at the restart |
+| 13:36 | F13, found before it did harm: the design kit's "mismatch" setting gives every transistor exactly the same values | Each device of the kit has a switch, `mm_ok`, that is off unless one writes `mm_ok=1`. Nothing warns. An analog chip judged that way would look perfect | Every agent that has the simulator now gets the recipe (section, `mm_ok=1`, seed, reset) and is told to check that two equal devices differ. A test runs it on the real simulator |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).

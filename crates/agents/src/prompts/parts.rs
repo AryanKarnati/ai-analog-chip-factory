@@ -296,8 +296,18 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
              block, with a line such as `pre_osdi {ihp}/libs.tech/ngspice/osdi/psp103.osdi`. Never write `osdi` there: \
              ngspice turns that path into small letters and does not find the file. Then \
              .lib '{ihp}/libs.tech/ngspice/models/cornerMOSlv.lib' mos_tt, and a transistor is a subcircuit: \
-             XM1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1."
+             XM1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1. Corners: mos_ss, mos_ff, mos_sf, mos_fs. Resistors \
+             (cornerRES.lib res_typ, for example XR1 a b 0 rppd w=0.5u l=5u m=1) need `pre_osdi \
+             {ihp}/libs.tech/ngspice/osdi/r3_cmc.osdi`, capacitors cornerCAP.lib cap_typ (XC1 a b cap_cmim w=5u l=5u m=1)."
         ));
+        // tried on 2026-12-25 (PILOT-LOG.md, F13)
+        lines.push(
+            "Random differences between devices of that kit (mismatch): take the section mos_tt_mismatch, res_typ_mismatch or \
+             cap_typ_mismatch, AND write mm_ok=1 on every device. Without mm_ok=1 all devices come out the same and nothing \
+             warns you. In .control write setseed 7, then reset, then the analysis; every further reset draws all devices \
+             anew. Before you trust a spread, see that two equal devices differ."
+                .to_string(),
+        );
     }
     let has = |name: &str| machine.get("programs").and_then(|p| p.get(name)).is_some_and(truthy);
     if let (Some(ihp), true) = (ihp, has("klayout")) {

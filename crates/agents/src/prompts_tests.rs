@@ -1868,6 +1868,28 @@ fn test_the_lines_agents_get_for_the_ihp_kit_simulate_a_transistor() {
     let current = out.split("i(vd) = ").nth(1).and_then(|rest| rest.split_whitespace().next()).and_then(|n| n.parse::<f64>().ok());
     let amps = -current.unwrap_or_else(|| panic!("{out}\n{}", String::from_utf8_lossy(&done.stderr)));
     assert!((1e-6..1e-3).contains(&amps), "{amps} A through the transistor");
+
+    // the recipe for mismatch: equal devices differ, and the same seed gives the same draw
+    assert!(text.contains("mos_tt_mismatch") && text.contains("mm_ok=1") && text.contains("setseed 7, then reset"));
+    let draw = |device: &str| {
+        let lib = lib.replace("mos_tt", "mos_tt_mismatch");
+        let twin = device.replace("XM1 d ", "XM2 e ");
+        std::fs::write(
+            dir.path().join("mm.cir"),
+            format!("* mm\n{lib}\n{device}\n{twin}\nVd d 0 1.2\nVe e 0 1.2\nVg g 0 0.6\n.control\n{load}\nsetseed 7\nreset\nop\n\
+                     print i(Vd)\nprint i(Ve)\nquit\n.endc\n.end\n"),
+        )
+        .unwrap();
+        let done = std::process::Command::new(&ngspice).args(["-b", "mm.cir"]).current_dir(dir.path()).output().unwrap();
+        let out = String::from_utf8_lossy(&done.stdout).into_owned();
+        let amps = |name: &str| out.split(name).nth(1).and_then(|rest| rest.split_whitespace().next()).map(str::to_string);
+        (amps("i(vd) = ").unwrap_or_else(|| panic!("{out}")), amps("i(ve) = ").unwrap_or_else(|| panic!("{out}")))
+    };
+    let (one, other) = draw(&format!("{fet} mm_ok=1"));
+    assert_ne!(one, other, "two equal devices with mm_ok=1");
+    assert_eq!(draw(&format!("{fet} mm_ok=1")), (one, other), "the same seed");
+    let (one, other) = draw(&fet);
+    assert_eq!(one, other, "without mm_ok=1 the kit gives no spread; if it does now, shorten the prompt");
 }
 
 // ───────────────────────── the memory line and the approaches in turn (coordinator's changes) ─────────────────────────
