@@ -1396,6 +1396,13 @@ fn test_a_reopened_task_is_told_who_asked_and_what_for() {
         "it has to be made differently"
     );
 
+    let owner = json!({"by": "person", "question": "The order changed: floor 0.99 → 0.95.", "choice": "Set again what follows from it.",
+                       "argument": "", "ruler": null});
+    let mut sent = Maker::new();
+    sent.rerun = Some(json!({"moved": [], "previous": {}, "reopened": [owner]}));
+    let line = "SENT BACK BY THE OWNER OF THE ORDER: The order changed: floor 0.99 → 0.95. Set again what follows from it.";
+    assert!(sent.text().contains(line) && sent.text().contains("Change what this asks for"));
+
     let mut ruler = Checker::new();
     let mut named = why.clone();
     named["ruler"] = json!("check-drc");

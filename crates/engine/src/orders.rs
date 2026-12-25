@@ -46,6 +46,14 @@ fn check_text_fields(form: &Value) -> Result<()> {
     Ok(())
 }
 
+/// How a card says that its task is made again with every change of the order.
+const ORDER_CHANGES: &str = "The order changes";
+
+/// Why the owner of the order wants a task done again, as its maker and its checker read it.
+fn sent_back(question: &str, choice: &str) -> Value {
+    json!({"by": "person", "question": question, "choice": choice, "argument": "", "ruler": null})
+}
+
 impl Engine {
     /// Creates an order from the form: every task, the first pages, then refresh. Returns the order id.
     pub fn place_order(&self, form: &Value) -> Result<String> {
@@ -353,9 +361,18 @@ impl Engine {
             }
             self.store.update_order(order_id, change)?;
             let graph = self.graph(order_id)?;
+            let shown = |(f, old, new): &(String, Value, Value)| format!("{f} {} → {}", show(old), show(new));
+            // a name or a note asks for nothing new
+            let asked: Vec<String> = changed.iter().filter(|(f, _, _)| f != "name" && f != "notes").map(shown).collect();
+            let why = sent_back(&format!("The order changed: {}.", asked.join(", ")), "Set again what follows from it.");
             for (tid, d) in &graph.tasks {
                 let Some(st) = states.get_mut(tid) else { return Err(Error::not_found(tid)) };
                 if d.kind != "make" && d.kind != "lab" {
+                    continue;
+                }
+                // its card says "Redo: The order changes.": an old result that still fits the new order is not enough. A
+                // target of 99% also passes an order that asks for 95% (PILOT-LOG.md, F21)
+                if !asked.is_empty() && d.redo.as_deref().is_some_and(|r| r.contains(ORDER_CHANGES)) && self.reopen_one(order_id, st, &why)? {
                     continue;
                 }
                 if st.result_version >= 1 {
@@ -369,12 +386,39 @@ impl Engine {
                 }
             }
             self.mark(order_id);
-            let moved: Vec<String> = changed.iter().map(|(f, old, new)| format!("{f} {} → {}", show(old), show(new))).collect();
+            let moved: Vec<String> = changed.iter().map(shown).collect();
             let names: Vec<String> = changed.iter().map(|(f, _, _)| f.clone()).collect();
             let text = format!("A person changed the order: {}. Every result is tested again on it.", moved.join(", "));
             self.note_with(order_id, "order", text, None, None, json!({"changed": names}))?;
             self.refresh(order_id)?;
             Ok(names)
+        })
+    }
+
+    /// The owner sends one finished task back, with the reason. It is made again, not only tested again, and its maker and
+    /// its checker read the reason. What stands on it follows by itself when its numbers move.
+    pub fn send_back(&self, order_id: &str, task_id: &str, reason: &str) -> Result<()> {
+        let reason = py::strip(reason);
+        if reason.is_empty() {
+            return Err(Error::invalid("Say why the task has to be done again."));
+        }
+        self.change(order_id, || {
+            self.refresh(order_id)?;
+            if self.order(order_id)?.status == OrderStatus::Finished {
+                return Err(Error::invalid("This order is finished. Place a new one."));
+            }
+            if self.states(order_id)?.values().any(|st| st.lease.as_deref() == Some(FOUNDRY_LEASE)) {
+                return Err(Error::invalid("The files are at the foundry. Record its answer first."));
+            }
+            let kind = self.task_def(order_id, task_id)?.kind;
+            let mut st = self.store.get_state(order_id, task_id)?;
+            if (kind != "make" && kind != "lab") || !self.reopen_one(order_id, &mut st, &sent_back(reason, ""))? {
+                return Err(Error::invalid(format!("{task_id} has no result yet that could be sent back.")));
+            }
+            self.mark(order_id);
+            self.note_with(order_id, "stale", format!("A person sent {task_id} back: {reason}"), Some(task_id), None, json!({}))?;
+            self.refresh(order_id)?;
+            Ok(())
         })
     }
 

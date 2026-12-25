@@ -167,6 +167,50 @@ fn test_change_order_writes_one_event_and_tests_every_result_again() {
 }
 
 #[test]
+fn test_a_changed_order_sends_back_the_tasks_whose_card_says_so() {
+    // a target of 99% also passes an order that asks for 95%: testing the old result again would keep it (F21)
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access"], &[]);
+    let mut form = form_of(&kit, &oid);
+    form["notes"] = json!("only a remark");
+    kit.change_order(&oid, &form).unwrap();
+    let reopened = |kit: &Engine| -> Vec<String> {
+        kit.store.list_states(&oid).unwrap().into_iter().filter(|s| !s.reopened.is_empty()).map(|s| s.task_id).collect()
+    };
+    assert!(reopened(&kit).is_empty());
+    form["targets"]["accuracy_floor"] = json!(0.95);
+    kit.change_order(&oid, &form).unwrap();
+    let mut got = reopened(&kit);
+    got.sort();
+    assert_eq!(got, ["define-evals", "set-targets", "trace-ops"]);
+    let why = kit.rerun_context(&oid, "set-targets").unwrap().unwrap()["reopened"][0].clone();
+    assert_eq!(why["by"], "person");
+    assert!(why["question"].as_str().unwrap().contains("targets.accuracy_floor none → 0.95"), "{why}");
+    assert!(kit.state(&oid, "physics-budget").unwrap().stale, "the others are tested again");
+}
+
+#[test]
+fn test_the_owner_sends_a_finished_task_back_with_a_reason() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    refused(kit.send_back(&oid, "trace-ops", "too rough"), "trace-ops has no result yet that could be sent back.");
+    take(&kit, &oid, "trace-ops");
+    post_task(&kit, &oid, "trace-ops");
+    refused(kit.send_back(&oid, "trace-ops", "  "), "Say why the task has to be done again.");
+    refused(kit.send_back(&oid, "sign-access", "no"), "sign-access has no result yet that could be sent back.");
+    kit.send_back(&oid, "trace-ops", " too rough ").unwrap();
+    let st = kit.state(&oid, "trace-ops").unwrap();
+    assert!(st.stale && st.status == Status::Ready);
+    assert_eq!(st.reopened[0]["question"], "too rough");
+    assert_eq!(messages(&kit, &oid).last().unwrap(), "A person sent trace-ops back: too rough");
+    take(&kit, &oid, "trace-ops");
+    post_task(&kit, &oid, "trace-ops");
+    let st = kit.state(&oid, "trace-ops").unwrap();
+    assert!(!st.stale && st.reopened.is_empty(), "the new result answers it");
+}
+
+#[test]
 fn test_a_rerun_lets_the_tasks_it_reads_from_go_first() {
     // set-targets only uses physics-budget, and that one only uses device-data: neither waits by itself
     let kit = eng();

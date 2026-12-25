@@ -775,7 +775,10 @@ it. These rules close what was missing. The blueprint's words come first.
   copy says where it comes from in `"from"`. Tests, requests, decisions and sealed items are never copied.
 - **"Redo: The order changes."** `change_order(order_id, form)` writes a new version of the form. Every result lists the
   order among its inputs (P6), so every posted task tests its earlier result again on the new order (U) and is made again
-  only if it fails. Not while the files are at the foundry, and not after the finish.
+  only if it fails. The tasks whose own card says "Redo: The order changes" (`trace-ops`, `define-evals`, `set-targets`)
+  are made again in any case, with the change as the reason (V): a target of 99% also passes an order that asks for 95%, so
+  testing it again would have kept it. A new name or note alone asks for nothing. The owner can also send one finished task
+  back with a reason (`send_back`). Not while the files are at the foundry, and not after the finish.
 - **"Redo: a block's real numbers leave the band the plan assumed."** An estimate may carry a `band`, the lowest and
   highest value its maker's result can bear. A later number that names the estimate in `checks` and falls outside reopens
   the task that made the estimate, with the reason (V). At most 3 times per estimate; after that the journal keeps it.
@@ -1040,6 +1043,7 @@ GET  /api/orders/{oid}/pages/{page}/history?key=K
 GET  /api/orders/{oid}/files/{path}       only under runs/<oid>/pages/ (no "..", no hidden tests). Agents made these
                                            files, so a browser may show them but run nothing in them
 POST /api/orders/{oid}/sign/{tid}         {"signer","note"} → 200, or 409 {"detail": plain sentence}
+POST /api/orders/{oid}/redo/{tid}         {"reason"} → 200: the owner sends a finished task back; 409 without a result or a reason
 POST /api/orders/{oid}/foundry            {"accepted": bool, "report": str, "checksums": str, "none_shown": bool}
 GET  /api/orders/{oid}/council
 GET  /api/loops

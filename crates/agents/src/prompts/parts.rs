@@ -573,11 +573,10 @@ pub(super) fn rerun_lines(rerun: &Value, maker: bool) -> Vec<String> {
                 words.push(str_of(&r[key]));
             }
         }
-        lines.push(format!(
-            "REOPENED while {} was decided: {}",
-            text_or(r.get("by"), ""),
-            words.join(" ")
-        ));
+        lines.push(match text_or(r.get("by"), "").as_str() {
+            "person" => format!("SENT BACK BY THE OWNER OF THE ORDER: {}", words.join(" ")),
+            by => format!("REOPENED while {by} was decided: {}", words.join(" ")),
+        });
     }
     lines.push("WHAT MOVED (old -> new):".to_string());
     let moved = arr(rerun.get("moved"));

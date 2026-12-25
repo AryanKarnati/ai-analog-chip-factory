@@ -31,6 +31,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/api/orders/{oid}/pages/{page}/history", get(page_history))
         .route("/api/orders/{oid}/files/{*path}", get(order_file))
         .route("/api/orders/{oid}/sign/{tid}", post(sign))
+        .route("/api/orders/{oid}/redo/{tid}", post(redo))
         .route("/api/orders/{oid}/foundry", post(foundry))
         .route("/api/orders/{oid}/council", get(council))
         .route("/api/loops", get(loops))
@@ -181,6 +182,16 @@ fn sign_answer(app: &App, oid: &str, tid: &str, body: &Map<String, Value>) -> Re
     let decided = covers_field(body, "decisions", "Decisions")?;
     app.factory.engine.sign(oid, tid, signer, &text_field(body, "note"), seen.as_ref(), decided.as_ref())?;
     Ok(json!({"ok": true, "task": tid}))
+}
+
+/// POST /api/orders/{oid}/redo/{tid} {"reason"}: the owner sends a finished task back; its maker reads the reason.
+async fn redo(State(app): State<Arc<App>>, Path((oid, tid)): Path<(String, String)>, body: Body<true>) -> Reply<Json<Value>> {
+    answer(app, move |app| {
+        app.need_task(&oid, &tid)?;
+        app.factory.engine.send_back(&oid, &tid, &text_field(&body.0, "reason"))?;
+        Ok(json!({"ok": true, "task": tid}))
+    })
+    .await
 }
 
 /// Python's `str(body.get(key) or "")`.

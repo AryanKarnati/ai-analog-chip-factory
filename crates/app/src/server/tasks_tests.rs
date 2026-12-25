@@ -155,6 +155,18 @@ fn test_hidden_entries_are_never_returned_on_pages() {
 // ───────────────────────── signatures ─────────────────────────
 
 #[test]
+fn test_redo_needs_a_result_and_a_reason() {
+    let s = site();
+    let oid = s.order();
+    let r = s.post(&format!("/api/orders/{oid}/redo/trace-ops"), json!({"reason": "too rough"}));
+    assert_eq!(r.status, 409);
+    assert!(r.detail().contains("has no result yet"));
+    let r = s.post(&format!("/api/orders/{oid}/redo/trace-ops"), json!({}));
+    assert!(r.status == 409 && r.detail().contains("Say why"));
+    assert_eq!(s.post(&format!("/api/orders/{oid}/redo/no-such-task"), json!({"reason": "x"})).status, 404);
+}
+
+#[test]
 fn test_sign_refused_with_a_sentence() {
     let s = site();
     let oid = s.order();
