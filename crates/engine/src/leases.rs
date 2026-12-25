@@ -1,12 +1,14 @@
 //! Leases: who works on what. Claim, heartbeat, release, hold, give up, and what is left after a restart.
 
-use crate::core::{HOLD_FIRST_S, HOLD_MAX_S, moving, task_of};
+use crate::core::{HOLD_FIRST_S, HOLD_MAX_S, is_done, moving, task_of};
 use crate::{Engine, Hold};
 use chrono::{DateTime, Local};
+use factory_core::blueprint::Graph;
 use factory_core::contracts::{FOUNDRY_LEASE, OrderStatus, Status, Step, TaskState};
 use factory_core::store::OrderUpdate;
 use factory_core::util::{now, remove_tree};
 use factory_core::{Error, Result};
+use indexmap::IndexMap;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,45 @@ pub(crate) fn free(st: &mut TaskState) {
     st.progress = None;
     st.status = Status::Ready;
     st.step = Step::Ready;
+}
+
+/// The ready task to work on next: the first in rank order. A rerun that reads from a task which can itself be done now
+/// lets that one go first, since it would otherwise run once more on what that one posts. When all it reads from is being
+/// worked on, the next in rank order is taken; when nothing else is ready, it runs after all, so nothing ever waits idle.
+fn next_task(graph: &Graph, states: &IndexMap<String, TaskState>) -> Result<Option<String>> {
+    let mut ready = Vec::new();
+    for tid in &graph.rank {
+        let st = states.get(tid).ok_or_else(|| Error::not_found(tid))?;
+        if st.status == Status::Ready && task_of(graph, tid)?.kind != "person" {
+            ready.push(tid);
+        }
+    }
+    for tid in &ready {
+        let (mut at, mut seen) = (*tid, vec![*tid]);
+        loop {
+            let first = inputs_to_come(graph, states, at)?;
+            if first.is_empty() {
+                return Ok(Some(at.clone()));
+            }
+            // the first of them in rank order that nobody works on; a ring of reruns ends at a task seen before
+            let Some(next) = ready.iter().find(|t| first.contains(t) && !seen.contains(t)) else { break };
+            at = *next;
+            seen.push(at);
+        }
+    }
+    Ok(ready.first().map(|t| t.to_string()))
+}
+
+/// What a rerun reads from that is ready or being worked on. Empty for a first run: that one starts on what there is.
+fn inputs_to_come<'a>(graph: &'a Graph, states: &IndexMap<String, TaskState>, task_id: &str) -> Result<Vec<&'a String>> {
+    if !states.get(task_id).is_some_and(|st| st.result_version >= 1) {
+        return Ok(Vec::new());
+    }
+    let coming = |t: &&String| {
+        states.get(*t).is_some_and(|st| !is_done(st) && matches!(st.status, Status::Ready | Status::Active))
+            && graph.tasks.get(*t).is_some_and(|d| d.kind != "person")
+    };
+    Ok(task_of(graph, task_id)?.needs.iter().chain(graph.uses_of(task_id)).filter(coming).collect())
 }
 
 /// A unix time as local time, or None when it is not a date this computer can show.
@@ -102,11 +143,8 @@ impl Engine {
             }
             let graph = self.graph(order_id)?;
             let states = self.states(order_id)?;
-            for tid in &graph.rank {
+            if let Some(tid) = &next_task(&graph, &states)? {
                 let mut st = states.get(tid).cloned().ok_or_else(|| Error::not_found(tid))?;
-                if st.status != Status::Ready || task_of(&graph, tid)?.kind == "person" {
-                    continue;
-                }
                 if !st.run_open {
                     let cfg = self.order_settings(order_id)?;
                     st.tries = 1;

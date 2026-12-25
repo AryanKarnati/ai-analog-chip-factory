@@ -167,6 +167,48 @@ fn test_change_order_writes_one_event_and_tests_every_result_again() {
 }
 
 #[test]
+fn test_a_rerun_lets_the_tasks_it_reads_from_go_first() {
+    // set-targets only uses physics-budget, and that one only uses device-data: neither waits by itself
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access"], &[]);
+    let mut form = kit.store.get_order(&oid).unwrap().unwrap().form;
+    form["targets"]["accuracy_floor"] = json!(0.95);
+    kit.change_order(&oid, &form).unwrap();
+    let mut order = Vec::new();
+    while let Some(tid) = kit.claim(&oid, "loop-01").unwrap() {
+        post_with(&kit, &oid, &tid, "loop-01", json!(2), json!({}));
+        order.push(tid);
+        assert!(order.len() < 200, "it does not settle: {order:?}");
+    }
+    let runs = |t: &str| order.iter().enumerate().filter(|(_, x)| *x == t).map(|(i, _)| i).collect::<Vec<_>>();
+    let (device, budget, targets) = (runs("device-data"), runs("physics-budget"), runs("set-targets"));
+    assert!(device[0] < budget[0] && budget[0] < targets[0], "{device:?} {budget:?} {targets:?}");
+    assert_eq!((device.len(), budget.len(), targets.len()), (1, 1, 1), "none of them runs twice: {order:?}");
+}
+
+#[test]
+fn test_a_rerun_whose_input_is_being_worked_on_waits_while_there_is_other_work() {
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access"], &[]);
+    let mut form = kit.store.get_order(&oid).unwrap().unwrap().form;
+    form["targets"]["accuracy_floor"] = json!(0.95);
+    kit.change_order(&oid, &form).unwrap();
+    let mut order = Vec::new();
+    while let Some(tid) = kit.claim(&oid, "loop-02").unwrap() {
+        if tid != "device-data" {
+            post_with(&kit, &oid, &tid, "loop-02", json!(2), json!({}));
+        }
+        order.push(tid);
+        assert!(order.len() < 200, "it does not settle: {order:?}");
+    }
+    let at = |t: &str| order.iter().position(|x| x == t).unwrap();
+    // device-data stays on its lease: its reader comes after the work that does not read from it, but it does come
+    assert!(at("physics-budget") > at("clear-rights") && at("physics-budget") > at("cost-schedule"), "{order:?}");
+}
+
+#[test]
 fn test_change_order_refuses_and_writes_nothing_when_nothing_changed() {
     let kit = eng();
     let oid = new_order(&kit);

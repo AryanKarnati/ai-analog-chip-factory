@@ -443,7 +443,9 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     // the waits counted no try, and the order went on by itself
     let held = store.events(&oid, 0, 1_000_000, false).unwrap().iter().filter(|e| e.kind == "hold").count();
     assert!(held > 0 && std::fs::read_dir(&away).unwrap().next().is_none());
-    assert!(again.iter().filter(|a| a.outcome == "expired").count() >= 4);
+    let limit: Vec<_> = again.iter().filter(|a| a.summary.contains("usage limit")).collect();
+    assert!(limit.iter().all(|a| a.outcome == "expired"), "{limit:?}");
+    assert!(again.iter().any(|a| a.outcome == "expired"));
     // nothing that is sealed or hidden is in a maker's folder or on a page
     let sealed: Vec<String> = eng.sealed_items(&oid).unwrap().iter().flat_map(|s| s["items"].as_array().into_iter().flatten()).map(item_text).collect();
     assert_eq!(sealed.len(), 15);
