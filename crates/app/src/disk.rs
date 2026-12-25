@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// With less than this left, or less than a tenth of a small disk, live orders start no new task. The file on drive C: that
-/// holds Linux seldom grows: it reuses the room of deleted files. What fills the drive is Windows, an update for example.
-const FLOOR: u64 = 3 << 30;
+/// holds Linux seldom grows: it reuses the room of deleted files. But a Windows restore point keeps the old text of every block
+/// that changes, so what Linux writes still takes room on C: until Windows throws the oldest restore point away, which it does
+/// by itself when they reach their limit. A higher floor would stop the factory for good a little above that limit
+/// (PILOT-LOG.md, F11).
+const FLOOR: u64 = 2 << 30;
 /// An answer is used again for this long: asking a Windows drive takes a few milliseconds.
 const KEEP: Duration = Duration::from_secs(5);
 /// Where WSL shows the drive that its own disk file is on, unless a person moved it.
@@ -78,7 +81,7 @@ mod tests {
     fn one_full_disk_is_enough_and_a_missing_one_says_nothing() {
         const GB: u64 = 1 << 30;
         let of = |disks: &[(u64, u64)]| judge(disks.iter().copied());
-        assert!(of(&[(800 * GB, 1000 * GB), (2 * GB, 460 * GB)]).low);
+        assert!(of(&[(800 * GB, 1000 * GB), (GB, 460 * GB)]).low);
         assert_eq!(of(&[(800 * GB, 1000 * GB), (4 * GB, 460 * GB)]).free, Some(4 * GB));
         assert!(!of(&[(4 * GB, 460 * GB)]).low);
         assert!(!of(&[(2 * GB, 4 * GB)]).low, "a small disk with room");

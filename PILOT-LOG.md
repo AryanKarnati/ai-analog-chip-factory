@@ -9,7 +9,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 12:30: drive C: is at 3.4 GB while a Windows update installs itself. Below 3 GB the factory starts no new task.
+- 13:12: 2 of 65 tasks are done (`survey-prior`, `sign-access`). `define-evals` and `run-reference` run. The repairs in `.wt/main` wait
+  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 2 GB disk limit (F11).
 
 ## Plan
 
@@ -27,7 +28,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
   An order that was running waits, paused, until someone presses **Start** on http://127.0.0.1:8765.
 - The source is edited in `.wt/main` (branch `factory-rust`) and taken over with
   `git -C ~/analog-chip-factory merge --ff-only factory-rust`.
-- Check drive C: first (`df -h /mnt/c`). Below 3 GB free the factory starts no new tasks, and a full drive stops Linux.
+- Check drive C: first (`df -h /mnt/c`). Below 2 GB free (3 GB before the next restart) the factory starts no new tasks, and a full drive stops Linux.
 
 ## Failures and fixes
 
@@ -61,7 +62,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 |---|---|---|---|
 | 12:43 | `survey-prior`, try 1: the reviewer found three real mistakes (an energy figure from another read mode than the precision beside it; two shuttle rows that offer a memory cell the shuttle does not have) | The maker checked that each quote exists, not that it holds under the same conditions as the number beside it | None needed in the factory. All faults came at once, and the council said what to keep and what to repair. Try 2 repairs the file |
 | 12:43 | F10: the council was called after one try, with $4.31 of $10 left | My repair F1 asked for the money of a whole make ($4.39). A repair costs less | Half a make is enough now |
-| 12:41 | F11: no new tasks start since drive C: is below 3 GB | Windows filled it, most likely the update that was installing; the Linux disk file had not grown | Windows freed the space itself at 12:46 (1.6 GB, then 4.9 GB). It can come back with the next update |
+| 12:41 | F11: no new tasks started while drive C: was below 3 GB | Not mainly the update, as first thought. Windows keeps a restore point and copies every block that Linux changes into it: a test at 13:10 wrote 200 MB in Linux, and C: lost 225 MB. At 12:44 Windows threw its oldest restore point away by itself (1.6 GB free, then 4.9 GB) | The limit is 2 GB now: with 3 GB the factory could stop for good just above the point where Windows cleans up. Fewer builds of the factory while an order runs. The owner can lower the room for restore points (System Protection in Windows) |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat).
