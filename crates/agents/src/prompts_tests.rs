@@ -1133,7 +1133,8 @@ fn test_the_red_team_reports_every_fault_at_once_and_may_say_it_could_not_check(
     r.cases = s(&["the energy of chip A is misquoted"]);
     let text = r.text();
     assert!(text.contains("report every fault in one go"));
-    assert!(text.contains("null if something kept you from checking it"));
+    assert!(text.contains("null only when you could not open the files or pages that the claim rests on"));
+    assert!(text.contains("the factory itself ran the checker's open test and its hidden test on this work"));
     assert!(text.contains("Earlier tries broke on the cases below.") && text.contains("the energy of chip A is misquoted"));
 }
 

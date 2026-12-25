@@ -226,6 +226,14 @@ pub fn redteam_prompt(p: &RedteamPrompt) -> String {
          overstated. Do not change any file."
             .to_string(),
     );
+    parts.push(
+        "You read and search files. You have no shell, whatever is said above about one, and need none. Just before you were called, the factory itself ran the \
+         checker's open test and its hidden test on this work, with real programs, and both passed. So do not try to reproduce \
+         the numbers. Judge what a test cannot see: whether the method measures what the card asks, whether the code does what \
+         its text says, whether the numbers fit together, and whether every statement is backed. Follow the code by reading, \
+         and check arithmetic by hand."
+            .to_string(),
+    );
     if p.web {
         parts.push("With web search: open the sources the maker cites and check the quotes against them.".to_string());
     }
@@ -245,8 +253,8 @@ pub fn redteam_prompt(p: &RedteamPrompt) -> String {
             .to_string(),
     );
     parts.push(
-        "- pass: true if the claim holds, false if you broke it, null if something kept you from checking it. Never false \
-         without a case."
+        "- pass: true if you could not break the claim, false if you broke it. Never false without a case. null only when you \
+         could not open the files or pages that the claim rests on; that you ran nothing is no reason for null."
             .to_string(),
     );
     parts.push("- findings: what you checked and what you found, one line each.".to_string());

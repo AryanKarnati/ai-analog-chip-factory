@@ -855,7 +855,8 @@ it. These rules close what was missing. The blueprint's words come first.
   promises two more tries raises the cap to pay for them (1.5 times a make each, for its test and its review).
 - **A check is never cut short.** A checker and a red team get at least $1.00, also when the cap is nearly used up.
 - **No verdict is not a "no".** A red team that could not check the claim answers `pass: null`: it is asked once more, and
-  no case is made of it.
+  no case is made of it. It reads files and runs nothing, so its prompt says that the factory has just run both tests, and that
+  running nothing is no reason for `null` (F14: two such answers threw good work away).
 - **A new try repairs the last one.** Its maker finds `earlier/`: the outputs, the answer and the end of the last try of the
   same approach, also when a usage limit or the clock cut it short. The agent is new, so its context is still fresh. Work
   that broke a rule (void) is never handed on.
