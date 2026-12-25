@@ -73,6 +73,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 14:02 | `set-envelope`, try 1: the reviewer found that ageing was only checked hot, though hot-carrier damage is usually worse in the cold | A real mistake of the work | None needed in the factory. Try 2 repaired it and passed |
 | 14:24 | `cost-schedule`, try 1: the reviewer found that the upper end of the chip's area was cut off at the margin, and that the area per weight rests on memory cells that this process does not have | Two real mistakes of the work | None needed in the factory. Try 2 repairs them |
 | 15:10 | F16: the checker of `noise-probe` took more than half an hour for its test | To see that the test can pass, it did the maker's whole work itself, in runs of up to 25 minutes, and slept while it waited | A checker is now told to try its test on a small stand-in and to start nothing that takes more than five minutes. Comes with the next restart |
+| 16:43 | F17: `noise-probe` cannot pass: its card wants the noise model to match a published chip's measured error, and its agent could not open any paper | Only tasks with a search tool got the web | Tasks whose card asks for something published, or for a defect density, get the web too (`needs_web`) |
+| 16:45 | `noise-probe` finds a **no-go for the order as written**: at 99% agreement the model bears weight noise of 0.005% of full scale, real cells give about 0.1% to 1%; it needs 11 input bits and 13 output bits | A property of the model, not a fault: it was trained without any noise, and the order forbids retraining | The council decides, as the blueprint says: lower the accuracy floor, make only the output layer analog, or park |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
@@ -82,4 +84,5 @@ owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
 try 1 ($4.73). Its two warnings matter for the choice of process and plan: with capacitors as weights the chip would need 71 times
 the capacitor area that IHP recommends, and the layers need about 10-bit cells, which brings the chip to about 227 mm2. 15:31 `set-targets` passed on try 1 ($3.14): no target was
 relaxed. The hard one is 99% agreement with the original model: cells large enough for it need about 345 mm2, with little room left
-for noise.
+for noise. 15:59 `device-data` passed on try 1 ($4.00); `set-envelope`, `physics-budget` and `set-targets` were checked again on its
+numbers and hold. 16:44 `fold-weights` passed on try 1 ($1.78).

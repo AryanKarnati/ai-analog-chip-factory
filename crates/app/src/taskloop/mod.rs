@@ -38,7 +38,7 @@ use factory_agents::testrun::{self, Bench, Files, Jail, Part};
 use factory_core::blueprint::Blueprint;
 use factory_core::contracts::{
     AgentBackend, AgentResult, BackendFactory, COUNCIL_CAP_OPTIONS, InputsInfo, MAX_COUNCILS_PER_RUN, OrderRow, OrderStatus,
-    Settings, Step, TaskDef, TaskState, TestOutcome, WEB_TOOLS,
+    Settings, Step, TaskDef, TaskState, TestOutcome,
 };
 use factory_core::tools::ToolRegistry;
 use factory_core::util::Signal;
@@ -516,7 +516,7 @@ impl TaskLoop {
         Ok(Job {
             run: run.clone(), maker: (self.backends)(&settings.maker, &settings)?,
             checker: (self.backends)(&settings.checker, &settings)?, machine, needs,
-            web: task.tools.iter().any(|t| WEB_TOOLS.contains(&t.as_str())), tests, asked: Mutex::default(),
+            web: task.needs_web(), tests, asked: Mutex::default(),
             memory_notes: Mutex::default(), order, task, settings,
         })
     }

@@ -862,6 +862,8 @@ it. These rules close what was missing. The blueprint's words come first.
   that broke a rule (void) is never handed on.
 - **Every fault at once.** Each test file that breaks gives its case, a test collects all that broke, and a red team reports
   every fault it finds, only faults that change a number, a choice or a statement by more than its rung allows.
+- **The web for published figures.** Besides the tasks with `search-papers` or `cost-model`, a task gets the web when its card
+  asks for something published or for a defect density (`TaskDef::needs_web`): `noise-probe` has to match a published chip.
 - **Tools beside the kits.** `~/pdk/tools/<tool>/bin` is on the search path (magic lives there).
 
 ## 6. Agents (agents/src/backends/, prompts/, council.rs)

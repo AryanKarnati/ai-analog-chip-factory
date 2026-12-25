@@ -168,6 +168,12 @@ pub struct TaskDef {
 }
 
 impl TaskDef {
+    /// The agents of this task may search and read the web: it has a tool for that, or its card asks for published figures.
+    pub fn needs_web(&self) -> bool {
+        self.tools.iter().any(|t| WEB_TOOLS.contains(&t.as_str()))
+            || WEB_WORDS.iter().any(|w| self.makes.contains(w) || self.test.as_deref().is_some_and(|t| t.contains(w)))
+    }
+
     /// Unknown keys are left out, as the blueprint also holds the fields of its own page (state, tries, lease ...).
     pub fn from_value(v: &Value) -> crate::Result<TaskDef> {
         TaskDef::deserialize(v).map_err(|e| crate::Error::invalid(format!("a task cannot be read: {e}")))
@@ -870,6 +876,9 @@ pub const SANDBOX_MODES: [&str; 3] = ["auto", "required", "off"];
 pub const MAX_COUNCILS_PER_RUN: i64 = 3;
 /// A task with one of these tools must cite sources: it gets the web.
 pub const WEB_TOOLS: [&str; 2] = ["search-papers", "cost-model"];
+/// So does a task whose card asks for figures that only the world outside has: a published chip's measured error, or a
+/// foundry's defect density. Its agents have no other way to them (PILOT-LOG.md, F17).
+const WEB_WORDS: [&str; 2] = ["published", "defect density"];
 /// The council's choices when a maker wants a ruler changed.
 pub const RULER_OPTIONS: [&str; 2] = ["keep the ruler", "accept the change"];
 

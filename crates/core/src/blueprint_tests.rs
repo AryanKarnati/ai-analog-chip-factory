@@ -111,6 +111,18 @@ fn test_validate_clean() {
 }
 
 #[test]
+fn test_tasks_that_ask_for_published_figures_get_the_web() {
+    let bp = load();
+    let web: Vec<&str> = bp.tasks.values().filter(|t| t.needs_web()).map(|t| t.id.as_str()).collect();
+    for id in ["survey-prior", "cost-schedule", "noise-probe", "physics-budget", "plan-test-yield", "allow-round"] {
+        assert!(web.contains(&id), "{id} is not among {web:?}");
+    }
+    for id in ["trace-ops", "run-reference", "mvm-layout", "assemble-chip"] {
+        assert!(!web.contains(&id), "{id} asks for nothing from outside");
+    }
+}
+
+#[test]
 fn test_tool_names_and_maker_tools() {
     let bp = load();
     assert_eq!(bp.tool_names().len(), 40);

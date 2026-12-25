@@ -12,7 +12,7 @@ use super::read::{copy_artifacts, dep_doc, write_inputs};
 use super::make::answer_problem;
 use super::{Approach, Inputs, Tests};
 use factory_agents::testrun::Files;
-use factory_core::contracts::{AgentCall, AgentResult, Entry, InputsInfo, MAX_COUNCILS_PER_RUN, OrderStatus, Status, TaskDef, WEB_TOOLS};
+use factory_core::contracts::{AgentCall, AgentResult, Entry, InputsInfo, MAX_COUNCILS_PER_RUN, OrderStatus, Status, TaskDef};
 use factory_core::py;
 use factory_core::store::Put;
 use factory_core::util::{now, sha256_file};
@@ -491,8 +491,8 @@ fn test_a_maker_decision_is_applied_and_the_test_is_written_again() {
     let last = makers.last().unwrap();
     assert_eq!(last.meta["decisions"], json!(1));
     assert_eq!(last.meta["decision"]["choice"], json!("a"));
-    let web = env.eng.task_def(&oid, &tid).unwrap().tools.iter().any(|t| WEB_TOOLS.contains(&t.as_str()));
-    assert!(makers.iter().all(|c| c.web == web), "the web flag follows the task's tools (WEB_TOOLS)");
+    let web = env.eng.task_def(&oid, &tid).unwrap().needs_web();
+    assert!(makers.iter().all(|c| c.web == web), "the web flag follows the task's tools and card (needs_web)");
 }
 
 #[test]
