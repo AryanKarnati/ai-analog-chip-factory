@@ -3,7 +3,7 @@
 use crate::Engine;
 use crate::core::{BAND_CHECK_LIMIT, RUNG_CHAIN, default_page, is_num, name_error, task_of};
 use crate::requests::Journal;
-use crate::stash::{Copied, Stash};
+use crate::stash::{Copied, FOLDER_MAX, Stash, with_open_folders};
 use factory_core::contracts::{Entry, PAGES, RUNGS, Status, Step, TaskDef};
 use factory_core::py;
 use factory_core::store::{Find, Put};
@@ -57,6 +57,7 @@ impl Engine {
     pub fn post(&self, order_id: &str, task_id: &str, loop_id: &str, attempt_id: Option<i64>, answer: &Value,
                 used_versions: &IndexMap<String, i64>, approach_dir: Option<&Path>, held: bool) -> Result<()> {
         let d = self.task_def(order_id, task_id)?;
+        let answer = &with_open_folders(answer, approach_dir);
         let stash = self.stash_answer(order_id, &d, answer, approach_dir)?;
         let _lock = self.store.lock();
         self.refresh(order_id)?;
@@ -344,6 +345,9 @@ impl Engine {
                 self.note(p.order_id, "error", text, Some(tid))?;
             } else if let Some(Copied::File(s)) = copied {
                 files.push(json!({"name": name, "path": s.path, "sha256": s.sha, "bytes": s.bytes}));
+            } else if matches!(copied, Some(Copied::Crowded)) {
+                let text = format!("{tid} listed {name}, a folder of more than {FOLDER_MAX} files. It was not kept.");
+                self.note(p.order_id, "error", text, Some(tid))?;
             } else {
                 let text = format!("{tid} listed {name}, which is missing or outside its folder. It was skipped.");
                 self.note(p.order_id, "error", text, Some(tid))?;

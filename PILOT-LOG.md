@@ -10,7 +10,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
 - 13:12: 2 of 65 tasks are done (`survey-prior`, `sign-access`). `define-evals` and `run-reference` run. The repairs in `.wt/main` wait
-  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 2 GB disk limit (F11).
+  for a calm moment to be taken over: the layout tools (F9), half a make's money (F10), the 1 GB disk limit (F11), listed folders (F12).
 
 ## Plan
 
@@ -28,7 +28,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
   An order that was running waits, paused, until someone presses **Start** on http://127.0.0.1:8765.
 - The source is edited in `.wt/main` (branch `factory-rust`) and taken over with
   `git -C ~/analog-chip-factory merge --ff-only factory-rust`.
-- Check drive C: first (`df -h /mnt/c`). Below 2 GB free (3 GB before the next restart) the factory starts no new tasks, and a full drive stops Linux.
+- Check drive C: first (`df -h /mnt/c`). Below 1 GB free the factory starts no new tasks, and a full drive stops Linux.
 
 ## Failures and fixes
 
@@ -62,7 +62,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 |---|---|---|---|
 | 12:43 | `survey-prior`, try 1: the reviewer found three real mistakes (an energy figure from another read mode than the precision beside it; two shuttle rows that offer a memory cell the shuttle does not have) | The maker checked that each quote exists, not that it holds under the same conditions as the number beside it | None needed in the factory. All faults came at once, and the council said what to keep and what to repair. Try 2 repairs the file |
 | 12:43 | F10: the council was called after one try, with $4.31 of $10 left | My repair F1 asked for the money of a whole make ($4.39). A repair costs less | Half a make is enough now |
-| 12:41 | F11: no new tasks started while drive C: was below 3 GB | Not mainly the update, as first thought. Windows keeps a restore point and copies every block that Linux changes into it: a test at 13:10 wrote 200 MB in Linux, and C: lost 225 MB. At 12:44 Windows threw its oldest restore point away by itself (1.6 GB free, then 4.9 GB) | The limit is 2 GB now: with 3 GB the factory could stop for good just above the point where Windows cleans up. Fewer builds of the factory while an order runs. The owner can lower the room for restore points (System Protection in Windows) |
+| 12:41 | F11: no new tasks started while drive C: was below 3 GB | Not mainly the update, as first thought. Windows keeps a restore point and copies every block that Linux changes into it: a test at 13:10 wrote 200 MB in Linux, and C: lost 225 MB. At 12:44 Windows threw its oldest restore point away by itself (1.6 GB free, then 4.9 GB) | The limit is 1 GB now: Windows cleaned up at 1.6 GB, so with a higher limit the factory would stop for good just before that. Fewer builds of the factory while an order runs. The owner can lower the room for restore points (System Protection in Windows) |
+| 13:21 | F12: `run-reference` passed, but its folder `outputs/traces` (41 files with the model's exact inner values) was "missing" and not handed on | The factory only took single files; the maker listed the folder | A listed folder now stands for the files in it, up to 500. The 41 files of this run are added to its page by hand at the restart |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
-owner" (approved in chat).
+owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).

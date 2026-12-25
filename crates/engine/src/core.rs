@@ -238,12 +238,22 @@ pub(crate) fn moving(graph: &Graph, states: &IndexMap<String, TaskState>, task_i
 
 /// A file under approach_dir, or None if it is missing or escapes the folder (also through a link).
 pub(crate) fn inside(approach_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    place_inside(approach_dir, name).filter(|(path, _)| path.is_file()).map(|(path, _)| path)
+}
+
+/// The folder `name` under the approach folder, but never the approach folder itself: that one holds the inputs too.
+pub(crate) fn folder_inside(approach_dir: Option<&Path>, name: &str) -> Option<PathBuf> {
+    place_inside(approach_dir, name).filter(|(path, base)| path != base && path.is_dir()).map(|(path, _)| path)
+}
+
+/// Where `name` really is, and the approach folder it is under; None when it leads outside.
+fn place_inside(approach_dir: Option<&Path>, name: &str) -> Option<(PathBuf, PathBuf)> {
     let base = realpath(approach_dir.filter(|_| !name.is_empty())?);
     if Path::new(name).components().any(|c| matches!(c, Component::Prefix(_))) {
         return None;
     }
     let path = realpath(&base.join(name));
-    (path.starts_with(&base) && path.is_file()).then_some(path)
+    path.starts_with(&base).then_some((path, base))
 }
 
 impl Engine {

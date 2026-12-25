@@ -215,6 +215,48 @@ fn test_library_offer_lands_with_the_task_rung() {
 }
 
 #[test]
+fn test_a_listed_folder_stands_for_the_files_in_it() {
+    let eng = eng();
+    let oid = new_order(&eng);
+    drive_until(&eng, &oid, &["sign-access"], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("approach");
+    for (name, text) in [("outputs/run.py", "r"), ("outputs/traces/a.npz", "a"), ("outputs/traces/deep/b.npz", "b"),
+                         ("outputs/traces/.hidden", "h"), ("outputs/traces/__pycache__/c.pyc", "c"), ("inputs/order.json", "{}")] {
+        std::fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    std::fs::write(dir.path().join("secret"), "s").unwrap();
+    std::os::unix::fs::symlink(dir.path().join("secret"), folder.join("outputs/traces/link")).unwrap();
+    std::fs::create_dir_all(folder.join("outputs/many")).unwrap();
+    for i in 0..=500 {
+        std::fs::write(folder.join(format!("outputs/many/{i}")), "").unwrap();
+    }
+    council_decide(&eng, &oid, "mvm-circuit", "more budget", &["mvm-circuit"]);
+    take(&eng, &oid, "mvm-circuit");
+    let extra = json!({
+        "artifacts": ["outputs/run.py", "outputs/traces/", "outputs/traces/a.npz", "outputs/many", ".", "..", "outputs/none"],
+        "library": [{"name": "mvm-block", "description": "A block.", "files": ["outputs/traces"]}],
+    });
+    try_post(&eng, &oid, "mvm-circuit", "loop-01", json!(1), extra, Some(&folder)).unwrap();
+
+    let names = |value: &serde_json::Value| -> Vec<String> {
+        value["files"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect()
+    };
+    let d = eng.task_def(&oid, "mvm-circuit").unwrap();
+    let home = crate::core::default_page(&d).unwrap();
+    let kept = eng.store.latest(&oid, home, "mvm-circuit/artifacts").unwrap().unwrap();
+    assert_eq!(names(&kept.value), ["outputs/run.py", "outputs/traces/a.npz", "outputs/traces/deep/b.npz"]);
+    let block = eng.store.latest(&oid, "library", "mvm-block").unwrap().unwrap();
+    assert_eq!(names(&block.value), ["outputs/traces/a.npz", "outputs/traces/deep/b.npz"]);
+    assert!(said(&eng, &oid, "mvm-circuit listed outputs/many, a folder of more than 500 files. It was not kept."));
+    for gone in [".", "..", "outputs/none"] {
+        let text = format!("mvm-circuit listed {gone}, which is missing or outside its folder. It was skipped.");
+        assert!(said(&eng, &oid, &text), "{gone}");
+    }
+}
+
+#[test]
 fn test_a_library_block_keeps_its_files_and_a_changed_file_is_a_move() {
     let eng = eng();
     let oid = new_order(&eng);

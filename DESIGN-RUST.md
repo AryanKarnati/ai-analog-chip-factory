@@ -177,8 +177,8 @@ length, so a cut in between never leaves it empty.
 
 On 2026-12-23 every Linux program on the computer died in the same second, while drive C: was almost full. Under Windows, this
 Linux keeps its files in one large file on that drive, and Linux itself goes on reporting hundreds of free gigabytes. So the
-factory asks for the free space of the runs folder and, under WSL, of drive C: too. With less than 2 GB on either (or a tenth of a disk under 20 GB), live
-orders start no new task; the Memory card says so, and they go on by themselves when there is room. Agents at work are not
+factory asks for the free space of the runs folder and, under WSL, of drive C: too. With less than 1 GB on either (or a tenth of a disk
+under 10 GB), live orders start no new task; the Memory card says so, and they go on by themselves when there is room. Agents at work are not
 stopped.
 
 ## 4. Other rules that keep memory and the plan's allowance low

@@ -182,7 +182,7 @@ and the terminal were closed with it. The factory now limits memory, so that thi
 - A program that goes over its limit is stopped alone. The agent sees "Killed" and carries on, with a lighter way.
 - An agent that does not fit into the free memory waits, and starts by itself when there is room. More loops than fit
   are harmless: the extra ones wait.
-- When less than 2 GB of disk space is left, live orders start no new task until there is room. On Windows this looks at
+- When less than 1 GB of disk space is left, live orders start no new task until there is room. On Windows this looks at
   drive C: too: Linux keeps its files there, and stops altogether when that drive is full.
 - The **Memory** card on the Overview shows the limits, what is running, what is waiting, and how many programs were
   stopped.

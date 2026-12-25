@@ -611,7 +611,7 @@ pub static MAKER_SCHEMA: LazyLock<Value> = LazyLock::new(|| {
                     "band": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
                              "description": "For an estimate that a later task will measure: the lowest and the highest value your result can bear. A measured value outside it runs your task again."},
                     "note": text()}}},
-            "artifacts": {"type": "array", "items": text(), "description": "Files under outputs/ to keep on the pages."},
+            "artifacts": {"type": "array", "items": text(), "description": "Files under outputs/ to keep on the pages. A folder stands for the files in it."},
             "library": {"type": "array", "description": "Blocks offered to the library.", "items": {
                 "type": "object", "additionalProperties": false, "required": ["name", "description"],
                 "properties": {"name": said("letters, digits, _ . - only"), "description": text(),

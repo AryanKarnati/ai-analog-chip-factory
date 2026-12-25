@@ -2,7 +2,7 @@
 //! and the items of a sealed test file are split, so that a hidden item never leaves in another file.
 
 use crate::Engine;
-use crate::core::{SEAL_MAX_BYTES, default_page, inside, same};
+use crate::core::{SEAL_MAX_BYTES, default_page, folder_inside, inside, same};
 use crate::post::{field, list_of, name_of, text_of};
 use crate::{holds_sealed, sealed_texts};
 use factory_core::contracts::{NAME_RE, TaskDef};
@@ -24,13 +24,18 @@ pub(crate) struct Stored {
     pub bytes: u64,
 }
 
-/// What became of one listed file: its copy, a copy that holds a sealed item, or nothing (absent or outside its folder).
+/// What became of one listed file: its copy, a copy that holds a sealed item, a folder with too many files, or nothing
+/// (absent or outside its folder).
 #[derive(Debug, Clone)]
 pub(crate) enum Copied {
     File(Stored),
     Sealed,
+    Crowded,
     Missing,
 }
+
+/// A listed folder stands for the files in it, up to this many: every task that needs the work reads the whole list.
+pub(crate) const FOLDER_MAX: usize = 500;
 
 /// One items file that was sealed: the open copy kept for the tasks that may see it, and the hidden items with the draw
 /// that split them.
@@ -97,7 +102,10 @@ impl Engine {
 
     /// Copies the file `name` under the approach folder into `folder` of the order. Missing when it is absent or outside.
     fn copy_in(&self, order_id: &str, folder: &str, approach_dir: Option<&Path>, name: &str) -> Result<Copied> {
-        let Some(src) = inside(approach_dir, name) else { return Ok(Copied::Missing) };
+        let Some(src) = inside(approach_dir, name) else {
+            let crowded = folder_inside(approach_dir, name).is_some_and(|f| files_below(&f, name).len() > FOLDER_MAX);
+            return Ok(if crowded { Copied::Crowded } else { Copied::Missing });
+        };
         let (path, sha, bytes) = self.stash(order_id, folder, &src)?;
         Ok(Copied::File(Stored { path, sha, bytes }))
     }
@@ -204,6 +212,59 @@ impl Engine {
         }
         Ok(())
     }
+}
+
+/// The answer with every listed folder replaced by the files in it. A maker that saves forty traces in outputs/traces lists
+/// the folder, and the tasks after it need the files (PILOT-LOG.md, F12).
+pub(crate) fn with_open_folders(answer: &Value, approach_dir: Option<&Path>) -> Value {
+    let mut answer = answer.clone();
+    let open = |list: Option<&mut Value>| {
+        let Some(Value::Array(names)) = list else { return };
+        let mut all: Vec<Value> = Vec::new();
+        for name in std::mem::take(names) {
+            let text = text_of(&name);
+            let files = folder_inside(approach_dir, &text).map(|f| files_below(&f, &text)).unwrap_or_default();
+            if files.is_empty() || files.len() > FOLDER_MAX {
+                all.push(name);
+            } else {
+                all.extend(files.into_iter().map(Value::String));
+            }
+        }
+        let mut seen = HashSet::new();
+        all.retain(|n| seen.insert(text_of(n)));
+        *names = all;
+    };
+    open(answer.get_mut("artifacts"));
+    if let Some(Value::Array(blocks)) = answer.get_mut("library") {
+        blocks.iter_mut().for_each(|b| open(b.get_mut("files")));
+    }
+    answer
+}
+
+/// The names of the files in a folder and below it, in order, each starting with the folder's own name. Links, hidden files
+/// and Python's leftovers do not count. It stops a little above FOLDER_MAX.
+fn files_below(folder: &Path, name: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut left = vec![(folder.to_path_buf(), name.trim_end_matches('/').to_string())];
+    while let Some((dir, name)) = left.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let (Ok(kind), Ok(base)) = (entry.file_type(), entry.file_name().into_string()) else { continue };
+            if base.starts_with('.') || base == "__pycache__" {
+                continue;
+            }
+            let name = format!("{name}/{base}");
+            if kind.is_dir() {
+                left.push((entry.path(), name));
+            } else if kind.is_file() {
+                found.push(name);
+            }
+        }
+        if found.len() > FOLDER_MAX {
+            break;
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The names an answer's files go by: its artifacts, and the files of its library blocks when the task writes the library.
