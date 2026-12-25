@@ -9,8 +9,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 4 of 65 tasks
-  are done: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`. `define-evals` (try 2) and `set-envelope` run.
+- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 5 of 65 tasks
+  are done at 14:12: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`. `define-evals` (try 2) and
+  `cost-schedule` run.
 
 ## Plan
 
@@ -66,7 +67,9 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 13:21 | F12: `run-reference` passed, but its folder `outputs/traces` (41 files with the model's exact inner values) was "missing" and not handed on | The factory only took single files; the maker listed the folder | A listed folder now stands for the files in it, up to 500. The 41 files of this run are added to its page by hand at the restart |
 | 13:36 | F13, found before it did harm: the design kit's "mismatch" setting gives every transistor exactly the same values | Each device of the kit has a switch, `mm_ok`, that is off unless one writes `mm_ok=1`. Nothing warns. An analog chip judged that way would look perfect | Every agent that has the simulator now gets the recipe (section, `mm_ok=1`, seed, reset) and is told to check that two equal devices differ. A test runs it on the real simulator |
 | 13:46 | F14: `define-evals`, try 1, passed the open and the hidden test, but failed with "The red team gave no verdict" | The reviewer reads files and runs nothing, by design. Nobody told it that the factory had just run both tests, so it answered twice "I could not check it", a way out that my repair F2 had opened | Its instructions now say what has been run already, what is left to judge, and that running nothing is no reason for "no verdict". Try 2 starts from the work of try 1 |
+| 13:50 | F15: after the restart, `define-evals` got the files of the try that was cut short, but not the finished answer from the try before it | Only the very last try was handed on | A try that was cut short now also hands on the answer it had been given itself, and says how that one ended. Not live yet: comes with the next restart |
+| 14:02 | `set-envelope`, try 1: the reviewer found that ageing was only checked hot, though hot-carrier damage is usually worse in the cold | A real mistake of the work | None needed in the factory. Try 2 repaired it and passed |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
-13:50 `trace-ops` passed on try 1 ($2.02).
+13:50 `trace-ops` passed on try 1 ($2.02). 14:09 `set-envelope` passed on try 2 ($4.09).

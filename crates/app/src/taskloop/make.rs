@@ -248,6 +248,15 @@ impl TaskLoop {
             "running" | "expired" => format!("it was cut short before it was finished. {}", attempt.summary),
             _ => format!("it stopped. {}", attempt.summary),
         };
+        // a try that was cut short gave no answer: the one it had been handed itself goes on, with the reason that came with it
+        let before = folder.join(EARLIER);
+        let ended = match fs::read_to_string(before.join(ENDED)) {
+            Ok(older) if !kept.join("answer.json").exists() && before.join("answer.json").is_file() => {
+                files::copy(&before.join("answer.json"), &kept.join("answer.json"))?;
+                format!("{} answer.json is from the try before it, which ended like this: {}", ended.trim(), older.trim())
+            }
+            _ => ended,
+        };
         files::write(&kept.join(ENDED), short(&ended, 700).trim())?;
         Ok(Some(kept))
     }

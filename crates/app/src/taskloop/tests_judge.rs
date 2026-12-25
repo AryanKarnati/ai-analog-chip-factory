@@ -565,6 +565,40 @@ fn test_the_next_try_gets_what_the_last_one_left() {
 }
 
 #[test]
+fn test_a_try_that_was_cut_short_hands_on_the_answer_it_had_been_handed() {
+    let env = env_with(|s| s.max_tries = 3, |_| {});
+    let oid = new_order(&env);
+    let makes = Arc::new(AtomicUsize::new(0));
+    let seen = makes.clone();
+    let agents = Arc::new(Scripted::new(&env).maker(move |call: &AgentCall| {
+        let write = |text: &str| {
+            fs::create_dir_all(call.workdir.join("outputs")).unwrap();
+            fs::write(call.workdir.join("outputs").join("plan.txt"), text).unwrap();
+        };
+        match seen.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                write("half right");
+                Some(wrong())
+            }
+            1 => {
+                write("nearly right");
+                Some(AgentResult { ok: false, error: Some("timed out after 3600 s".into()), ..AgentResult::default() })
+            }
+            _ => {
+                let earlier = call.workdir.join("earlier");
+                assert_eq!(fs::read_to_string(earlier.join("outputs").join("plan.txt")).unwrap(), "nearly right");
+                assert!(earlier.join("answer.json").is_file());
+                assert!(call.prompt.contains("answer.json is from the try before it, which ended like this:"));
+                None
+            }
+        }
+    }));
+    run_task(&env, &oid, &loop_for(&env, &agents), TASK);
+    assert_eq!(makes.load(Ordering::SeqCst), 3);
+    assert_eq!(status(&env, &oid, TASK), Status::Done);
+}
+
+#[test]
 fn test_work_that_broke_a_rule_is_never_handed_on() {
     let env = env_with(|s| s.max_tries = 3, |_| {});
     let oid = new_order(&env);
