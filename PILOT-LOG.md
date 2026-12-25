@@ -9,9 +9,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
   task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
-- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 5 of 65 tasks
-  are done at 14:12: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`. `define-evals` (try 2) and
-  `cost-schedule` run.
+- 13:50: the factory was restarted with the repairs F9 to F14 (main folder at the newest commit of `factory-rust`). 8 of 65 tasks
+  are done at 15:10 for $38.52: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`, `define-evals`,
+  `cost-schedule`, `physics-budget`. `noise-probe` and `set-targets` run.
 
 ## Plan
 
@@ -70,8 +70,12 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 13:50 | F15: after the restart, `define-evals` got the files of the try that was cut short, but not the finished answer from the try before it | Only the very last try was handed on | A try that was cut short now also hands on the answer it had been given itself, and says how that one ended. Not live yet: comes with the next restart |
 | 14:02 | `set-envelope`, try 1: the reviewer found that ageing was only checked hot, though hot-carrier damage is usually worse in the cold | A real mistake of the work | None needed in the factory. Try 2 repaired it and passed |
 | 14:24 | `cost-schedule`, try 1: the reviewer found that the upper end of the chip's area was cut off at the margin, and that the area per weight rests on memory cells that this process does not have | Two real mistakes of the work | None needed in the factory. Try 2 repairs them |
+| 15:10 | F16: the checker of `noise-probe` took more than half an hour for its test | To see that the test can pass, it did the maker's whole work itself, in runs of up to 25 minutes, and slept while it waited | A checker is now told to try its test on a small stand-in and to start nothing that takes more than five minutes. Comes with the next restart |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
 13:50 `trace-ops` passed on try 1 ($2.02). 14:09 `set-envelope` passed on try 2 ($4.09).
-14:24 `define-evals` passed on try 2; `run-reference` runs again on its real benchmark, as the blueprint wants.
+14:24 `define-evals` passed on try 2; `run-reference` ran again on its real benchmark and passed at 14:39.
+14:38 `cost-schedule` passed on try 2 (about 230,000 USD for a real run, if anyone ever ordered it). 15:07 `physics-budget` passed on
+try 1 ($4.73). Its two warnings matter for the choice of process and plan: with capacitors as weights the chip would need 71 times
+the capacitor area that IHP recommends, and the layers need about 10-bit cells, which brings the chip to about 227 mm2.

@@ -173,6 +173,9 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
             "- Tests should finish in a few minutes. The maker runs the open part again and again while it works, so keep that \
              part under two minutes on this computer: load a model once, and test on samples. Give a pass band that honest \
              work can meet, and test what the card asks for, not how it is written down.",
+            "- To see that your test can pass, try its parts on a small stand-in you make up: a few points, one or two seeds. Do \
+             not do the maker's work yourself, and start nothing that takes more than five minutes: the maker waits for you. \
+             Where a band must come from a measurement, measure a sample.",
         ]
         .map(String::from),
     );
