@@ -130,6 +130,8 @@ impl LoopPool {
             reported: HashMap::new(),
         };
         let disk = Disk::of(&engine.runs_dir);
+        #[cfg(test)]
+        disk.pretend(false);      // no test may depend on how full this computer is
         Arc::new(LoopPool { engine, guard, work, only, disk, state: Mutex::new(state) })
     }
 

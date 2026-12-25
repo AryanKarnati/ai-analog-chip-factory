@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +18,12 @@ PY = sys.executable
 
 HAS_NGSPICE = shutil.which("ngspice") is not None
 HAS_KLAYOUT = shutil.which("klayout") is not None
+IHP = Path.home() / "pdk" / "IHP-Open-PDK" / "ihp-sg13g2" / "libs.tech"
+MAGIC = shutil.which("magic") or shutil.which(str(Path.home() / "pdk" / "tools" / "magic" / "bin" / "magic"))
+LVS = IHP / "klayout" / "tech" / "lvs"
+# the kit's runners need the klayout package: the factory's lab has it (also from a work copy under .wt/)
+LAB = next((p for up in (ROOT.parent, ROOT.parent.parent.parent) if (p := up / ".lab" / "bin" / "python").exists()), None)
+needs_ihp = pytest.mark.skipif(not (HAS_KLAYOUT and LVS.is_dir() and LAB), reason="klayout, the IHP kit or the lab is missing")
 needs_ngspice = pytest.mark.skipif(not HAS_NGSPICE, reason="ngspice is not installed")
 needs_klayout = pytest.mark.skipif(not HAS_KLAYOUT, reason="klayout is not installed")
 
@@ -290,3 +298,45 @@ def test_score_hidden_set(tmp_path):
     p.write_text(json.dumps(no_lp))
     code, out = run_tool("score_hidden_set.py", "--reference", str(p), "--candidate", str(p))
     assert out["divergence"] is None
+
+
+# ───────────────────────── the IHP kit's own runners and magic (PILOT-LOG.md, F9) ─────────────────────────
+
+def lab_tool(name: str, *args: str) -> dict:
+    """One tool run with the lab's Python, as agents and tests run it: its JSON answer."""
+    proc = subprocess.run([str(LAB), str(BUILTIN / name), *args], capture_output=True, text=True, timeout=120)
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@needs_ihp
+def test_the_kits_own_lvs_runner_tells_a_match_from_a_mismatch(tmp_path):
+    unit = LVS / "testing" / "testcases" / "unit" / "mos_devices"
+    gds, cdl = unit / "layout" / "sg13_lv_nmos.gds", unit / "netlist" / "sg13_lv_nmos.cdl"
+    wrong = tmp_path / "wrong.cdl"
+    text = cdl.read_text()
+    assert "w=9.53u" in text.lower()
+    wrong.write_text(re.sub("w=9.53u", "w=9.13u", text, flags=re.I))
+    for netlist, want in ((cdl, True), (wrong, False)):
+        out = lab_tool("extract_wiring.py", "--gds", str(gds), "--deck", str(LVS / "run_lvs.py"), "--netlist", str(netlist),
+                             "--top", "sg13_lv_nmos", "--outdir", str(tmp_path / str(want)), "--set", "ignore_top_ports_mismatch")
+        assert out["match"] is want, out
+
+
+@needs_ihp
+@pytest.mark.skipif(not MAGIC, reason="magic is not installed")
+def test_magic_gives_the_capacitances_and_the_kits_drc_runner_counts(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", f"{Path(MAGIC).parent}:{os.environ['PATH']}")
+    rc = IHP / "magic" / "ihp-sg13g2.magicrc"
+    draw = tmp_path / "draw.tcl"
+    draw.write_text("load probe\nsg13g2::sg13_lv_nmos_draw [dict replace [sg13g2::sg13_lv_nmos_defaults] w 1.0 l 0.13]\n"
+                    "gds write probe.gds\nquit -noprompt\n")
+    subprocess.run([MAGIC, "-dnull", "-noconsole", "-rcfile", str(rc), str(draw)], cwd=tmp_path, stdin=subprocess.DEVNULL,
+                   capture_output=True, timeout=60, check=True)
+    gds = tmp_path / "probe.gds"
+    out = lab_tool("extract_wiring.py", "--gds", str(gds), "--deck", str(rc), "--top", "probe", "--outdir", str(tmp_path / "x"))
+    netlist = (tmp_path / "x" / "probe.spice").read_text()
+    assert out["ok"] and "sg13_lv_nmos" in netlist and "\nC0 " in netlist, out
+    out = lab_tool("check_rules.py", "--gds", str(gds), "--deck", str(IHP / "klayout" / "tech" / "drc" / "run_drc.py"),
+                         "--top", "probe", "--report", str(tmp_path / "r.lyrdb"), "--set", "precheck_drc", "--set", "no_density")
+    # one bare transistor breaks only the smallest metal area
+    assert out["ok"] and set(out["by_rule"]) <= {"M1.d", "M2.d"} and out["violations"] > 0, out

@@ -2,9 +2,12 @@
 """Run a KLayout design-rule deck in batch mode and count the violations in its report.
 
 Usage:
-  check_rules.py --gds FILE --deck FILE [--top CELL] [--report FILE] [--timeout S]
+  check_rules.py --gds FILE --deck FILE [--top CELL] [--report FILE] [--set NAME=VALUE]... [--timeout S]
 
-The deck gets the variables input (the GDS), report (the .lyrdb output) and top (when given).
+The deck gets the variables input (the GDS), report (the .lyrdb output), and top and topcell (when --top is given), and
+every --set. --deck may also be the kit's own runner, a Python program such as the IHP kit's
+libs.tech/klayout/tech/drc/run_drc.py: it runs all of the kit's rule tables, and --set precheck_drc, --set no_density and
+the like become its options. That is the check to use for a kit that has one: the deck alone leaves tables out.
 A plain-text deck whose name ends in .lydrc is copied to a .drc file first, because KLayout
 only runs plain text as a script when its name ends in .drc.
 Prints {"ok", "violations", "by_rule", "report"}. The report defaults to <gds>.<deck>.lyrdb.
@@ -47,6 +50,7 @@ def main() -> None:
     ap.add_argument("--deck", required=True, help="KLayout DRC deck (.lydrc, .drc or .rb)")
     ap.add_argument("--top", default=None, help="top cell name, if the deck needs one")
     ap.add_argument("--report", default=None, help="where to keep the .lyrdb report")
+    ap.add_argument("--set", action="append", default=[], metavar="NAME[=VALUE]", help="a variable of the deck, or an option of the runner")
     ap.add_argument("--timeout", type=float, default=900.0)
     args = ap.parse_args()
 
@@ -68,13 +72,27 @@ def main() -> None:
         if deck.suffix == ".lydrc" and not deck.read_text(errors="replace").lstrip().startswith("<"):
             run_deck = Path(tmp) / f"{deck.stem}.drc"
             shutil.copyfile(deck, run_deck)
-        cmd = ["klayout", "-b", "-r", str(run_deck), "-rd", f"input={gds}", "-rd", f"report={report}"]
-        if args.top:
-            cmd += ["-rd", f"top={args.top}"]
+        runner = deck.suffix == ".py"
+        if runner:
+            cmd = [sys.executable, str(deck), f"--path={gds}", f"--run_dir={tmp}/run", "--mp=1"]
+            cmd += [f"--topcell={args.top}"] if args.top else []
+            cmd += [f"--{item}" for item in args.set]
+        else:
+            cmd = ["klayout", "-b", "-r", str(run_deck), "-rd", f"input={gds}", "-rd", f"report={report}"]
+            if args.top:
+                cmd += ["-rd", f"top={args.top}", "-rd", f"topcell={args.top}"]
+            for item in args.set:
+                cmd += ["-rd", item if "=" in item else f"{item}=true"]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout, cwd=tmp)
         except subprocess.TimeoutExpired:
             emit({"ok": False, "error": f"klayout timed out after {args.timeout:g} s"}, 1)
+        if runner:            # it ends with 1 when there are violations: its report counts, not its exit code
+            found = sorted(Path(tmp, "run").glob("*.lyrdb"))
+            whole = [f for f in found if f.stem.endswith("_full")] or found
+            if len(whole) == 1:
+                shutil.copyfile(whole[0], report)
+                proc.returncode = 0
 
     if proc.returncode != 0 or not report.exists():
         tail = (proc.stdout + proc.stderr).strip().splitlines()[-5:]

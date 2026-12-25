@@ -7,14 +7,15 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 ## Now
 
-- 2026-12-25 12:25: order 5 is diagnosed and its faults are repaired (F1 to F8 below). Next: delete the old orders, start the
-  new one.
+- 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
+  task (raised by the council), $100 for the order, 90 minutes per agent, 2 agents at once.
+- 12:30: drive C: is at 3.4 GB while a Windows update installs itself. Below 3 GB the factory starts no new task.
 
 ## Plan
 
 1. ~~Diagnose order 5 (the last failed run) and fix the factory's own faults that it shows.~~ Done.
-2. Delete orders 1 to 5 (asked for by the owner). Their lessons are kept in this file.
-3. Place a new live Pilot order with a target of 1,000 tokens per second, and run it.
+2. ~~Delete orders 1 to 5 (asked for by the owner). Their lessons are kept in this file.~~ Done.
+3. ~~Place a new live Pilot order with a target of 1,000 tokens per second~~, and run it. **Now.**
 4. For every failure: write it below under **Failures and fixes**, repair the factory, test the repair, go on.
 5. The two signatures (`sign-access`, `sign-tapeout`) belong to a person: ask the owner.
 
@@ -44,4 +45,10 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | F5 | `define-evals` took two hours | The first checker ran into its time limit (3600 s) without an answer; then its test took 6.5 minutes each time the maker tried it | Agents are told how to see how much time is used; the open part of a test has to stay under two minutes |
 | F6 | The tool `magic` was reported missing | It is installed under `~/pdk/tools/magic`, where the factory did not look | `~/pdk/tools/<tool>/bin` is searched too. Version 8.3.617, the one the IHP kit asks for |
 | F7 | New live tasks would not have started today | Drive C: fell from 6.4 to 4.6 GB while a Windows update installed itself, and the factory stopped at 5 GB | The limit is 3 GB. The Linux disk file did not grow in days: it has 76 GB of free room inside |
-| F8 | One test of the factory failed for the same reason | It asked the real drive C: | It no longer does |
+| F8 | Two tests of the factory failed for the same reason | They asked the real drive C: | They no longer do |
+
+### Before the layout tasks (2026-12-25, tried by hand on one transistor)
+
+| | What was wrong | Why | Repair |
+|---|---|---|---|
+| F9 | `check-rules` left rules out, and `extract-wiring` could not compare a layout with its schematic nor give the wiring's capacitance | They were written before the IHP kit was here, and the kit wants its own programs | Both run the kit's own check programs now, `extract-wiring` also uses `magic`. Agents get the commands that were tried here |

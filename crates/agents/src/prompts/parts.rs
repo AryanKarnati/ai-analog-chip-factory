@@ -299,6 +299,29 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
              XM1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1."
         ));
     }
+    let has = |name: &str| machine.get("programs").and_then(|p| p.get(name)).is_some_and(truthy);
+    if let (Some(ihp), true) = (ihp, has("klayout")) {
+        // tried here with KLayout 0.30.5 and magic 8.3.617 (PILOT-LOG.md, F9)
+        let tech = format!("{}/libs.tech", str_of(ihp));
+        lines.push(format!(
+            "The kit ihp-sg13g2 in layout: rules (DRC, also the foundry's precheck): python {tech}/klayout/tech/drc/run_drc.py \
+             --path=x.gds --topcell=x --run_dir=drc --mp=1 --precheck_drc --no_density (leave --no_density out for a whole \
+             chip; --antenna adds the antenna rules). It names the rules that are broken, and drc/*.lyrdb has the places. \
+             Netlist check (LVS): python {tech}/klayout/tech/lvs/run_lvs.py --layout=x.gds --netlist=x.cdl --topcell=x \
+             --run_dir=lvs; it says \"Netlists match\" or not, and lvs/*_extracted.cir is what it saw. In x.cdl a transistor is \
+             M1 d g s b sg13_lv_nmos w=1u l=0.13u ng=1 m=1, every port needs a text label on its metal, and wells and substrate \
+             need their taps. Parameterised cells of the kit are in {tech}/klayout/python/sg13g2_pycell_lib/ihp."
+        ));
+        if has("magic") {
+            lines.push(format!(
+                "Wiring with its capacitance, for the bench after layout: magic -dnull -noconsole -rcfile \
+                 {tech}/magic/ihp-sg13g2.magicrc x.tcl < /dev/null, where x.tcl holds: gds read x.gds; load x; select top cell; \
+                 port makeall; extract all; ext2spice lvs; ext2spice cthresh 0; ext2spice -o x.spice; quit -noprompt. In magic's \
+                 Tcl, sg13g2::sg13_lv_nmos_draw [dict replace [sg13g2::sg13_lv_nmos_defaults] w 1.0 l 0.13] draws a transistor, \
+                 and so for the kit's other devices. magic does not check the foundry's rules: run_drc.py does."
+            ));
+        }
+    }
     if machine.get("sandbox").is_some_and(truthy) {
         lines.push(
             "Your shell has no network. It can write only in your folder. It can read your folder, the programs, the Python, \

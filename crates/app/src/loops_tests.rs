@@ -428,7 +428,6 @@ fn test_a_live_order_waits_while_a_job_waits_for_memory() {
 
     let work = PostingTaskLoop::new(engine, 0);
     let pool = LoopPool::new(engine.clone(), guard.clone(), work.clone(), 2);
-    pool.disk.pretend(false);
     pool.start();
     let dry_ran = wait_for(|| !work.called().is_empty(), Duration::from_secs(10));
     std::thread::sleep(Duration::from_millis(300));
