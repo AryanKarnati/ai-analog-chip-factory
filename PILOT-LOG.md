@@ -69,7 +69,9 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 13:46 | F14: `define-evals`, try 1, passed the open and the hidden test, but failed with "The red team gave no verdict" | The reviewer reads files and runs nothing, by design. Nobody told it that the factory had just run both tests, so it answered twice "I could not check it", a way out that my repair F2 had opened | Its instructions now say what has been run already, what is left to judge, and that running nothing is no reason for "no verdict". Try 2 starts from the work of try 1 |
 | 13:50 | F15: after the restart, `define-evals` got the files of the try that was cut short, but not the finished answer from the try before it | Only the very last try was handed on | A try that was cut short now also hands on the answer it had been given itself, and says how that one ended. Not live yet: comes with the next restart |
 | 14:02 | `set-envelope`, try 1: the reviewer found that ageing was only checked hot, though hot-carrier damage is usually worse in the cold | A real mistake of the work | None needed in the factory. Try 2 repaired it and passed |
+| 14:24 | `cost-schedule`, try 1: the reviewer found that the upper end of the chip's area was cut off at the margin, and that the area per weight rests on memory cells that this process does not have | Two real mistakes of the work | None needed in the factory. Try 2 repairs them |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
 13:50 `trace-ops` passed on try 1 ($2.02). 14:09 `set-envelope` passed on try 2 ($4.09).
+14:24 `define-evals` passed on try 2; `run-reference` runs again on its real benchmark, as the blueprint wants.
