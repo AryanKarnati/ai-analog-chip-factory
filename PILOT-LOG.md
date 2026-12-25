@@ -17,7 +17,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 2. ~~Delete orders 1 to 5 (asked for by the owner). Their lessons are kept in this file.~~ Done.
 3. ~~Place a new live Pilot order with a target of 1,000 tokens per second~~, and run it. **Now.**
 4. For every failure: write it below under **Failures and fixes**, repair the factory, test the repair, go on.
-5. The two signatures (`sign-access`, `sign-tapeout`) belong to a person: ask the owner.
+5. The two signatures (`sign-access`, `sign-tapeout`) belong to a person. The owner said on 2026-12-25: "sign both". Sign them
+   as "Claude, on behalf of the owner" when each is due, `sign-tapeout` only after checking the files against the locked
+   predictions. This covers the signatures in the factory, not sending anything to a real foundry.
 
 ## How to go on after a crash
 
