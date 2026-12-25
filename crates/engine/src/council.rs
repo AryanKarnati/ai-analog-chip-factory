@@ -108,8 +108,9 @@ impl Engine {
     }
 
     /// Whether the council decides what comes next: the retries are used up, or the money that is left (the task's or its
-    /// stage's) would not pay for one more make such as the ones before. A try that starts with too little money dies in the
-    /// middle and counts as a failure of the work, which it is not (PILOT-LOG.md, F1).
+    /// stage's) would not pay for half a make such as the ones before: a new try repairs the last one, which costs less than
+    /// the first make did. A try that starts with too little money dies in the middle and counts as a failure of the work,
+    /// which it is not (PILOT-LOG.md, F1 and F10).
     pub fn used_up(&self, order_id: &str, st: &TaskState) -> Result<bool> {
         if st.tries > st.max_tries {
             return Ok(true);
@@ -119,7 +120,7 @@ impl Engine {
             Some(rest) => left.min(rest),
             None => left,
         };
-        Ok(left <= 0.0 || left < self.make_cost(order_id, &st.task_id)?)
+        Ok(left <= 0.0 || left < self.make_cost(order_id, &st.task_id)? / 2.0)
     }
 
     /// The two tries that a decision promises need money too: raises the task's cap, and its stage's, when what is left would

@@ -590,14 +590,16 @@ fn a_try_that_the_rest_of_the_money_cannot_pay_for_goes_to_the_council() {
     (st.cap_usd, st.max_tries) = (5.0, 10);
     eng.store.save_state(&st).unwrap();
     assert_eq!(eng.make_cost(&oid, &task).unwrap(), 0.0);
-    made(&eng, &oid, &task, 1, 2.0);
-    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "retry");       // 3.00 are left
-    made(&eng, &oid, &task, 2, 2.0);
-    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "council");     // 1.00 is left
+    made(&eng, &oid, &task, 1, 2.2);
+    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "retry");       // 2.80 are left
+    made(&eng, &oid, &task, 2, 1.0);
+    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "retry");       // 1.80, a make: 1.60
+    made(&eng, &oid, &task, 3, 1.3);
+    assert_eq!(eng.fail_try(&oid, &task, "loop-01", "it broke", None, "finding").unwrap(), "council");     // 0.50, half a make: 0.75
     // each choice that promises two more tries also gives the money for them
     eng.apply_council(&oid, &task, &json!({"choice": "another approach", "argument": "do it another way"})).unwrap();
     let st = eng.state(&oid, &task).unwrap();
-    assert!(near(st.cap_usd - st.spent_usd, 6.0), "two checked makes of 2.00 each: {}", st.cap_usd - st.spent_usd);
+    assert!(near(st.cap_usd - st.spent_usd, 4.5), "two checked makes of 1.50 each: {}", st.cap_usd - st.spent_usd);
     assert!(!eng.used_up(&oid, &st).unwrap());
     // and money that is there already is left alone
     eng.apply_council(&oid, &task, &json!({"choice": "the fallback", "argument": "the plain way"})).unwrap();

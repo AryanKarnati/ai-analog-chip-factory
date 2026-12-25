@@ -31,7 +31,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 
 ## Failures and fixes
 
-(newest last)
+(newest last; the present order 1 is at the end)
 
 ### Order 5 (2026-12-23, 13:59 to 15:58): parked after $21.67 of plan use
 
@@ -54,3 +54,11 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | | What was wrong | Why | Repair |
 |---|---|---|---|
 | F9 | `check-rules` left rules out, and `extract-wiring` could not compare a layout with its schematic nor give the wiring's capacitance | They were written before the IHP kit was here, and the kit wants its own programs | Both run the kit's own check programs now, `extract-wiring` also uses `magic`. Agents get the commands that were tried here |
+
+### Order 1, the new Pilot order (started 2026-12-25 12:22)
+
+| When | What went wrong | Why | Repair |
+|---|---|---|---|
+| 12:43 | `survey-prior`, try 1: the reviewer found three real mistakes (an energy figure from another read mode than the precision beside it; two shuttle rows that offer a memory cell the shuttle does not have) | The maker checked that each quote exists, not that it holds under the same conditions as the number beside it | None needed in the factory. All faults came at once, and the council said what to keep and what to repair. Try 2 repairs the file |
+| 12:43 | F10: the council was called after one try, with $4.31 of $10 left | My repair F1 asked for the money of a whole make ($4.39). A repair costs less | Half a make is enough now |
+| 12:41 | F11: no new tasks start since drive C: is below 3 GB | Windows fills it, most likely the update that is installing; the Linux disk file has not grown | Asked the owner to free space |

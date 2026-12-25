@@ -850,8 +850,8 @@ it. These rules close what was missing. The blueprint's words come first.
 
 ### 5.9 What the first Pilot run added (round 11, PILOT-LOG.md)
 
-- **A try needs money to finish.** `engine.make_cost` is what one make of the task has cost so far. When less than that is
-  left, `engine.used_up` sends the task to the council instead of starting a try that dies in the middle. A decision that
+- **A try needs money to finish.** `engine.make_cost` is what one make of the task has cost so far. When less than
+  half of that is left (a repair costs less than a first make), `engine.used_up` sends the task to the council instead of starting a try that dies in the middle. A decision that
   promises two more tries raises the cap to pay for them (1.5 times a make each, for its test and its review).
 - **A check is never cut short.** A checker and a red team get at least $1.00, also when the cap is nearly used up.
 - **No verdict is not a "no".** A red team that could not check the claim answers `pass: null`: it is asked once more, and
