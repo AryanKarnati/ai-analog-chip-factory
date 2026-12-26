@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 03:46 (26th): 26 of 65 tasks are done for $230 (order limit $300). Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
-  repairs are in service. `plan-current` (with the patent rules) and `plan-time` (on the new targets) run. Next: `seal-tests` and
+- 03:50 (26th): 26 of 65 tasks are done for $236 (order limit $300). Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
+  repairs are in service. `plan-current` (try 2, with the patent rules) and `plan-time` (on the new targets) run. Next: `seal-tests` and
   `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -145,6 +145,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 03:17 | `plan-charge` failed try 1 of its new version ($6.03): 0.9488 against 0.95 in the hidden stress test (slow corner, every analog error 1.25 times as large) | A real weakness, not a fault of the factory. The plan now keeps the patent rules (no ROM, lookup by R31), but its one reading of the lookup is noisier (0.0025) than `allow-round` allows (0.0008). At normal errors it keeps 0.961, lowest 0.956. `plan-time` keeps 0.966 in the same stress | Try 2 begins with the case in its test. No help from outside for now: `physics-budget` has shown a quieter reading (short pieces of 8 columns, the held voltage converted 16 times), and that choice is in the inputs by way of `pick-process` |
 | 03:44 | `plan-charge` passed on try 2 ($2.91): 396 mm2, agreement 0.968, and 0.963 or more with every analog error 1.25 times as large. No ROM any more; the lookup follows R31 | 1.4 times the signal in the lookup, and finer rounding in the digital blocks | `plan-time` is checked on the new targets, `plan-current` is still being made |
 | 03:46 | Order limit raised from $250 to $300 ($230 used) | | |
+| 03:46 | `plan-current` failed try 1 of its new version ($6.45): 0.9396 against 0.95 on held-out text in its worst die or corner. It is also the largest plan (420 mm2) | A real weakness. It keeps the patent rules now (weights in the picked capacitor pair, not in transistors), but its accuracy at the corners of the capacitors is thin: 0.9531 in its own check | Try 2 runs with the case in its test. If it cannot hold 0.95, it drops out; two other plans stand |
+| 03:46 | **Finding for the whole chip:** every line of the head is filled up to the same capacitance. Filled with transistor gates, as `physics-budget` has it, the filling does not follow the capacitors when a wafer comes out 10% high or low: agreement falls to 0.83 and 0.76 | `plan-current` and `plan-charge` found it independently | `plan-charge` trims the filling for the whole chip in steps of 1.25%, `plan-current` fills with MIM capacitors. To watch: `mvm-circuit` has to use one of the two |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
