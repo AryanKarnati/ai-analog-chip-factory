@@ -2,13 +2,14 @@
 
 use super::files::{file_has, walk, write};
 use super::{Approach, BREACH, Flow, Inputs, Job, Mark, SEALED_BREACH, TaskLoop, short};
+use chrono::{DateTime, FixedOffset};
 use factory_agents::prompts::SEAL_TOOL;
 use factory_core::contracts::CANARY;
 use factory_core::py;
 use factory_engine::{byte_forms, sealed_texts};
 use indexmap::IndexSet;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 const DB_FILE: &str = "factory.sqlite";
 /// This many sealed items in a maker's folder is no coincidence (§5.5 H).
 const SEALED_HITS: usize = 3;
+/// From how many seconds on a checker's step says how long it took.
+const SLOW_STEP_S: i64 = 10;
 /// What a transcript must not name: the factory's database, its controls and its program. Python's needles, and the Rust
 /// factory's: it is started as `factory serve`, `./run.sh` or `target/release/factory` (not `python -m factory`), its lock
 /// is factory.lock, and the memory endpoint is /api/memory. The commands that act for a person are named as
@@ -215,16 +218,28 @@ pub(crate) fn scrub_transcript(workdir: &Path, summary: &[String], secrets: &[&s
     Ok(())
 }
 
-/// The tool names in a stream-json transcript, in order. Unknown or broken lines are skipped. Read one line at a time.
+/// The tool calls in a stream-json transcript, in order: the name, and how long it took when that was ten seconds or more, so
+/// that slow steps can be found without their content. Unknown or broken lines are skipped. Read one line at a time.
 fn tool_names(transcript: &Path) -> io::Result<Vec<String>> {
     if !transcript.is_file() {
         return Ok(Vec::new());
     }
     let mut names = Vec::new();
+    let mut open: HashMap<String, (usize, DateTime<FixedOffset>)> = HashMap::new();
     for piece in BufReader::new(fs::File::open(transcript)?).split(b'\n') {
         let piece = piece?;
         for line in py::line_pieces(&piece) {
             let Ok(event @ Value::Object(_)) = py::loads(&String::from_utf8_lossy(line)) else { continue };
+            let at = event["timestamp"].as_str().and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+            if event["type"] == "user" {
+                for block in content_of(&event).iter().filter(|b| b["type"] == "tool_result") {
+                    let Some((i, since)) = block["tool_use_id"].as_str().and_then(|id| open.remove(id)) else { continue };
+                    let seconds = at.map_or(0, |at| (at - since).num_seconds());
+                    if let Some(name) = names.get_mut(i).filter(|_| seconds >= SLOW_STEP_S) {
+                        *name = format!("{name} ({seconds} s)");
+                    }
+                }
+            }
             if event["type"] != "assistant" {
                 continue;
             }
@@ -233,6 +248,9 @@ fn tool_names(transcript: &Path) -> io::Result<Vec<String>> {
                     Some(n) if py::truthy(n) => py::str_of(n),
                     _ => "tool".to_string(),
                 };
+                if let (Some(id), Some(at)) = (block["id"].as_str(), at) {
+                    open.insert(id.to_string(), (names.len(), at));
+                }
                 names.push(short(&name, 80));
             }
         }

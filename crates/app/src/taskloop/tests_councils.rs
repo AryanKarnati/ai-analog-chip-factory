@@ -759,3 +759,18 @@ fn test_an_earlier_result_that_still_holds_goes_past_the_closing_council_too() {
     assert!(matches!(ok(tl.recheck(&job, &mut inp, &mut tests)), Some(Outcome::Post)));
     assert_eq!(sits.asked.lock().len(), 1, "only a closing task has this council");
 }
+
+#[test]
+fn test_a_checkers_trace_says_how_long_a_slow_step_took_and_nothing_of_what_it_did() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = |id: &str, at: &str| json!({"type": "assistant", "timestamp": at, "message": {"content": [
+        {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "python hidden_test.py"}}]}});
+    let back = |id: &str, at: &str| json!({"type": "user", "timestamp": at, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": id, "content": "the hidden answer"}]}});
+    let events = [call("a", "2026-12-25T19:00:00.000Z"), call("b", "2026-12-25T19:00:01.000Z"),
+                  back("b", "2026-12-25T19:00:03.000Z"), back("a", "2026-12-25T19:04:10.500Z")];
+    fs::write(dir.path().join("transcript.jsonl"), stream(&events)).unwrap();
+    ok(scrub_transcript(dir.path(), &["done".to_string()], &[]));
+    let text = fs::read_to_string(dir.path().join("transcript.txt")).unwrap();
+    assert_eq!(text, "tool call: Bash (250 s)\ntool call: Bash\ndone\n");
+}
