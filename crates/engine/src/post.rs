@@ -1,7 +1,7 @@
 //! Posting: a maker's answer goes to the pages, and everything that stands on it moves (DESIGN §4.5, §4.6).
 
 use crate::Engine;
-use crate::core::{BAND_CHECK_LIMIT, RUNG_CHAIN, default_page, is_num, name_error, task_of};
+use crate::core::{BAND_CHECK_LIMIT, RUNG_CHAIN, default_page, is_done, is_num, name_error, task_of};
 use crate::requests::Journal;
 use crate::stash::{Copied, FOLDER_MAX, Stash, with_open_folders};
 use factory_core::contracts::{Entry, PAGES, RUNGS, Status, Step, TaskDef};
@@ -573,8 +573,10 @@ impl Engine {
                 .filter_map(Value::as_str)
                 .filter(|t| graph.tasks.contains_key(*t))
                 .collect();
+            // a question that sent a finished task back is answered by its next post, not by the one it had already
+            let sent = e.value["sent"] == true;
             let posted = !tasks.is_empty()
-                && tasks.iter().all(|t| states.get(*t).is_some_and(|st| st.result_version >= 1));
+                && tasks.iter().all(|t| states.get(*t).is_some_and(|st| if sent { is_done(st) } else { st.result_version >= 1 }));
             if posted {
                 self.store.put_entry(order_id, "requests", &e.key, &with_status(obj, "done"), Put::by("factory"))?;
             }

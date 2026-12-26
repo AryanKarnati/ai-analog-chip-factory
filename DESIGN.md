@@ -257,6 +257,9 @@ have three at most). When a lab task posts first, also one of the blueprint's ow
 
 **When another task makes it already** (`made_by` names a make or lab task of the order), no lab task starts. That task
 joins the requester's `extra_uses`, so the requester reruns on what it posts, and the request is `planned` until then.
+When the requester had read that task's result already and asks all the same, the result does not answer it: the task is
+sent back with the question as the reason (V), and the request is `planned` until it posts again. The questions of one task
+may do that to another one twice (`QUESTIONS_PER_PAIR`); after that they are only linked.
 When that task itself stands on the requester, they would wait for each other: the request is only `noted`.
 
 **When it cannot be done.** An order is finished when every task is, so a lab task that asks for the impossible (the

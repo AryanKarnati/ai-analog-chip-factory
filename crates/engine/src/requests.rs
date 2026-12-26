@@ -1,13 +1,16 @@
 //! Requests become lab tasks, and the journal (DESIGN §4.8, §3.1).
 
 use crate::Engine;
-use crate::core::{LABS_PER_TASK, default_page, deps, request_number, task_of, title_key};
+use crate::core::{LABS_PER_TASK, default_page, deps, is_done, request_number, task_of, title_key};
 use crate::sha1::sha1_hex;
 use factory_core::blueprint::Graph;
 use factory_core::contracts::{Entry, Status, Step, TaskDef, TaskState};
 use factory_core::store::{Find, Put};
 use factory_core::{Error, Result, py};
 use serde_json::{Value, json};
+
+/// How often one task's questions may send another task back that had posted already. After that they are only linked.
+const QUESTIONS_PER_PAIR: usize = 2;
 
 /// What a journal entry holds besides its text.
 #[derive(Debug, Clone, Copy, Default)]
@@ -136,11 +139,17 @@ impl Engine {
     fn ask_task(&self, order_id: &str, graph: &Graph, requester: &TaskDef, maker: &TaskDef, key: &str, value: &Value)
         -> Result<()> {
         let circle = graph.before(&maker.id).contains(&requester.id);
+        // it read what the other one posted, and asks all the same: that one has to do more, not only to be read again (F25)
+        let known = deps(graph, &requester.id)?.contains(&maker.id) && is_done(&self.state(order_id, &maker.id)?);
+        let sent = !circle && known && self.sent_questions(order_id, &requester.id, &maker.id)? < QUESTIONS_PER_PAIR;
         let mut entry = value.as_object().cloned().unwrap_or_default();
         entry.insert("from_task".into(), json!(requester.id));
         entry.insert("status".into(), json!(if circle { "noted" } else { "planned" }));
         entry.insert("lab_task".into(), Value::Null);
         entry.insert("tasks".into(), json!([maker.id]));
+        if sent {
+            entry.insert("sent".into(), json!(true));
+        }
         self.store.put_entry(order_id, "requests", key, &Value::Object(entry), Put::by(&requester.id))?;
         if !circle && !deps(graph, &requester.id)?.contains(&maker.id) {
             let mut st = self.state(order_id, &requester.id)?;
@@ -151,13 +160,27 @@ impl Engine {
         self.mark(order_id);
         let title = value["title"].as_str().unwrap_or("");
         let ask = format!("{} asked for {title}.", requester.id);
-        let text = if circle {
+        if sent {
+            let why = json!({"by": requester.id, "question": format!("{} asks: {title}", requester.id), "choice": "",
+                             "argument": value["detail"], "ruler": null});
+            let mut st = self.state(order_id, &maker.id)?;
+            self.reopen_one(order_id, &mut st, &why)?;
+        }
+        let text = if sent {
+            format!("{ask} {} had posted already, so it is sent back with the question.", maker.id)
+        } else if circle {
             format!("{ask} {} makes it from {}'s own result, so it is noted on the requests page.", maker.id, requester.id)
         } else {
             format!("{ask} {} makes it, so {} runs again on what {} posts.", maker.id, requester.id, maker.id)
         };
         self.note_with(order_id, "request", text, Some(&requester.id), None, json!({"request": key, "made_by": maker.id}))?;
         self.refresh(order_id)
+    }
+
+    /// How many questions of one task have sent the other one back.
+    fn sent_questions(&self, order_id: &str, from_task: &str, maker: &str) -> Result<usize> {
+        let asked = self.store.entries(order_id, "requests", Find::default())?;
+        Ok(asked.iter().filter(|e| e.value["sent"] == true && e.value["from_task"] == from_task && e.value["tasks"] == json!([maker])).count())
     }
 
     /// True for a lab task that a request made and that has not posted yet: no result stands on it, so the order can

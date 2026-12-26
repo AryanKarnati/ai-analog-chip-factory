@@ -12,9 +12,10 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 18:25: the factory was restarted with all repairs up to F22. `set-targets` was sent back, because it still demanded 99%.
-- 19:08: 14 of 65 tasks are done for about $86: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`,
-  `define-evals`, `device-data`, `fold-weights`, `clear-rights`, `lab-q27`, `noise-probe` (95% held on 64 of 64 simulated chips),
-  `set-targets` (now on the 95%), `cost-schedule`, `physics-budget` (sent back at 19:09, see below). No chip design exists yet.
+- 20:55: 15 of 65 tasks are done for about $113 (order limit $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+  `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
+  (251 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `cost-schedule`, `clear-rights` (sent back at 20:58 with one
+  question). `pick-process` and `sweep-head` run. No chip design exists yet.
 
 ## Plan
 
@@ -91,6 +92,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 19:55 | F23: the checker of `profile-ranges` took 35 minutes, and nothing shows for what | A checker's trace is cut down to the names of its steps, so that no maker can read the hidden test | The trace now also says how many seconds a slow step took, still nothing of its content |
 | 20:07 | `set-targets` lowered the speed from 1,000 to 650 tokens per second. The owner had named the 1,000 | One token takes 957 us in the slow corner, and every target has to clear by 1.5 times. The order's list "give up first" names tokens/s, so the maker was allowed to. But the time comes from two cheap design choices in `physics-budget`: only 32 digital units for the 8 blocks (382 us), and a token lookup that reads 256 times one after the other (427 us) | Both tasks sent back at 20:08 with that reason: more units, a faster lookup, about 660 us in the slow corner; the 1,000 stays as long as area or energy can buy it |
 | 20:12 | F24: both agents worked on tasks that stand on a budget which had just been sent back | F20 only covered reruns. A first run was handed out to the second agent while a task it needs was being made again | A first run now also waits for such a task, as long as there is other work. The test was seen to fail without the rule |
+| 20:55 | The owner's 1,000 tokens per second are back: one token takes 569 us in the slow corner (957 before, 667 allowed) | `physics-budget` now uses 64 digital units and reads the token lookup from all 64 lines at once: 1.8 mm2 more | `set-targets` holds the 1,000 with a margin of 1.76 |
+| 20:58 | F25: `cost-schedule` had asked `clear-rights` whether weights in SRAM with shared multipliers are clear of patents. The question was marked done at once, and nobody answered it | A question to another task only linked the two. When the other one had posted already, that old result counted as the answer | A question to a task whose result the asker had read already now sends that task back with the question (at most twice for each pair), and stays open until it posts again. The lost question was sent to `clear-rights` by hand |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).

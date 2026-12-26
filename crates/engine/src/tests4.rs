@@ -851,6 +851,46 @@ fn test_a_request_for_what_another_task_makes_links_the_two_and_starts_no_lab_ta
 }
 
 #[test]
+fn test_a_question_to_a_task_that_had_posted_already_sends_it_back() {
+    // cost-schedule had read clear-rights and asked for more. It was marked done at once and nobody answered (F25)
+    let kit = eng();
+    let oid = new_order(&kit);
+    for tid in ["survey-prior", "clear-rights"] {
+        lease(&kit, &oid, tid, "loop-01");
+        post_task(&kit, &oid, tid);
+    }
+    let ask = |title: &str| {
+        lease(&kit, &oid, "cost-schedule", "loop-01");
+        let request = json!([{"kind": "answer", "title": title, "detail": "The blocks are in SRAM.", "made_by": "clear-rights"}]);
+        post_with(&kit, &oid, "cost-schedule", "loop-01", json!(1), json!({"requests": request}));
+        let entries = kit.store.entries(&oid, "requests", Find::default()).unwrap();
+        entries.into_iter().find(|e| e.value["title"] == title).expect("the request").value
+    };
+    // it had not read clear-rights yet: the two are linked, and it reads the result that is there
+    assert_eq!(ask("Is the licence clear?")["status"], "done");
+    assert!(!kit.state(&oid, "clear-rights").unwrap().stale);
+    // now it has read it, and asks for more
+    assert_eq!(ask("Are weights in SRAM clear?")["status"], "planned");
+    let st = kit.state(&oid, "clear-rights").unwrap();
+    assert!(st.stale);
+    assert_eq!(st.reopened[0]["question"], "cost-schedule asks: Are weights in SRAM clear?");
+    assert_eq!(st.reopened[0]["argument"], "The blocks are in SRAM.");
+    assert!(said(&kit, &oid, "cost-schedule asked for Are weights in SRAM clear?. clear-rights had posted already, so it is sent back \
+                              with the question."));
+    lease(&kit, &oid, "clear-rights", "loop-01");
+    post_with(&kit, &oid, "clear-rights", "loop-01", json!(2), json!({}));
+    let entries = kit.store.entries(&oid, "requests", Find::default()).unwrap();
+    assert!(entries.iter().filter(|e| e.value["from_task"] == "cost-schedule").all(|e| e.value["status"] == "done"));
+    assert!(kit.state(&oid, "cost-schedule").unwrap().stale, "it reads the answer");
+    // two questions of one task may do that, no more
+    ask("A second question?");
+    lease(&kit, &oid, "clear-rights", "loop-01");
+    post_with(&kit, &oid, "clear-rights", "loop-01", json!(3), json!({}));
+    ask("A third question?");
+    assert!(!kit.state(&oid, "clear-rights").unwrap().stale);
+}
+
+#[test]
 fn test_a_request_to_a_task_that_stands_on_the_one_that_asks_is_only_noted() {
     // They would wait for each other.
     let kit = eng();
