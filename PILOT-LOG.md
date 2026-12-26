@@ -133,7 +133,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 01:38 | `plan-time` passed on try 2 ($3.27): one die of 384 mm2, 431 us, 71.6 uJ, 0.973 (0.966 with all analog errors 1.25 times as large). Its simulations now take under 1.3 s each | | All three plans exist; `plan-charge` and `plan-current` have to be made again with the patent rules |
 | 01:38 | The council for `allow-round` decided: the accuracy has to hold in 95% of the simulated chips | | |
 | 01:42 | Restarted with F28, F29 and F30. Checked on the running agents: each has its own folder, the shared one is closed | | |
-| 01:27 | Open: the factory's own test of a whole order failed once in the full suite (it checks that a usage limit makes the order wait), and passed 5 times of 5 when repeated, three of them on a very slow computer | Not known yet | The test now prints its values, so that the next failure shows the cause |
+| 01:27 | Open: the factory's own test of a whole order failed once in the full suite (it checks that a usage limit makes the order wait), and passed 5 times of 5 when repeated, three of them on a very slow computer | Most likely the test's own fault: its four pretended outages can all hit single council seats, and a council goes on when two of three seats work, as it should. Then the order never waits (read from the code, not seen again) | The test now keeps the service away until the order has waited |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the

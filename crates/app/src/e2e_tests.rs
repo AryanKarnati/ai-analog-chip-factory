@@ -339,9 +339,10 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
         if snap["order"]["status"] != OrderStatus::Running.as_str() {
             break;
         }
-        if snap["counts"]["done"].as_i64().unwrap_or(0) >= 8 && !left_out {
-            // the service goes away for a few calls
-            left_out = true;
+        left_out |= !snap["hold"].is_null();
+        let gone = snap["counts"]["done"].as_i64().unwrap_or(0) >= 8 && !left_out;
+        if gone && std::fs::read_dir(&away).unwrap().next().is_none() {
+            // the service goes away for a few calls, until the order waits: a council that loses one seat of three does not
             for i in 0..4 {
                 std::fs::write(away.join(i.to_string()), "").unwrap();
             }
