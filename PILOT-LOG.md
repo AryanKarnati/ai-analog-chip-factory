@@ -11,7 +11,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
   task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
-- 18:25: the factory was restarted with all repairs up to F22. `set-targets` was sent back, because it still demanded 99%.
+- 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
 - 20:55: 15 of 65 tasks are done for about $113 (order limit $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (251 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `cost-schedule`, `clear-rights` (sent back at 20:58 with one
@@ -94,6 +94,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 20:12 | F24: both agents worked on tasks that stand on a budget which had just been sent back | F20 only covered reruns. A first run was handed out to the second agent while a task it needs was being made again | A first run now also waits for such a task, as long as there is other work. The test was seen to fail without the rule |
 | 20:55 | The owner's 1,000 tokens per second are back: one token takes 569 us in the slow corner (957 before, 667 allowed) | `physics-budget` now uses 64 digital units and reads the token lookup from all 64 lines at once: 1.8 mm2 more | `set-targets` holds the 1,000 with a margin of 1.76 |
 | 20:58 | F25: `cost-schedule` had asked `clear-rights` whether weights in SRAM with shared multipliers are clear of patents. The question was marked done at once, and nobody answered it | A question to another task only linked the two. When the other one had posted already, that old result counted as the answer | A question to a task whose result the asker had read already now sends that task back with the question (at most twice for each pair), and stays open until it posts again. The lost question was sent to `clear-rights` by hand |
+| 21:09 | `clear-rights` answered: weights in SRAM with shared multipliers are clear of patents under rules R12, R15 to R20 and R22 (51 patents looked at). The narrow point is Google's US11727259B2: rule R16 | | The rules now name the part of the chip they are for |
+| 21:09 | `pick-process` failed try 1: 291.8 mm2 times the council's margin of 1.3 is 379.4, just under the 380 of `set-targets`, but pads, seal ring and gaps were left out | The work was wrong, not the test. But the 380 is a number of `set-targets`, not of the order, which sets no limit on area | Try 2 runs. If it cannot meet the 380, `set-targets` has to say where the 380 comes from |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
