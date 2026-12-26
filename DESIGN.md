@@ -651,6 +651,10 @@ programs, the process kits, the order's model). Checked live on 2026-12-21 with 
 was refused; inside the sandbox a script could not read a denied file by any path, read the rest of the home folder or
 `/mnt`, start a Windows program, reach a local server or the network, or write outside its folder. The lab Python,
 ngspice, KLayout and a process kit still worked.
+Each call has a private folder for its temporary files, `/tmp/factory-agents/<pid>-<random>` (`CLAUDE_CODE_TMPDIR`; its
+shell gets `TMPDIR` from it), which is removed when the call ends. The folders of the other calls and Claude Code's shared
+`/tmp/claude-<uid>` are denied: before 2026-12-26 all agents shared that one, so one could read what a checker left there,
+or overwrite another's files. `/tmp` itself stays open, because the sandbox's way to the network is a socket in it.
 
 **L. Unlike approaches.** Each approach of a try gets its own steer (`APPROACHES[a]` (agents/src/prompts/parts.rs)), so they differ by
 design: the most direct proven route; a different topology, algorithm or source; a search or optimizer; backwards from

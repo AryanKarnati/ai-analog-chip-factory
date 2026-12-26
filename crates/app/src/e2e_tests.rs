@@ -383,13 +383,15 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     let roles: HashSet<&str> = calls.iter().filter_map(|c| c["role"].as_str()).collect();
     assert_eq!(roles, HashSet::from(["maker", "checker", "redteam", "council"]));
     if probe.sandbox_available() {
-        // every agent reads its folder, the lab, the kits and the model, no more
+        // every agent reads its folder, its own temporary files, the lab, the kits and the model, no more
         let mut needs: HashSet<String> = HashSet::new();
         for n in machine.test_needs(Some(&store.get_order(&oid).unwrap().unwrap().form)) {
             needs.insert(n.clone());
             needs.insert(std::fs::canonicalize(&n).map_or(n, |p| p.display().to_string()));
         }
         needs.insert(machine.agent_bin().display().to_string());
+        let temps = std::fs::canonicalize(std::env::temp_dir()).unwrap().join("factory-agents").display().to_string();
+        let mut own: Vec<Vec<String>> = Vec::new(); // of each call: what it may read under the folder of temporary files
         let reads: HashSet<(String, Vec<String>)> = calls
             .iter()
             .filter(|c| !c["reads"].as_array().is_some_and(|a| a.is_empty()))
@@ -398,6 +400,7 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
                     Some(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
                     None => vec!["no limit".into()],
                 };
+                own.push(list.extract_if(.., |path| path.starts_with(&temps)).collect());
                 list.sort();
                 (c["role"].as_str().unwrap_or_default().to_string(), list)
             })
@@ -406,7 +409,9 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
         want_list.sort();
         let want: HashSet<(String, Vec<String>)> =
             ["maker", "checker", "redteam"].iter().map(|r| (r.to_string(), want_list.clone())).collect();
-        assert!(!want_list.is_empty() && reads == want);
+        assert!(!want_list.is_empty() && reads == want, "{reads:?}");
+        assert!(own.iter().all(|paths| paths.len() == 1), "{own:?}");
+        assert_eq!(own.iter().collect::<HashSet<_>>().len(), own.len(), "no two calls share a folder");
     }
     // a wrong first try is caught, journaled as a case, and put right
     let wrong: HashSet<&str> = calls.iter().filter(|c| py::truthy(&c["wrong"])).filter_map(|c| c["task"].as_str()).collect();

@@ -9,6 +9,7 @@
 //! Its allow rules name only the tools the role needs; its deny rules keep the agent out of the call's denied paths
 //! and the person's secret paths. With the sandbox (bwrap and socat) reading is an allow-list: the agent's own folder,
 //! the system's programs, and for its shell the call's read_paths. Anything not allowed is refused without asking.
+//! Its temporary files go to a folder of the call's own, which no other agent can read and which goes with the call.
 //!
 //! A service that cannot work (usage limit, login, outage, no network) is not a failed try: the result comes back
 //! with unavailable set (DESIGN §5.5 E). The job's memory is kept inside its limit by the guard (DESIGN-RUST.md §3).
@@ -24,7 +25,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -33,7 +34,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
-use std::{env, iter};
+use std::{env, iter, process};
+use tempfile::TempDir;
 
 const TOOLS_WRITE: &str = "Bash,Read,Write,Edit,Glob,Grep"; // maker and checker
 const TOOLS_READ: &str = "Read,Glob,Grep"; // red team reads files, runs nothing
@@ -45,6 +47,7 @@ const JOIN_WAIT: f64 = 5.0; // after the program has ended, the helper threads a
 const MIN_BUDGET_USD: f64 = 0.01;
 const STDERR_KEEP: usize = 64 * 1024; // only the end of stderr is ever needed
 const SOCKETS: &str = "/run"; // where the computer's services listen; Claude Code's own read block leaves it open
+const TEMP_ROOT: &str = "factory-agents"; // in the temp folder: here every call has a folder for its temporary files
 const SIGKILL: i32 = 9;
 const EXIT_KILLED: i32 = 137; // the shell's code for a program stopped with SIGKILL
 
@@ -99,7 +102,7 @@ impl ClaudeCodeBackend {
     }
 
     /// The call's own try: the program, the settings file, and the process. Never fails: what goes wrong is in the result.
-    fn execute(&self, call: &AgentCall, exe: &str, transcript: &Path, settings_path: &Path,
+    fn execute(&self, call: &AgentCall, exe: &str, transcript: &Path, settings_path: &Path, temp: &Path,
                on_event: Option<&(dyn Fn(&str) + Sync)>) -> AgentResult {
         let transcript_text = transcript.to_string_lossy().into_owned();
         let mut log = match OpenOptions::new().create(true).append(true).open(transcript) {
@@ -122,6 +125,7 @@ impl ClaudeCodeBackend {
         let started = Instant::now();
 
         let mut vars = self.machine.agent_env();
+        vars.insert("CLAUDE_CODE_TMPDIR".into(), temp.to_string_lossy().into_owned()); // its shell gets TMPDIR from this
         if call.role != "council" {
             for (name, value) in thread_vars(&self.guard) {
                 vars.entry(name.to_string()).or_insert(value);
@@ -174,7 +178,12 @@ impl AgentBackend for ClaudeCodeBackend {
             return stopped(SANDBOX_MISSING.into(), 0.0, &transcript_text);
         }
         let sandbox_ok = mode != "off" && self.machine.sandbox_available();
-        let settings = settings_for(call, &self.settings.sandbox_domains, &self.machine, sandbox_ok);
+        // Dropped after the job has stopped every program of the call.
+        let temp = match own_temp(&env::temp_dir().join(TEMP_ROOT)) {
+            Ok(dir) => dir,
+            Err(e) => return stopped(format!("could not make a folder for temporary files: {e}"), 0.0, &transcript_text),
+        };
+        let settings = settings_for(call, &self.settings.sandbox_domains, &self.machine, sandbox_ok.then_some(temp.path()));
 
         let Some(exe) = self.claude_program() else {
             return AgentResult { unavailable: true, ..stopped(NOT_INSTALLED.into(), 0.0, &transcript_text) };
@@ -185,7 +194,7 @@ impl AgentBackend for ClaudeCodeBackend {
             Ok(file) => file,
             Err(e) => return stopped(format!("could not write the settings file: {e}"), 0.0, &transcript_text),
         };
-        self.execute(call, &exe, &transcript, &settings_file.0, on_event)
+        self.execute(call, &exe, &transcript, &settings_file.0, temp.path(), on_event)
     }
 }
 
@@ -253,32 +262,41 @@ fn denied_paths(call: &AgentCall, machine: &Machine) -> Vec<String> {
     unique(call.deny_paths.iter().cloned().chain(machine.secret_paths()))
 }
 
-/// The --settings object for one call: allow and deny rules, and the sandbox block when it applies (`sandbox_ok`: the
-/// machine has bubblewrap and socat, and mode is not "off").
-fn settings_for(call: &AgentCall, domains: &[String], machine: &Machine, sandbox_ok: bool) -> Value {
+/// The --settings object for one call: allow and deny rules, and the sandbox block when it applies. `boxed` is the call's
+/// folder for temporary files when it does: the machine has bubblewrap and socat, and mode is not "off".
+fn settings_for(call: &AgentCall, domains: &[String], machine: &Machine, boxed: Option<&Path>) -> Value {
     let denied = denied_paths(call, machine);
     let mut settings = json!({"permissions": {"allow": allow_rules(call), "deny": deny_rules(&denied)}});
-    if sandbox_ok {
+    if let Some(temp) = boxed {
         settings["permissions"]["blockReadsOutsideWorkingDirectories"] = json!(true); // Claude Code 2.1.257 or later
-        settings["sandbox"] = sandbox_block(call, &denied, domains, machine);
+        settings["sandbox"] = sandbox_block(call, &denied, domains, machine, temp);
     }
     settings
 }
 
 /// The sandbox block: what the shell may read and what it may not, and the network domains it may reach.
-fn sandbox_block(call: &AgentCall, denied: &[String], domains: &[String], machine: &Machine) -> Value {
+fn sandbox_block(call: &AgentCall, denied: &[String], domains: &[String], machine: &Machine, temp: &Path) -> Value {
     // a council seat may read nothing and has no shell, so it gets no launchers either
     let shown: Vec<String> = if call.read_paths.is_empty() {
         Vec::new()
     } else {
         call.read_paths.iter().cloned().chain([machine.agent_bin().to_string_lossy().into_owned()]).collect()
     };
-    let readable = unique(shown.iter().flat_map(|raw| [raw.clone(), realpath(Path::new(raw)).to_string_lossy().into_owned()]));
+    let mut readable =
+        unique(shown.iter().flat_map(|raw| [raw.clone(), realpath(Path::new(raw)).to_string_lossy().into_owned()]));
     let mut shut: Vec<String> = denied.iter().map(|p| realpath(Path::new(p)).to_string_lossy().into_owned()).collect();
     let workdir = realpath(Path::new(&call.workdir));
-    let reachable = iter::once(workdir.as_path()).chain(readable.iter().map(Path::new)).any(|p| p.starts_with(SOCKETS));
-    if !reachable {
-        shut.push(SOCKETS.to_string());
+    // The temp folder itself stays open, because the sandbox's way to the network is a socket in it. What other agents
+    // and other sessions of Claude Code keep there is shut, and the call's own folder is open again.
+    let temps = temp.parent().map(realpath).into_iter().chain([claude_temp()]);
+    for folder in iter::once(PathBuf::from(SOCKETS)).chain(temps) {
+        let reachable = iter::once(workdir.as_path()).chain(readable.iter().map(Path::new)).any(|p| p.starts_with(&folder));
+        if !reachable {
+            shut.push(folder.to_string_lossy().into_owned());
+        }
+    }
+    if call.role != "council" {
+        readable.push(realpath(temp).to_string_lossy().into_owned());
     }
     json!({
         "enabled": true,
@@ -288,6 +306,33 @@ fn sandbox_block(call: &AgentCall, denied: &[String], domains: &[String], machin
         "filesystem": {"denyRead": shut, "allowRead": readable},
         "network": {"allowedDomains": domains},
     })
+}
+
+/// Where Claude Code keeps the temporary files of every session that has no folder of its own.
+fn claude_temp() -> PathBuf {
+    // SAFETY: getuid only returns a number.
+    let user = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/claude-{user}"))
+}
+
+/// A new private folder in `root` for one call's temporary files, removed when the value is dropped. Its name starts
+/// with this process's id. What a factory that was killed left behind goes first.
+fn own_temp(root: &Path) -> io::Result<TempDir> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    for old in fs::read_dir(root)?.flatten() {
+        let name = old.file_name().to_string_lossy().into_owned();
+        let left = name.split_once('-').and_then(|(pid, _)| pid.parse::<u32>().ok()).is_some_and(|pid| !process_lives(pid));
+        if left {
+            let _ = fs::remove_dir_all(old.path()); // another call may be removing it too
+        }
+    }
+    // short: the path of a socket has at most 108 characters
+    let prefix = format!("{}-", process::id());
+    tempfile::Builder::new().prefix(&prefix).rand_bytes(8).permissions(Permissions::from_mode(0o700)).tempdir_in(root)
+}
+
+fn process_lives(pid: u32) -> bool {
+    Path::new("/proc").join(pid.to_string()).exists()
 }
 
 fn unique(items: impl IntoIterator<Item = String>) -> Vec<String> {

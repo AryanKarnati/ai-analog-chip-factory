@@ -13,6 +13,18 @@ use std::fs;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+/// The folder for temporary files that a test names when it asks only for the settings.
+const TEMP: &str = "/tmp/factory-agents/1-test";
+
+/// The folders that the sandbox shuts for every agent, besides the denied ones.
+fn always_shut() -> Vec<String> {
+    vec!["/run".into(), "/tmp/factory-agents".into(), claude_temp().display().to_string()]
+}
+
+fn shut_with(denied: &[&Path]) -> Vec<String> {
+    denied.iter().map(|p| p.display().to_string()).chain(always_shut()).collect()
+}
+
 fn fake_claude() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake_claude.py").canonicalize().expect("tests/fake_claude.py")
 }
@@ -752,7 +764,7 @@ fn test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist() {
     let mut call = maker(&rig.folder("work"));
     call.deny_paths = vec![folder.display().to_string()];
     let s = settings("auto", &["pypi.org"]);
-    let sent = settings_for(&call, &s.sandbox_domains, &rig.machine, true);
+    let sent = settings_for(&call, &s.sandbox_domains, &rig.machine, Some(Path::new(TEMP)));
     let f = folder.canonicalize().expect("folder");
     let work = rig.folder("work").canonicalize().unwrap_or(rig.folder("work"));
     assert_eq!(
@@ -771,7 +783,7 @@ fn test_auto_adds_the_sandbox_block_when_bwrap_and_socat_exist() {
                 "autoAllowBashIfSandboxed": true,
                 "allowUnsandboxedCommands": false,
                 "failIfUnavailable": true,
-                "filesystem": {"denyRead": [f.display().to_string(), "/run"], "allowRead": []},
+                "filesystem": {"denyRead": shut_with(&[&f]), "allowRead": [TEMP]},
                 "network": {"allowedDomains": ["pypi.org"]},
             },
         })
@@ -800,16 +812,17 @@ fn test_in_the_sandbox_reading_is_an_allow_list() {
     std::os::unix::fs::symlink(&kit, &link).expect("link");
     let mut call = maker(&rig.folder("work"));
     call.read_paths = vec![kit.display().to_string(), link.display().to_string()];
-    let sent = settings_for(&call, &[], &rig.machine, true);
+    let sent = settings_for(&call, &[], &rig.machine, Some(Path::new(TEMP)));
     let kit_abs = kit.canonicalize().expect("kit");
     let bin = rig.machine.agent_bin().display().to_string();
-    let allowed = unique([kit.display().to_string(), link.display().to_string(), kit_abs.display().to_string(), bin]);
+    let named = [kit.display().to_string(), link.display().to_string(), kit_abs.display().to_string(), bin, TEMP.into()];
+    let allowed = unique(named);
     assert_eq!(sent["permissions"]["blockReadsOutsideWorkingDirectories"], json!(true));
-    assert_eq!(sent["sandbox"]["filesystem"], json!({"denyRead": ["/run"], "allowRead": allowed}));
+    assert_eq!(sent["sandbox"]["filesystem"], json!({"denyRead": always_shut(), "allowRead": allowed}));
     // a kit on a drive under /run stays readable: a denied folder would hide it for good
     call.read_paths = vec!["/run/media/disk/kit".into()];
-    let sent = settings_for(&call, &[], &rig.machine, true);
-    assert_eq!(sent["sandbox"]["filesystem"]["denyRead"], json!([]));
+    let sent = settings_for(&call, &[], &rig.machine, Some(Path::new(TEMP)));
+    assert_eq!(sent["sandbox"]["filesystem"]["denyRead"], json!(always_shut()[1..]));
 }
 
 #[test]
@@ -820,7 +833,7 @@ fn test_off_never_sends_the_sandbox_block() {
     let res = run_with(&rig, &call, "off");
     assert!(res.ok, "{:?}", res.error);
     assert!(rig.last()["settings"].get("sandbox").is_none());
-    let sent = settings_for(&call, &[], &rig.machine, false);
+    let sent = settings_for(&call, &[], &rig.machine, None);
     assert!(sent.get("sandbox").is_none());
 }
 
@@ -842,7 +855,7 @@ fn test_required_with_missing_programs_fails_without_starting_the_cli() {
 fn test_required_with_programs_present_sends_the_sandbox() {
     let rig = Rig::new(&[]);
     let call = maker(&rig.folder("req-ok"));
-    let sent = settings_for(&call, &[], &rig.machine, true);
+    let sent = settings_for(&call, &[], &rig.machine, Some(Path::new(TEMP)));
     assert_eq!(sent["sandbox"]["failIfUnavailable"], json!(true));
 }
 
@@ -857,14 +870,14 @@ fn test_secret_paths_join_the_deny_rules_and_the_sandbox_denial() {
     let mut call = maker(&rig.folder("work"));
     call.deny_paths = vec![folder.display().to_string(), secret.display().to_string()];
     let s_abs = secret.canonicalize().expect("secret");
-    let sent = settings_for(&call, &[], &rig.machine, true);
+    let sent = settings_for(&call, &[], &rig.machine, Some(Path::new(TEMP)));
     let deny = sent["permissions"]["deny"].as_array().expect("deny").clone();
     assert!(deny.contains(&json!(format!("Read(/{}/**)", s_abs.display()))));
     let once = deny.iter().filter(|r| **r == json!(format!("Read(/{})", s_abs.display()))).count();
     assert_eq!(once, 1, "a path given twice is denied once");
     assert_eq!(
         sent["sandbox"]["filesystem"]["denyRead"],
-        json!([folder.canonicalize().expect("folder").display().to_string(), s_abs.display().to_string(), "/run"])
+        json!(shut_with(&[&folder.canonicalize().expect("folder"), &s_abs]))
     );
 }
 
@@ -1194,4 +1207,50 @@ fn test_deny_rules_follow_links_and_dots_as_python_does() {
     assert_eq!(kept, dir.path().canonicalize().expect("dir").join("kept"));
     assert!(rules.contains(&format!("Read(/{})", dangling.display())));
     assert!(rules.contains(&format!("Read(/{})", kept.display())));
+}
+
+#[test]
+fn test_every_call_has_a_folder_of_its_own_for_temporary_files() {
+    // All agents once shared Claude Code's folder in /tmp: one could read or overwrite what another had put there.
+    let tools = sandbox_tools(&["bwrap", "socat"]);
+    let path = path_with_tools(&tools);
+    let body = format!("echo old > \"$CLAUDE_CODE_TMPDIR/note\"; ls -ld \"$CLAUDE_CODE_TMPDIR\" > \"$STUB_DIR/mode\"\n{RESULT_LINE}");
+    let rig = stub_rig(&body, Some(&path));
+    let mut seen = Vec::new();
+    for name in ["one", "two"] {
+        let res = run_with(&rig, &maker(&rig.folder(name)), "auto");
+        assert!(res.ok, "{:?}", res.error);
+        let env = stub_out(&rig, "env");
+        let own = env.lines().find_map(|l| l.strip_prefix("CLAUDE_CODE_TMPDIR=")).expect("a temp folder in the environment");
+        assert!(stub_out(&rig, "mode").starts_with("drwx------"), "only its owner may look into it");
+        assert!(!Path::new(own).exists(), "it goes with the call");
+        let own_abs = realpath(Path::new(own));
+        let shared = own_abs.parent().expect("the folder of all calls").display().to_string();
+        let files = stub_settings(&rig)["sandbox"]["filesystem"].clone();
+        let has = |key: &str, path: &str| files[key].as_array().expect("paths").contains(&json!(path));
+        assert!(has("denyRead", &shared) && has("denyRead", &claude_temp().display().to_string()), "{files}");
+        assert!(has("allowRead", &own_abs.display().to_string()), "{files}");
+        seen.push(own.to_string());
+    }
+    let seat = cc_call(&rig.folder("seat"), "council", 60.0, false, None, None);
+    let sent = settings_for(&seat, &[], &rig.machine, Some(Path::new(TEMP)));
+    assert_eq!(sent["sandbox"]["filesystem"]["allowRead"], json!([]), "a council seat reads nothing");
+    assert_ne!(seen[0], seen[1]);
+}
+
+#[test]
+fn test_temporary_files_of_a_killed_factory_are_removed() {
+    let dir = tempfile::tempdir().expect("a temp folder");
+    let root = dir.path().join("agents");
+    let mine = own_temp(&root).expect("a folder");
+    let mut ended = Command::new("true").spawn().expect("a program");
+    let dead = root.join(format!("{}-left", ended.id()));
+    ended.wait().expect("it ends");
+    let other = root.join("notes");
+    for folder in [&dead, &other] {
+        fs::create_dir_all(folder.join("deep")).expect("folder");
+    }
+    let next = own_temp(&root).expect("a second folder");
+    assert!(!dead.exists(), "its factory no longer runs");
+    assert!(mine.path().exists() && next.path().exists() && other.exists(), "what lives or has another name stays");
 }
