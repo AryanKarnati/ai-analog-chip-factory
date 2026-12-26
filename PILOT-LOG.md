@@ -12,6 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
+- 22:00: `clear-rights` runs again with two corrections (the scales of the head; the real token lookup). `cost-schedule` and
+  `pick-process` wait for it. After it: send `physics-budget` back for the scales, and for the lookup if the rules need it. The
+  agreement has to be measured again then, because the margin above 0.95 may be small.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -102,6 +105,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 21:36 | `physics-budget` does not say where the scales of the head are held, or how a score is multiplied by its scale | It was only noticed when `cost-schedule` had to put a price on it | Open: once `clear-rights` has answered, send `physics-budget` back to put the allowed way into area, time and accuracy, for the score and for the lookup |
 | 21:52 | `clear-rights` failed try 1 on the scales: one way to hold them was not checked against patents on its own kind of storage | The hidden test caught a real gap in the search | The checker wrote the point into the open test; try 2 runs |
 | 21:57 | `clear-rights` failed try 2: the export-control sum took 10 bits as the widest multiplier input, but the digital blocks use 12 | An old number was left in its script when the blocks became digital | The red team's case is now in the open test; try 3 runs |
+| 22:00 | **My mistake.** `clear-rights` wrote rules (R21, R26) for a token lookup that `physics-budget` does not use, and R21 forbids the one it does use. `cost-schedule` then priced another lookup: 19.9 mm2 more, and an agreement of 0.957 on average and 0.9505 in the worst draw, against a floor of 0.95 | My note of 20:56 said the lookup reads the array "from its other side". I had not checked that. The budget drives all 64 input lines in 64 plus and minus patterns and adds up the readings of the token's own output | Sent back at 22:00 with the budget's own words, and as an open question: the lookup may really be too close to a patent (US8918351B2 combines readings of every row). Three lookups are to be judged. From now on I quote the source word for word when I send a task back |
+| 21:59 | `sweep-l01-08` passed: layer 3 of the blueprint is the weakest; most layers bear weight noise of about 0.003 of full scale, need 8 bits, and bear very few dead cells | | The digital blocks use 12 bits, so they are well inside |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
