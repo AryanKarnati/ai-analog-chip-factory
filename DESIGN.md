@@ -558,6 +558,11 @@ disagrees. They come from a second read of the blueprint against the code, and f
   "{task} wants to change the ruler {name}: {description}", options `RULER_OPTIONS`, context: old file, new file and
   the posted tasks that use the ruler). "accept the change" → `engine.change_ruler`, and the try's own tools folder
   and expected hash are refreshed. The council's `reopen` list names the tasks to test again.
+- **An update of the factory itself** may bring a new version of a tool in `assets/tools`. An order keeps the checksums from
+  the day it was placed, so `engine.check_own_tools` looks at every start of an order, before a loop works on it: where the
+  page still points to the factory's own file and the checksum differs, the page takes the new one, an event says so, and
+  every posted task that lists the tool is tested again. It never looks while agents work, and a ruler that the checker,
+  its builder or the council put on the page is left alone. So change `assets/tools` only together with a restart.
 - A maker tool marked missing is built by the first maker that needs it: it writes `outputs/<tool>.py` and lists it
   under `tools`.
 - `search-papers` is the agents' own web search: its tools entry is `ready` with path None and description "Agents

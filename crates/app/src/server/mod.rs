@@ -59,6 +59,7 @@ impl App {
     pub fn start(&self, loops: bool) -> factory_core::Result<()> {
         self.factory.engine.recover()?;
         for id in self.factory.engine.running_orders()? {
+            self.factory.engine.check_own_tools(&id)?;
             self.factory.check_machine_soon(&id);
         }
         if loops {

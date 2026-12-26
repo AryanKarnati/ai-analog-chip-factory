@@ -463,6 +463,60 @@ fn test_a_changed_ruler_tests_every_posted_task_that_lists_it_in_one_event() {
 }
 
 #[test]
+fn test_an_update_of_the_factory_brings_its_own_ruler_into_an_order_that_runs() {
+    // F31: the order had locked the ruler as it was when the order was placed, so every later try failed its test with
+    // "A ruler was changed" although nobody had touched it.
+    let sha = std::sync::Arc::new(std::sync::Mutex::new("old".to_string()));
+    let now = sha.clone();
+    let kit = eng_with_tools(Settings::default(), move |bp| {
+        std::sync::Arc::new(OwnTool { rest: FakeTools(bp), name: "trace-requirements", sha: now })
+    });
+    let oid = new_order(&kit);
+    let mut d = kit.task_def(&oid, "trace-ops").unwrap(); // so one posted task was judged with the ruler
+    d.tools.push("trace-requirements".into());
+    kit.store.update_order_task(&oid, &d).unwrap();
+    kit.forget_graph(&oid);
+    work(&kit, &oid, &[]);
+    for done in ["trace-ops", "define-evals"] {
+        assert!(kit.state(&oid, done).unwrap().result_version >= 1, "{done}");
+    }
+    let locked = || kit.store.latest(&oid, "tools", "trace-requirements").unwrap().unwrap();
+
+    // nothing changed: nothing is written, and nothing is said
+    let before = messages(&kit, &oid).len();
+    assert!(kit.check_own_tools(&oid).unwrap().is_empty());
+    assert_eq!((locked().version, messages(&kit, &oid).len()), (1, before));
+
+    *sha.lock().unwrap() = "new".into();
+    assert_eq!(kit.check_own_tools(&oid).unwrap(), ["trace-requirements"]);
+    assert_eq!((locked().value["sha256"].as_str(), locked().author.as_str()), (Some("new"), "factory"));
+    assert_eq!(messages(&kit, &oid)[before..], ["The factory was updated. New version of its own tools: trace-requirements. \
+                                                 What they judged is tested again: trace-ops."]);
+    assert!(kit.state(&oid, "trace-ops").unwrap().stale);
+    assert!(!kit.state(&oid, "define-evals").unwrap().stale); // it never used the ruler
+    assert!(kit.check_own_tools(&oid).unwrap().is_empty()); // said once
+}
+
+#[test]
+fn test_an_update_of_the_factory_leaves_a_ruler_that_was_changed_in_the_order_alone() {
+    let sha = std::sync::Arc::new(std::sync::Mutex::new("old".to_string()));
+    let now = sha.clone();
+    let kit = eng_with_tools(Settings::default(), move |bp| {
+        std::sync::Arc::new(OwnTool { rest: FakeTools(bp), name: "trace-requirements", sha: now })
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let oid = new_order(&kit);
+    claim_post(&kit, &oid, "trace-ops");
+    let src = tmp.path().join("check_trace.py");
+    std::fs::write(&src, "print('{}')\n").unwrap();
+    assert!(kit.change_ruler(&oid, "freeze-spec", "trace-requirements", &src, "Stricter.", &json!({"id": 7, "reopen": []})).unwrap());
+    let voted = kit.store.latest(&oid, "tools", "trace-requirements").unwrap().unwrap().value;
+    *sha.lock().unwrap() = "new".into();
+    assert!(kit.check_own_tools(&oid).unwrap().is_empty());
+    assert_eq!(kit.store.latest(&oid, "tools", "trace-requirements").unwrap().unwrap().value, voted);
+}
+
+#[test]
 fn test_a_tool_version_change_reruns_the_tasks_whose_redo_says_so() {
     // Part 5. flow-check's redo says a tool version changes, and it lists read-pdk, so it goes stale.
     let kit = eng();

@@ -151,6 +151,58 @@ impl Engine {
         Ok(out)
     }
 
+    /// The factory's own tools may have a new version since the order locked them: the factory was updated in between. The
+    /// order's page takes the new version, and every posted task that lists the tool is tested again with it. A tool that a
+    /// task, the checker or the council put on the page is left alone. Called only when an order starts, never while its
+    /// agents work, so the lock on a ruler holds as before (DESIGN 5.5 A). Returns the tools that changed.
+    pub fn check_own_tools(&self, order_id: &str) -> Result<Vec<String>> {
+        let own = self.tools.seed_entries()?;
+        self.change(order_id, || {
+            let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+            let mut changed = vec![];
+            for seed in &own {
+                let (name, path, sha) = (text(seed.get("name")), text(seed.get("path")), text(seed.get("sha256")));
+                let mut value = self.tool_entry(order_id, &name)?;
+                let locked = text(value.get("sha256"));
+                if path.is_empty() || sha.is_empty() || locked.is_empty() || locked == sha || text(value.get("path")) != path {
+                    continue;
+                }
+                value.insert("sha256".into(), json!(sha));
+                value.insert("description".into(), seed.get("description").cloned().unwrap_or(Value::Null));
+                value.insert("changed_by".into(), json!("update"));
+                self.store.put_entry(order_id, "tools", &name, &Value::Object(value), Put::by("factory"))?;
+                changed.push(name);
+            }
+            if changed.is_empty() {
+                return Ok(changed);
+            }
+            self.refresh(order_id)?;
+            let graph = self.graph(order_id)?;
+            let mut judged = vec![];
+            for (tid, d) in &graph.tasks {
+                let mut st = self.store.get_state(order_id, tid)?;
+                if st.result_version < 1 || !changed.iter().any(|t| d.has_tool(t)) {
+                    continue;
+                }
+                if st.status == Status::Active {
+                    st.restart = true;
+                } else {
+                    st.stale = true;
+                }
+                self.store.save_state(&st)?;
+                judged.push(tid.clone());
+            }
+            let mut said = format!("The factory was updated. New version of its own tools: {}.", changed.join(", "));
+            if !judged.is_empty() {
+                said += &format!(" What they judged is tested again: {}.", judged.join(", "));
+            }
+            self.note_with(order_id, "tool", said, None, None, json!({"updated": changed.clone(), "tested": judged}))?;
+            self.mark(order_id);
+            self.refresh(order_id)?;
+            Ok(changed)
+        })
+    }
+
     /// Keeps what this computer runs (DESIGN 7.4). The first time it only stores them; a change reruns the tasks that care.
     pub fn check_machine(&self, order_id: &str, versions: &Value) -> Result<Vec<String>> {
         self.change(order_id, || {

@@ -29,6 +29,28 @@ impl Tools for FakeTools {
     }
 }
 
+/// `FakeTools` with one tool of the factory's own, whose file has the sha256 in `sha` right now.
+pub struct OwnTool {
+    pub rest: FakeTools,
+    pub name: &'static str,
+    pub sha: Arc<std::sync::Mutex<String>>,
+}
+
+impl Tools for OwnTool {
+    fn seed_entries(&self) -> Result<Vec<Value>> {
+        let mut all = self.rest.seed_entries()?;
+        for entry in all.iter_mut().filter(|e| e["name"] == self.name) {
+            entry["status"] = json!("ready");
+            entry["path"] = json!("/factory/assets/tools/own.py");
+            entry["sha256"] = json!(*self.sha.lock().unwrap());
+        }
+        Ok(all)
+    }
+    fn may_change(&self, task: &TaskDef, tool_name: &str) -> bool {
+        self.rest.may_change(task, tool_name)
+    }
+}
+
 /// An engine in a temp folder that goes away with it. Use it as the engine: `kit.claim(...)`.
 pub struct Kit {
     pub eng: Engine,
@@ -45,12 +67,15 @@ pub fn eng() -> Kit {
     eng_with(Settings::default())
 }
 pub fn eng_with(settings: Settings) -> Kit {
+    eng_with_tools(settings, |bp| Arc::new(FakeTools(bp)))
+}
+pub fn eng_with_tools(settings: Settings, tools: impl FnOnce(Arc<Blueprint>) -> Arc<dyn Tools>) -> Kit {
     let dir = tempfile::tempdir().unwrap();
     let bp = Arc::new(Blueprint::load(None).unwrap());
     let store = Arc::new(Store::open(&dir.path().join("f.sqlite")).unwrap());
     let runs = dir.path().join("runs");
     std::fs::create_dir_all(&runs).unwrap();
-    let eng = Engine::new(store, bp.clone(), &runs, Some(settings), Arc::new(FakeTools(bp))).unwrap();
+    let eng = Engine::new(store, bp.clone(), &runs, Some(settings), tools(bp)).unwrap();
     Kit { eng, dir }
 }
 

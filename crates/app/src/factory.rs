@@ -60,6 +60,7 @@ impl Factory {
 
     /// Sets an order running. A note that only said why it had been paused goes away.
     pub fn start_order(&self, id: &str) -> Result<()> {
+        self.engine.check_own_tools(id)?;
         self.engine.set_order_status(id, OrderStatus::Running, "")?;
         if self.store.get_order(id)?.is_some_and(|o| o.note.is_some_and(|n| n.ends_with(PRESS_START))) {
             self.store.update_order(id, OrderUpdate { note: Some(String::new()), ..OrderUpdate::default() })?;
@@ -156,6 +157,27 @@ mod tests {
                                  finished task is kept. Press Start to go on.");
         f.start_order(&live).unwrap();
         assert_eq!(note(&live), "");
+    }
+
+    #[test]
+    fn an_order_that_starts_again_after_an_update_accepts_the_factorys_new_rulers() {
+        // F31: check-rules got a new version six minutes after an order was placed, and every try that used it failed
+        let dir = tempfile::tempdir().unwrap();
+        let f = Factory::open(&dir.path().join("runs"), None, Machine::here(), Guard::off()).unwrap();
+        let id = f.engine.place_order(&order_form(&json!({"preset": "pilot"})).unwrap()).unwrap();
+        let mut old = f.store.latest(&id, "tools", "check-rules").unwrap().unwrap().value;
+        let real = old["sha256"].clone();
+        old["sha256"] = json!("0".repeat(64)); // the version the order had locked
+        f.store.put_entry(&id, "tools", "check-rules", &old, factory_core::store::Put::by("factory")).unwrap();
+        let problems = || {
+            let to = tempfile::tempdir().unwrap();
+            let got = f.tools.materialize(&id, &f.store, to.path(), &["check-rules".to_string()]).unwrap();
+            f.tools.verify_rulers(to.path(), &got.expected)
+        };
+        assert_eq!(problems(), ["check-rules (file changed)"]);
+        f.start_order(&id).unwrap();
+        assert!(problems().is_empty());
+        assert_eq!(f.store.latest(&id, "tools", "check-rules").unwrap().unwrap().value["sha256"], real);
     }
 
     #[test]

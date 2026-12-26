@@ -7,7 +7,7 @@ use crate::factory::Factory;
 use factory_agents::machine::Machine;
 use factory_core::contracts::OrderStatus;
 use factory_core::presets::order_form;
-use factory_core::store::OrderUpdate;
+use factory_core::store::{OrderUpdate, Put};
 use factory_core::util::now;
 use factory_guard::Guard;
 use serde_json::{Value, json};
@@ -357,6 +357,33 @@ fn test_a_restarted_server_checks_this_computer_for_running_orders_only() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(calls_made(&calls), before + 1);
     assert!(!stored(&waiting));
+}
+
+#[test]
+fn test_a_server_that_was_updated_brings_its_new_rulers_into_the_orders_when_they_run() {
+    // F31: a running order gets them before its loops start, a paused one when somebody presses Start
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let (machine, _) = fake_computer(dir.path(), "echo 'ngspice-43'");
+    let form = |name: &str| order_form(&json!({"preset": "pilot", "name": name})).unwrap();
+    let first = crate::server::App::new(Factory::open(&runs, None, machine.clone(), Guard::off()).unwrap(), &[]);
+    first.start(false).unwrap();
+    let ids = ["a", "b"].map(|name| first.factory.engine.place_order(&form(name)).unwrap());
+    first.factory.engine.set_order_status(&ids[1], OrderStatus::Paused, "").unwrap();
+    let mut ruler = first.factory.store.latest(&ids[0], "tools", "check-rules").unwrap().unwrap().value;
+    let new = ruler["sha256"].clone();
+    ruler["sha256"] = json!("0".repeat(64)); // as it was before the update
+    for id in &ids {
+        first.factory.store.put_entry(id, "tools", "check-rules", &ruler, Put::by("factory")).unwrap();
+    }
+    drop(first);
+
+    let second = crate::server::App::new(Factory::open(&runs, None, machine, Guard::off()).unwrap(), &[]);
+    second.start(false).unwrap();
+    let locked = |id: &str| second.factory.store.latest(id, "tools", "check-rules").unwrap().unwrap().value["sha256"].clone();
+    assert_eq!((locked(&ids[0]), locked(&ids[1])), (new.clone(), ruler["sha256"].clone()));
+    second.factory.start_order(&ids[1]).unwrap();
+    assert_eq!(locked(&ids[1]), new);
 }
 
 #[test]
