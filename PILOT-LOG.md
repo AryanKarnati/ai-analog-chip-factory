@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 02:42 (26th): 23 of 65 tasks are done for $215 (order limit $250). The factory runs with F28, F29 and F30 since 01:42; all
-  repairs are in service. `plan-charge` (with the patent rules) and `plan-test-yield` run. Next: `plan-current` again,
+- 02:48 (26th): 24 of 65 tasks are done for $218 (order limit $250). The factory runs with F28, F29 and F30 since 01:42; all
+  repairs are in service. `plan-charge` (with the patent rules) and `freeze-spec` run. Next: `plan-current` again,
   `seal-tests` and `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -139,6 +139,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 02:35 | **`allow-round` passed on try 1 ($2.93): 396 of 400 simulated dies reach the 0.95 floor**, 0.970 on average (the council's bar is 95% of the dies). The head's weights are rounded to 8 bits and corrected on calibration texts | It counts weight noise of 0.0024 and read noise of 0.0008, both above what `physics-budget` expects | Price: 278 lines get a spare copy, 18.8 mm2. Its die model is fast and digital outside the array |
 | 02:34 | `set-envelope`: the earlier result did not hold when it was tested again. The 3.3 V supply has no figure for its noise, although it now drives the analog array | A real gap: when the envelope was made, nobody knew yet that the array would hang on 3.3 V. The red team found it | The maker repairs it now. This is what the second check after `pick-process` is for |
 | 02:41 | `set-envelope` ($2.58: at most 120 mV of noise on the 3.3 V supply) and `system-spec` ($1.95) passed. The chip needs 170 mA at 1.2 V and 130 mA at 3.3 V at its peak | | `plan-charge` is made again, now with `design_rules.json` among its inputs; `plan-test-yield` runs |
+| 02:48 | `plan-test-yield` passed ($3.39): about 0.30 good dies (0.19 if defects do not cluster), 0.15 needed; 35 s on the tester for each die. The plan holds up to 0.56 defects per cm2 | The defect density is assumed, IHP does not publish it. The 240 mm2 with the fixed weights cannot be repaired | Open: its question to IHP (defect density, price of 40 bare dies, Q-61) counts as answered, but `lab-q27` had been made before it and says nothing about it. It belongs into the letter to IHP, together with the final sizes |
+| 02:48 | `freeze-spec` runs: the first stage of the blueprint closes with it | | |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
