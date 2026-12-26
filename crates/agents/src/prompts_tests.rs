@@ -1541,8 +1541,9 @@ fn test_made_lines_say_the_model_is_given_by_path_and_the_refused_list_and_file_
 #[test]
 fn test_checker_prompt_has_the_hidden_case_rule_and_the_three_new_lines() {
     let text = checker_text();
-    assert!(text.contains("- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. \
-         Never quote a \
+    assert!(text.contains("- The case of a hidden test is read by the makers. Say what kind of case broke, in general words \
+             (which kind of corner, temperature, device or input), and by how much: a size alone does not tell them where to \
+         look. Never quote a \
                            line of the hidden files, a sealed item, or what a program printed or gave back: that can hold the \
                            hidden input \
                            in other words."));
@@ -1880,6 +1881,7 @@ fn test_the_lines_agents_get_for_the_ihp_kit_simulate_a_transistor() {
 
     // the recipe for mismatch: equal devices differ, and the same seed gives the same draw
     assert!(text.contains("mos_tt_mismatch") && text.contains("mm_ok=1") && text.contains("setseed 7, then reset"));
+    assert!(text.contains("slow transistors and the largest capacitors") && text.contains("may differ from one mixed case"));
     let draw = |device: &str| {
         let lib = lib.replace("mos_tt", "mos_tt_mismatch");
         let twin = device.replace("XM1 d ", "XM2 e ");

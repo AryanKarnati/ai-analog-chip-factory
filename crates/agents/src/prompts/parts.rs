@@ -308,6 +308,16 @@ pub(super) fn machine_lines(machine: &Value) -> Vec<String> {
              anew. Before you trust a spread, see that two equal devices differ."
                 .to_string(),
         );
+        // F33: a line filled with transistor gates failed only where slow transistors meet large capacitors (tried 2026-12-26)
+        lines.push(
+            "Transistors, resistors and capacitors of that kit are made in different steps, and each kind has its own corners \
+             (mos_*; res_typ, res_bcs, res_wcs; cap_typ, cap_bcs, cap_wcs). On a real die any of them can meet any other, also \
+             slow transistors and the largest capacitors. A circuit that leans on two kinds together (a ratio, a fill, a time \
+             constant) is tried in such mixed cases too, not only with everything slow or everything fast. A trim is set on \
+             each finished die from what is measured there, so it may differ from one mixed case to the next: the way a circuit \
+             and its test hand over the trim has to leave room for that."
+                .to_string(),
+        );
     }
     let has = |name: &str| machine.get("programs").and_then(|p| p.get(name)).is_some_and(truthy);
     if let (Some(ihp), true) = (ihp, has("klayout")) {

@@ -146,9 +146,11 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
         [
             "- Check everything before you print that line, and put everything that broke into case, not only the first thing: \
              each failed try costs a whole new make.",
-            "- The case of a hidden test is read by the makers. Say what kind of case broke and by how much. Never quote a line \
-             of the hidden files, a sealed item, or what a program printed or gave back: that can hold the hidden input in \
-             other words.",
+            // F33: "noise 0.0048 is above 0.00167" sent a maker after the inputs; it was the corners
+            "- The case of a hidden test is read by the makers. Say what kind of case broke, in general words (which kind of \
+             corner, temperature, device or input), and by how much: a size alone does not tell them where to look. Never \
+             quote a line of the hidden files, a sealed item, or what a program printed or gave back: that can hold the hidden \
+             input in other words.",
             "- Makers also read open_description and what you write about a ruler. Never say there what the hidden part checks.",
             "- Do not test the shape of the answer: the factory checks it against the schema before your test runs.",
             "- Everything the maker must hand over goes in the open part, also what lets others check it, such as the address \
