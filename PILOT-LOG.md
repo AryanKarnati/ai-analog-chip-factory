@@ -8,7 +8,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 ## Now
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
-  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) and to $200 at 21:36 ($130 used).
+  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) to $200 at 21:36 ($130 used) and to $250 at 23:42 ($172 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
@@ -119,6 +119,9 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 23:30 | `plan-current` passed: 193 mm2, 746 us, agreement 0.976. But it holds each weight of the head in a transistor, which R7 forbids | It was made before F27 was in service | It uses `pick-process` and runs again after it, then with the rules. If no plan with currents can keep them, that plan is out and the charge plan stays |
 | 23:30 | Finding of `plan-current`: 12-bit numbers in the blocks cost more accuracy than the cells do (0.969 with no analog error; 0.990 with 14-bit activations, keys and values and an 18-bit stream). `physics-budget` saw no difference between 12 and 16 bits | The two measured on different texts and with different rounding | To settle: a cheap way to get more margin above 0.95 |
 | 23:30 | Restarted with F26 and F27 | | |
+| 23:38 | `set-targets` passed again: 1,000 tokens/s stands, with a margin of 3.3 in the slow corner. The two numbers that the order leaves open were loosened: 510 mm2 for each die (380 before) and 11,000 tokens per joule (13,000 before) | The allowed lookup makes the chip larger | |
+| 23:40 | `clear-rights` failed try 1 on the offsets: an answer that allows SRAM was not held against all nearby patents | The hidden test caught gaps in the search | Try 2 runs |
+| 23:42 | Order limit raised from $200 to $250 ($172 used) | | |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
