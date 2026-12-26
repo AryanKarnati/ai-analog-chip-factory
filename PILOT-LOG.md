@@ -12,9 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 01:42 (26th): 20 of 65 tasks are done for $200 (order limit $250). The factory was restarted with F28, F29 and F30; all
-  repairs are in service. `set-targets` and `allow-round` run. Next: `pick-process`, `system-spec`, and the plans `plan-charge`
-  and `plan-current` again, now with the patent rules in their inputs; then `plan-test-yield` and `pick-plan`.
+- 02:01 (26th): 20 of 65 tasks are done for $203 (order limit $250). The factory runs with F28, F29 and F30 since 01:42; all
+  repairs are in service. `pick-process` (try 2) and `allow-round` run. Next: `system-spec`, and the plans `plan-charge` and
+  `plan-current` again, now with the patent rules in their inputs; then `plan-test-yield` and `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -134,6 +134,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 01:38 | The council for `allow-round` decided: the accuracy has to hold in 95% of the simulated chips | | |
 | 01:42 | Restarted with F28, F29 and F30. Checked on the running agents: each has its own folder, the shared one is closed | | |
 | 01:27 | Open: the factory's own test of a whole order failed once in the full suite (it checks that a usage limit makes the order wait), and passed 5 times of 5 when repeated, three of them on a very slow computer | Most likely the test's own fault: its four pretended outages can all hit single council seats, and a council goes on when two of three seats work, as it should. Then the order never waits (read from the code, not seen again) | The test now keeps the service away until the order has waited |
+| 02:01 | `set-targets` passed on the new budget ($2.08): 1,000 tokens/s stands with a margin of 3.1, 510 mm2 for a die stands with 1.51. The energy target, which the order leaves open, went from 11,000 to 9,500 tokens per joule | Its open test holds the energy against an earlier, higher leakage figure | `pick-process` (try 2) runs on it. `plan-time` is tested again on the new targets as it is |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
