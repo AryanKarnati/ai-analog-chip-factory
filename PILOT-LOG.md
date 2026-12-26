@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 17:45 (26th): 31 of 65 tasks are done for $273 (order limit $350). Specification 1.0 is frozen. The factory runs with F32 since 16:40; all
-  repairs are in service. `mvm-circuit` (the core of the chip) and `bias-circuit` run. Next: `seal-tests`
+- 18:25 (26th): 32 of 65 tasks are done for $284 (order limit $350). Specification 1.0 is frozen. The factory runs with F33 since 18:24; all
+  repairs are in service. `mvm-circuit` (the core of the chip, try 2) and `attn-circuit` run. Next: `seal-tests`
   and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -162,6 +162,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 17:42 | `mvm-circuit`, the analog core, has its first full circuit ($8.58 so far). In ngspice: score noise 0.00127 (allowed for this block 0.00167), weight spread 0.00145 (0.0024), settling 5.4 us (9 us), 7.1 uJ a token (9.5 uJ), 5.9 sigma (3.26 needed). Its test failed, because it wants the rung "spice" on five numbers that no simulation gives: two areas, the needed sigma, and the rates of stuck and leaky cells | The test's fault. The maker kept the true rungs (model, guess) and asked. The council: write the test again for exactly these five, and move no limit | No help from outside. **To watch:** the defect rates are guesses (0.5 defects/cm2), and the areas wait for `mvm-layout`. The filling of the lines is made of transistor gates with a trim, as `plan-charge` has it, so the finding of 03:46 is answered |
 | 17:45 | Order limit raised from $300 to $350 ($273 used) | 34 tasks are left | |
 | 18:16 | F33: `mvm-circuit` failed try 1 ($12.70 so far): the hidden test measured a score noise of 0.0048 (allowed 0.00167), the maker 0.0013 | Simulated again by me with the maker's own circuit. All slow or all fast: 0.0002 to 0.0005. Mixed, as a real wafer can be: slow transistors with large capacitors 0.0035, fast with small 0.0041. The lines are filled with transistor gates, which do not follow the capacitors. **The circuit can do it:** with the trim that fits the die both fall to 0.0005. But the interface the test writer laid down has one trim for each kind of capacitor only. And the maker was told how large the error was, not what kind of case broke; it began to look at the inputs | All agents are told that transistors, resistors and capacitors vary apart from each other, that mixed cases have to be tried, and that a trim may differ for each. Test writers have to name the kind of case that broke. For the running task: try 2 runs without that hint; to watch |
+| 18:22 | **`bias-circuit` passed on try 1** ($7.98): the first finished circuit of the chip. A 0.607 V reference, two bias currents of about 10 uA, starts by itself, power-on reset, two trims (5 and 7 bits). All 625 of its own runs over corners, supply ramps and mismatched dies pass | | |
+| 18:24 | Restarted with F33. `mvm-circuit` try 2 starts anew (6 minutes lost) and now has the hint about mixed corners | | `attn-circuit` gets its test |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
