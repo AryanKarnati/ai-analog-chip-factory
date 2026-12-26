@@ -11,10 +11,10 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
   task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) and to $200 at 21:36 ($130 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
-- 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
+- 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
 - 23:18: 19 of 65 tasks are done for $158 (order limit $200). `physics-budget` has passed with the allowed lookup: 334 mm2, 301 us per
   token, agreement 0.961 (lowest 0.956). `cost-schedule` (try 3) and `plan-current` run; `set-targets` and `plan-charge` run again
-  after them, then `pick-process`. F26 and F27 are built, but not in service yet: restart when `plan-current` has ended.
+  after them, then `pick-process`. F26 and F27 are in service since 23:30.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -115,6 +115,10 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 22:39 | 4 programs of `plan-charge` were stopped at the limit of 3 GB of memory for each agent | The guard did its work; the task went on and passed | |
 | 23:18 | **0.95 can be held with the allowed lookup.** `physics-budget` passed: with all errors at once the chip keeps 0.961 on average and 0.956 in the lowest of 16 draws (a quick check on the model's own text, not the order's score) | Uncut input lines of 1,024 columns keep only 0.79, because the noise frozen on a long line cannot be averaged away. Lines cut by switches into pieces of 32 columns bring the signal back | Price: 334.3 mm2 instead of 252.6 (the lookup alone 81). Gain: 301 us per token in the slow corner instead of 569. 50 score units, a table of gates for the scales (0.7 mm2) |
 | 23:18 | Open: 20.5 of the 81 mm2 are flip-flops for the offsets, only because rule R31 says "registers". In SRAM they would take about 1 mm2 | | Ask `clear-rights` when it runs the next time whether R31 needs registers there |
+| 23:25 | The council sent `clear-rights` back with that question on its own, asked by `cost-schedule`: may the offsets of the lookup lie in SRAM? By its estimate the whole die is then about 369 mm2 and about 66,000 USD cheaper | | `clear-rights` runs since 23:30 |
+| 23:30 | `plan-current` passed: 193 mm2, 746 us, agreement 0.976. But it holds each weight of the head in a transistor, which R7 forbids | It was made before F27 was in service | It uses `pick-process` and runs again after it, then with the rules. If no plan with currents can keep them, that plan is out and the charge plan stays |
+| 23:30 | Finding of `plan-current`: 12-bit numbers in the blocks cost more accuracy than the cells do (0.969 with no analog error; 0.990 with 14-bit activations, keys and values and an 18-bit stream). `physics-budget` saw no difference between 12 and 16 bits | The two measured on different texts and with different rounding | To settle: a cheap way to get more margin above 0.95 |
+| 23:30 | Restarted with F26 and F27 | | |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
