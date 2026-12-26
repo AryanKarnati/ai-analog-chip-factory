@@ -12,9 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 15:20 (26th): 28 of 65 tasks are done for $250 (order limit $300). Specification 1.0 is frozen. The factory runs with F31 since 15:18; all
-  repairs are in service. `flow-check` and `pick-plan` run. Next: `seal-tests` and the
-  first block circuits.
+- 15:23 (26th): 29 of 65 tasks are done for $251 (order limit $300). Specification 1.0 is frozen. The factory runs with F31 since 15:18; all
+  repairs are in service. `pick-plan` and `bias-circuit` (the first circuit) run. Next: `seal-tests`
+  and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -154,6 +154,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 15:12 | Try 2 of `flow-check` met the same false alarm and asked the council. It decided: put back the versions with the listed checksums. All seats said that a real improvement should come in as a reviewed update of files and checksums together | The council could not see who had changed the two files | F31 is that update. The old versions are not put back: they do not work with the IHP kit's own check programs (the reason for 632178b). F31 comes into service with the restart after `plan-time`'s result |
 | 15:18 | `plan-time` passed ($5.18): 0.981 agreement, 0.976 or more with every analog error 1.25 times as large; 421 mm2, 542 us, 86.9 uJ in the worst corner. Energy, area and the noise of a score stand within 2% of their limit with margin | It now carries spare lines and keeps `allow-round`'s noise limits, which made it larger (it was 384 mm2) | All three plans are up to date; `pick-plan` runs |
 | 15:18 | Restarted with F31. The factory said: "New version of its own tools: check-rules, extract-wiring" | | `flow-check` try 2 starts anew with matching checksums |
+| 15:22 | `flow-check` passed on try 2 ($6.21 in all): the first drawn circuit. 0 violations in the foundry's precheck with density and antenna rules, LVS matches, 5.5% slower after layout, at most 6.9% (allowed: 30%). F31 holds in real use | | `bias-circuit`, the first circuit of the chip itself, has started |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
