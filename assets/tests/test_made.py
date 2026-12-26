@@ -284,7 +284,6 @@ verdict(said == ["outputs/hi.py\\n"] * 4, repr(said))
     ("made.run(['python', 'outputs/no.py'])", "outputs/no.py is not there."),
     ("made.run(['python', 'outputs/bad.py', '-x'], check=True)",
      "outputs/bad.py ended with exit code 3: it is broken (started as: python outputs/bad.py -x)"),
-    ("made.run(['python', 'outputs/slow.py'], timeout=0.5)", "outputs/slow.py did not finish in 0.5 s."),
     ("made.call('outputs/no.py', 'f')", "outputs/no.py is not there."),
     ("made.call('outputs/bad.py', 'f')", "f in outputs/bad.py could not be loaded: SystemExit: 3"),
     ("made.call('outputs/lib.py', 'g')",
@@ -299,11 +298,25 @@ verdict(said == ["outputs/hi.py\\n"] * 4, repr(said))
 ])
 def test_what_breaks_is_the_case_without_a_line_of_test_code(tmp_path, call, case):
     work = {"bad.py": "import sys\nprint('it is broken', file=sys.stderr)\nsys.exit(3)\n",
-            "slow.py": "import time\ntime.sleep(30)\n",
             "lib.py": "import os\ndef root(x):\n    if x < 0:\n        raise ValueError(f'not for {x}')\n    return x ** 0.5\n"
                       "def odd():\n    return object()\ndef gone():\n    os._exit(7)\n"}
     out = judge(tmp_path, f"{call}\nverdict(True)\n", work)
     assert not out.passed and out.case == case and out.fault is None
+
+
+@pytest.mark.parametrize("load, limit, case", [
+    (0, 0.5, "outputs/slow.py did not finish in 0.5 s."),
+    (99, 0.5, "outputs/slow.py did not finish in 0.5 s, nor in 1 s on a busy computer."),
+    (0, 20, None),
+    (99, 2, None),          # it needs 3 seconds: too long on a quiet computer, not while others keep it busy
+    (0, 2, "outputs/slow.py did not finish in 2 s."),
+])
+def test_a_busy_computer_gives_a_program_more_time_but_not_without_end(tmp_path, load, limit, case):
+    out = judge(tmp_path, f"""
+os.getloadavg = lambda: ({load} * os.cpu_count(), 0.0, 0.0)
+verdict("done" in made.run(["python", "outputs/slow.py"], timeout={limit}).stdout)
+""", {"slow.py": "import time\ntime.sleep(3)\nprint('done')\n"})
+    assert (out.passed, out.case) == (case is None, case)
 
 
 def test_a_program_that_prints_without_end_is_stopped(tmp_path, monkeypatch):

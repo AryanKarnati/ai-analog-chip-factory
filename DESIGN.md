@@ -746,6 +746,9 @@ it gets a second, narrower one (`machine.inner_jail`) that shows that folder, `i
 no test, no sealed item and no process of the test. It costs 10 ms.
 - The test itself reads `outputs/` read-only, exactly as it is posted. So a script that repairs a file while it is tested
   repairs only its copy: the test judges the file that goes on the pages. What a run wrote is in `made.run(...).folder`.
+- A time limit in a test is meant for a quiet computer. When a program reaches it while the computer is busy (the load
+  is above half its threads), it gets up to as long again (`_more_time`). On 2026-12-26 good work failed its hidden test
+  only because the computer was busy.
 - `made.py` also starts the tests. It stops a test that loads code from `outputs/`, `inputs/` or `tools/`, starts a
   program on them by itself, or opens a pickle (a Python audit hook). `check_tests` reads every test file for the same
   mistakes, so the checker hears about them before any maker starts.

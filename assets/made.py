@@ -10,7 +10,8 @@ It uses only these, and each of them starts a process of its own:
 
 Every run starts in a new folder with a copy of outputs/ as posted, inputs/, tools/ and result.json. In the factory's
 sandbox it sees nothing else of the test. made.Failed is raised when the made thing breaks or takes too long. A test
-that does not catch it fails with that as its case.
+that does not catch it fails with that as its case. A time limit is meant for a quiet computer: while other work keeps
+this one busy, a program gets up to twice as long.
 
 `python tests/open/made.py` runs the tests beside this file the way the factory does, on the work in your folder.
 
@@ -192,19 +193,30 @@ def _process(argv: list[str], folder: Path, data: str | None, timeout: float, na
         raise Failed(f"{name} could not start", str(exc)) from None
     finally:
         _mine.on = False
-    texts, too_much = _listen(proc, data, timeout)
+    texts, too_much, given = _listen(proc, data, timeout)
     link = _finished(folder)
     if link:
         raise Failed(f"{name} left a link that leads out of its folder", link)
     if too_much:
         raise Failed(f"{name} printed more than {MOST_OUTPUT // 1024 ** 2} MB")
     if texts is None:
-        raise Failed(f"{name} did not finish in {timeout:g} s")
+        raise Failed(f"{name} did not finish in {timeout:g} s"
+                     + (f", nor in {given:.3g} s on a busy computer" if given > timeout else ""))
     return proc.returncode, *texts
 
 
-def _listen(proc: subprocess.Popen, data: str | None, timeout: float) -> tuple[tuple[str, str] | None, bool]:
-    """((stdout, stderr), printed too much). The texts are None when time ran out. Nothing it started stays behind."""
+def _more_time(limit: float) -> float:
+    """Seconds to add to a time limit that has passed: none on a quiet computer, up to as many again on a busy one."""
+    try:
+        busy = os.getloadavg()[0] / (os.cpu_count() or 1)
+    except OSError:
+        return 0.0
+    return limit * min(1.0, busy) if busy > 0.5 else 0.0
+
+
+def _listen(proc: subprocess.Popen, data: str | None, timeout: float) -> tuple[tuple[str, str] | None, bool, float]:
+    """((stdout, stderr), printed too much, seconds it was given). The texts are None when time ran out. Nothing it
+    started stays behind."""
     parts: dict = {proc.stdout: [], proc.stderr: []}
     size = [0]
 
@@ -227,17 +239,21 @@ def _listen(proc: subprocess.Popen, data: str | None, timeout: float) -> tuple[t
     threads += [threading.Thread(target=write, daemon=True)] if data is not None else []
     for t in threads:
         t.start()
-    late = False
+    late, given = False, timeout
     try:
         proc.wait(timeout)
     except subprocess.TimeoutExpired:
-        late = True
+        given += _more_time(timeout)
+        try:
+            proc.wait(given - timeout)
+        except subprocess.TimeoutExpired:
+            late = True
     _kill(proc)                         # also what it left running
     proc.wait()
     for t in threads:
         t.join(5)
     texts = tuple(b"".join(parts[pipe]).decode(errors="replace") for pipe in parts)
-    return None if late else texts, size[0] > MOST_OUTPUT
+    return None if late else texts, size[0] > MOST_OUTPUT, given
 
 
 def _kill(proc: subprocess.Popen) -> None:
