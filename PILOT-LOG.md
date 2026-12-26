@@ -8,11 +8,11 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 ## Now
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
-  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used).
+  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) and to $200 at 21:36 ($130 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 21:21: 16 of 65 tasks are done for about $126 (order limit $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+- 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
   `cost-schedule` (try 2) and `sweep-l01-08` run; `pick-process` waits for the first. No chip design exists yet.
@@ -98,6 +98,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 21:09 | `pick-process` failed try 1: 291.8 mm2 times the council's margin of 1.3 is 379.4, just under the 380 of `set-targets`, but pads, seal ring and gaps were left out | The work was wrong, not the test. But the 380 is a number of `set-targets`, not of the order, which sets no limit on area | Try 2 runs. If it cannot meet the 380, `set-targets` has to say where the 380 comes from |
 | 21:20 | `cost-schedule` failed try 1: its circuit for picking the token holds the head's 50,257 scale factors as a fixed table in logic. The rules of `clear-rights` do not clear such a table, and the estimate did not say so | The work was wrong, not the test. R7 forbids weights of the head in transistors or read-only memory. Whether a scale factor counts as a weight is not decided there | Try 2 runs with the finding. If it asks `clear-rights`, F25 now delivers the question |
 | 21:21 | `cost-schedule` has used $29 of the $126, for 6 results | It reads `physics-budget`, `clear-rights` and `lab-q27`, and each of them moved. `pick-process` needs it, so it cannot simply wait | Looked at, nothing changed: F20 and F24 already let its inputs go first |
+| 21:33 | `cost-schedule` failed try 2: it tried to hold the 50,257 scale factors in capacitors instead, and the circuit it described does not scale the score | **Partly my mistake.** Its question Q-29 also asked whether the scales may be a fixed table in logic. When I sent the question to `clear-rights` by hand at 20:58, I left that sentence out, so no rule says where the scales may be: R7 forbids a read-only table, R12 keeps them out of the SRAM. The row of 21:20 ("the estimate did not say so") is therefore only half the story: it had asked | 21:35: the missing part sent to `clear-rights` word for word, with the three ways to hold the scales; factory restarted so that try 3 waits for the answer. F25 passes on such questions whole, so this cannot happen by hand again |
+| 21:36 | `physics-budget` does not say where the scales of the head are held, or how a score is multiplied by its scale | It was only noticed when `cost-schedule` had to put a price on it | Open: once `clear-rights` has answered, send `physics-budget` back to put the allowed way into area, time and accuracy, for the score and for the lookup |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
