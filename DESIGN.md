@@ -804,6 +804,10 @@ it. These rules close what was missing. The blueprint's words come first.
   and then nothing had lost. So each seat also names the option it would fall back on (`second`) and the best argument
   against its own choice (`against`). `runner_up` and `tripwire` come from the losing answers or, when there are none, from
   those. When the council later chooses "the fallback", the next maker reads which runner-up that is.
+- **The rules of the whole chip.** `inputs/design_rules.json` = `{from, scope, design_rules}`: the list `design_rules` in the
+  JSON files that `clear-rights` posted last. Every task but `clear-rights` gets it, linked or not (`TaskLoop::design_rules`), and
+  the prompts of maker, checker and red team say that nothing may break a rule. It is no link: when the rules change, no
+  task reruns for it. `freeze-spec`, which needs `clear-rights`, does.
 - **"Reads everyone else's numbers."** `inputs/all_numbers.json` lists the numbers of the tasks that are no input of this
   one. They are for comparing only: nothing reruns when they move.
 - **"Each at the rung it was proven at and nothing higher."** A number claimed above its task's rung is kept at the task's

@@ -666,6 +666,10 @@ pub(super) fn folder_lines(orders: bool) -> Vec<String> {
          some); each dep's files under inputs/<dep>/ (read-only); library.json, and each block's files under \
          inputs/library/<block>/; requests.json; journal.json"
             .to_string(),
+        "inputs/design_rules.json, when it is there: the rules that keep the chip clear of patents and licences, from \
+         clear-rights; `parts` says which part of the chip a rule is for. They hold for everything this task designs, plans or \
+         assumes. When one stands in the way, choose another way or ask the council; never pass over it"
+            .to_string(),
         "tools/           the current tool scripts and tools.json; anything marked ruler is a ruler".to_string(),
         "tests/open/      the open part of the test (read-only). `python tests/open/made.py` runs it as the factory will"
             .to_string(),

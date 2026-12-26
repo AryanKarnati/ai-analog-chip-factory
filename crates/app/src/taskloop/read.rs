@@ -17,6 +17,9 @@ use std::path::Path;
 /// At most this many lower-rung inputs go to a maker (§5.5 G).
 const LOWER_MAX: usize = 5;
 
+/// The task whose files hold the rules that the whole chip keeps: licences and patents.
+const RULES_TASK: &str = "clear-rights";
+
 impl TaskLoop {
     /// Writes the try's inputs/ and tools/ folders. The folder name is unique to this claim (§5.4).
     pub(crate) fn read(&self, job: &Job, n: i64, hint: Option<&str>) -> Flow<Inputs> {
@@ -29,6 +32,9 @@ impl TaskLoop {
         let others = if job.task.reads.iter().any(|r| r == "orders") { Some(self.others(job, &deps)?) } else { None };
         let order_dir = self.runs_dir.join(job.oid());
         write_inputs(&folder.join("inputs"), &job.order, &info, &order_dir, &tripwires, &gaps, others.as_ref())?;
+        if let Some(rules) = self.design_rules(job, &order_dir)? {
+            files::dump(&folder.join("inputs").join("design_rules.json"), &rules)?;
+        }
         let mat = self.tools.materialize(job.oid(), &self.engine.store, &folder.join("tools"), &job.task.tools)?;
         Ok(Inputs {
             n,
@@ -43,6 +49,28 @@ impl TaskLoop {
             repairs: 0,
             info,
         })
+    }
+
+    /// The design rules that clear-rights has posted: the list `design_rules` in one of its JSON files, with its scope. Every
+    /// other task gets them, also one that has no link to clear-rights: a chip plan put a table into ROM that the rules forbid,
+    /// and only freeze-spec would have seen it (PILOT-LOG.md, F27).
+    fn design_rules(&self, job: &Job, order_dir: &Path) -> Flow<Option<Value>> {
+        if job.tid() == RULES_TASK {
+            return Ok(None);
+        }
+        let Some(posted) = self.engine.store.latest(job.oid(), "orders", &format!("{RULES_TASK}/artifacts"))? else { return Ok(None) };
+        for f in posted.value["files"].as_array().into_iter().flatten() {
+            let path = text(&f["path"]);
+            if !path.ends_with(".json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(order_dir.join(&path)) else { continue };
+            let Ok(doc) = serde_json::from_str::<Value>(&raw) else { continue };
+            if doc["design_rules"].as_array().is_some_and(|rules| !rules.is_empty()) {
+                return Ok(Some(json!({"from": RULES_TASK, "scope": doc["scope"], "design_rules": doc["design_rules"]})));
+            }
+        }
+        Ok(None)
     }
 
     /// Every case that broke an earlier try, in try order.

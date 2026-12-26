@@ -627,6 +627,30 @@ fn test_rung_gaps_are_written_to_the_inputs_only_when_there_are_some() {
 }
 
 #[test]
+fn test_every_task_gets_the_design_rules_that_clear_rights_posted() {
+    // a chip plan put the token table into ROM: it has no link to clear-rights, so it never saw the rule (F27)
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env));
+    let tl = loop_for(&env, &agents);
+    let rules_of = |tid: &str| {
+        let inp = ok(tl.read(&job_for(&tl, &oid, tid), 1, None));
+        fs::read_to_string(inp.folder.join("inputs/design_rules.json")).ok().map(|raw| serde_json::from_str::<Value>(&raw).unwrap())
+    };
+    assert_eq!(rules_of("trace-ops"), None, "clear-rights has not posted");
+    let pages = env.runs.join(&oid).join("pages");
+    fs::create_dir_all(&pages).unwrap();
+    let doc = json!({"scope": "An estimate.", "patents": [1, 2], "design_rules": [{"id": "R7", "parts": ["lookup"], "rule": "No ROM."}]});
+    fs::write(pages.join("rights.json"), doc.to_string()).unwrap();
+    fs::write(pages.join("other.json"), "[1]").unwrap();
+    let listed = json!({"files": [{"name": "outputs/x.py", "path": "pages/gone.py"}, {"name": "outputs/other.json", "path": "pages/other.json"},
+                                  {"name": "outputs/rights.json", "path": "pages/rights.json"}]});
+    env.store().put_entry(&oid, "orders", "clear-rights/artifacts", &listed, Put::by("clear-rights")).unwrap();
+    assert_eq!(rules_of("trace-ops"), Some(json!({"from": "clear-rights", "scope": "An estimate.", "design_rules": doc["design_rules"]})));
+    assert_eq!(rules_of("clear-rights"), None, "it writes them itself");
+}
+
+#[test]
 fn test_a_library_blocks_files_reach_every_reader() {
     let env = env();
     let oid = new_order(&env);

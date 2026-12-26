@@ -166,6 +166,10 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
             // F22: a test failed for every note of the council, which had come into the journal after it was written
             "- Never fail for an entry in inputs/ that your test does not know. New ones come in after you wrote it (the council's \
              decisions and tripwires, findings, numbers of other tasks), and the maker may not change its inputs.",
+            // F27: a chip plan put a table into ROM that the patent rules forbid, and its test did not look
+            "- inputs/design_rules.json, when it is there, holds the patent and licence rules of the whole chip. When this task \
+             designs or plans a part of the chip, the open part checks what a program can see of the rules for that part, such \
+             as the kind of memory that holds a table. Read the rules from the file when the test runs.",
             "- Every number name, file name, unit and format the hidden part reads must also appear in the open part, so the \
              maker can see the whole interface.",
             "- The test must fail on an empty result: no numbers and no outputs.",
@@ -238,6 +242,11 @@ pub fn redteam_prompt(p: &RedteamPrompt) -> String {
          the numbers. Judge what a test cannot see: whether the method measures what the card asks, whether the code does what \
          its text says, whether the numbers fit together, and whether every statement is backed. Follow the code by reading, \
          and check arithmetic by hand."
+            .to_string(),
+    );
+    parts.push(
+        "When inputs/design_rules.json is there: anything the maker designs, plans or prices that breaks one of its rules, \
+         without saying so, breaks the claim. Name the rule."
             .to_string(),
     );
     if p.web {
