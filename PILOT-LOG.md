@@ -12,9 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 23:18: 19 of 65 tasks are done for $158 (order limit $200). `physics-budget` has passed with the allowed lookup: 334 mm2, 301 us per
-  token, agreement 0.961 (lowest 0.956). `cost-schedule` (try 3) and `plan-current` run; `set-targets` and `plan-charge` run again
-  after them, then `pick-process`. F26 and F27 are in service since 23:30.
+- 23:49: 18 of 65 tasks are done for $175 (order limit $250). `physics-budget` runs again for more margin above 0.95 (last result:
+  334 mm2, 301 us, 0.961 on average, 0.956 lowest). `plan-time` runs beside it. Then `set-targets`, `cost-schedule`, `pick-process`,
+  `system-spec`, and the plans `plan-charge` and `plan-current` again, now with the patent rules in their inputs.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -122,6 +122,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 23:38 | `set-targets` passed again: 1,000 tokens/s stands, with a margin of 3.3 in the slow corner. The two numbers that the order leaves open were loosened: 510 mm2 for each die (380 before) and 11,000 tokens per joule (13,000 before) | The allowed lookup makes the chip larger | |
 | 23:40 | `clear-rights` failed try 1 on the offsets: an answer that allows SRAM was not held against all nearby patents | The hidden test caught gaps in the search | Try 2 runs |
 | 23:42 | Order limit raised from $200 to $250 ($172 used) | | |
+| 23:48 | `clear-rights` passed: the offsets of the lookup may lie in SRAM (rules R39, R40). New rule R41 limits how every SRAM on the chip is addressed: a plain step count only | | |
+| 23:48 | The margin above 0.95 is thin: 0.956 in the lowest draw, and three of five assumed values push it below when they are worse than assumed | Section 5 of the report of `physics-budget` says so itself | `physics-budget` sent back: offsets into SRAM (about 20 mm2 less), the addressing checked against R41, and the freed area and time used for more margin (a cell with less mismatch, or more bits in the blocks: two findings do not agree). Restarted, so that `cost-schedule` waits for it. `plan-time` lost 10 minutes of its test |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
