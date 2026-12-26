@@ -128,8 +128,9 @@ pub(super) fn maker_rules(p: &MakerPrompt, bp: &Value) -> Vec<String> {
         "- Before you answer, write your draft answer to result.json and run `python tests/open/made.py`.",
         "- Checkers will go through everything you claim. Claim what the task asks for and what you can back, and no more.",
         "- List every number you post with its rung. Report each number at the rung that was really reached, never higher.",
-        "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\". When it falls outside \
-         the band of that estimate, the task that made the estimate runs again.",
+        "- A number that measures an earlier estimate again names it in \"checks\", as \"<task>/<name>\". It has to \
+         be the same quantity, counted the same way: when it stands on a higher rung and falls outside the band of that \
+         estimate, the task that made the estimate runs again.",
         "- Give an estimate that later tasks will measure a \"band\": the lowest and the highest value your result can bear.",
     ]
     .iter()

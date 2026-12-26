@@ -794,7 +794,9 @@ it. These rules close what was missing. The blueprint's words come first.
   back with a reason (`send_back`). Not while the files are at the foundry, and not after the finish.
 - **"Redo: a block's real numbers leave the band the plan assumed."** An estimate may carry a `band`, the lowest and
   highest value its maker's result can bear. A later number that names the estimate in `checks` and falls outside reopens
-  the task that made the estimate, with the reason (V). At most 3 times per estimate; after that the journal keeps it.
+  the task that made the estimate, with the reason (V). At most 3 times per estimate; after that the journal keeps it. The
+  later number has to stand on a higher rung (or be a published one, `ref`): a guess does not correct a guess, it is only
+  noted in the journal.
 - **"Redo: the process kit or a tool version changes."** A new version of a tool, or of a program or kit on this computer
   (`machine.versions`, compared at every start), makes such a task (flow-check) stale. A ruler that the council changed
   tests again everything it judged (A).

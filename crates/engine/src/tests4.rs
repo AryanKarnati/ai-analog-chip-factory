@@ -561,7 +561,7 @@ fn test_a_bad_band_is_ignored_and_a_value_inside_the_band_reopens_nothing() {
     post_estimate(&kit, &oid, 10, Some("nJ"), Some((5, 8)));
     for value in [6, 5, 8] {
         // the ends belong to the band
-        kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(value), None).unwrap();
+        kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(value), None, None).unwrap();
     }
     measure(&kit, &oid, 6, "nJ");
     assert!(!kit.state(&oid, "trace-ops").unwrap().stale);
@@ -573,7 +573,7 @@ fn test_units_that_differ_are_not_compared() {
     let kit = eng();
     let oid = new_order(&kit);
     post_estimate(&kit, &oid, 6, Some("pJ"), Some((5, 8)));
-    kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("nJ")).unwrap();
+    kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("nJ"), None).unwrap();
     let st = kit.state(&oid, "trace-ops").unwrap();
     assert!(!st.stale && st.reopened.is_empty());
     let texts: Vec<String> = kit
@@ -584,7 +584,7 @@ fn test_units_that_differ_are_not_compared() {
         .map(|e| e.value["text"].as_str().unwrap().to_string())
         .collect();
     assert!(texts.contains(&"define-evals measured trace-ops/x in nJ, but its band is in pJ, so they were not compared.".to_string()));
-    kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("pJ")).unwrap();
+    kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("pJ"), None).unwrap();
     assert!(kit.state(&oid, "trace-ops").unwrap().stale);
 }
 
@@ -602,8 +602,33 @@ fn test_a_task_is_never_reopened_for_its_own_estimate() {
     let kit = eng();
     let oid = new_order(&kit);
     post_estimate(&kit, &oid, 10, Some("nJ"), Some((5, 8)));
-    kit.band_check(&oid, "trace-ops", "trace-ops/x", &json!(12), Some("nJ")).unwrap();
+    kit.band_check(&oid, "trace-ops", "trace-ops/x", &json!(12), Some("nJ"), None).unwrap();
     assert!(kit.state(&oid, "trace-ops").unwrap().reopened.is_empty());
+}
+
+#[test]
+fn test_only_a_better_founded_number_reopens_an_estimate() {
+    // F30: a cost sheet's rough cell size once sent the whole physics budget back to work.
+    let kit = eng();
+    let oid = new_order(&kit);
+    take(&kit, &oid, "trace-ops");
+    let estimate = json!([{"name": "x", "value": 6, "unit": "um2", "rung": "guess", "band": [5, 8]}]);
+    post_with(&kit, &oid, "trace-ops", "loop-01", json!(1), json!({"numbers": estimate}));
+    let check = |rung: &str| kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("um2"), Some(rung)).unwrap();
+    check("guess");
+    let st = kit.state(&oid, "trace-ops").unwrap();
+    assert!(!st.stale && st.reopened.is_empty());
+    let found = kit.store.entries(&oid, "journal", Find { author: Some("define-evals"), ..Default::default() }).unwrap();
+    let text = "define-evals gives trace-ops/x as 12 um2, outside the band 5.0 to 8.0 that trace-ops assumed. \
+                A guess does not correct a guess, so trace-ops does not run again.";
+    assert!(found.iter().any(|e| e.value["text"] == json!(text)), "{found:?}");
+    for rung in ["model", "ref"] {      // a simulation, and a published measurement
+        check(rung);
+        assert!(!kit.state(&oid, "trace-ops").unwrap().reopened.is_empty(), "{rung}");
+        let mut st = kit.state(&oid, "trace-ops").unwrap();
+        (st.stale, st.reopened) = (false, vec![]);
+        kit.store.save_state(&st).unwrap();
+    }
 }
 
 #[test]
@@ -613,7 +638,7 @@ fn test_a_band_reopens_at_most_three_times_per_estimate() {
     let oid = new_order(&kit);
     post_estimate(&kit, &oid, 10, Some("nJ"), Some((5, 8)));
     for _ in 0..4 {
-        kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("nJ")).unwrap();
+        kit.band_check(&oid, "define-evals", "trace-ops/x", &json!(12), Some("nJ"), None).unwrap();
     }
     let reopened = "define-evals measured trace-ops/x outside its band. trace-ops runs again.";
     assert_eq!(messages(&kit, &oid).iter().filter(|m| *m == reopened).count(), 3);

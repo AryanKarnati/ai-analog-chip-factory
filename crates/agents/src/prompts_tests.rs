@@ -1653,8 +1653,9 @@ fn test_the_maker_is_told_about_bands_and_the_checker_about_checks() {
                            can bear."
     ));
     assert!(text.contains(
-        "names it in \"checks\", as \"<task>/<name>\". When it falls outside the band of that estimate, the task \
-                           that made the estimate runs again."
+        "names it in \"checks\", as \"<task>/<name>\". It has to be the same quantity, counted the same way: when it \
+                           stands on a higher rung and falls outside the band of that estimate, the task that made the \
+                           estimate runs again."
     ));
     assert!(checker_text().contains(
         "- When an input number has a band and this task measures the same thing, the open part checks \

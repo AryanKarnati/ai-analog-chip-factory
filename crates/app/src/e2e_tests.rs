@@ -447,7 +447,8 @@ fn test_a_live_order_runs_to_the_finish_with_a_fake_crew() {
     assert!(found.values().all(|b| b.iter().all(|&x| x)) && found.len() >= 5);
     // the waits counted no try, and the order went on by itself
     let held = store.events(&oid, 0, 1_000_000, false).unwrap().iter().filter(|e| e.kind == "hold").count();
-    assert!(held > 0 && std::fs::read_dir(&away).unwrap().next().is_none());
+    let untaken = std::fs::read_dir(&away).unwrap().count();
+    assert!(held > 0 && untaken == 0, "held {held} times, {untaken} notes untaken: {trouble:?}");
     let limit: Vec<_> = again.iter().filter(|a| a.summary.contains("usage limit")).collect();
     assert!(limit.iter().all(|a| a.outcome == "expired"), "{limit:?}");
     assert!(again.iter().any(|a| a.outcome == "expired"));

@@ -259,7 +259,7 @@ impl Engine {
             let estimate = self.find_latest(p.order_id, est)?;
             self.note_gap(p.order_id, &key, rung.as_deref(), &value, unit.as_deref(), est, estimate.as_ref())?;
             if wrote {
-                self.band_check(p.order_id, tid, est, &value, unit.as_deref())?;
+                self.band_check(p.order_id, tid, est, &value, unit.as_deref(), rung.as_deref())?;
             }
         }
         if let Some(note) = n.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -468,7 +468,9 @@ impl Engine {
 
     /// A number that measures an estimate again, outside the band its task assumed, reopens that task. At most
     /// BAND_CHECK_LIMIT times per estimate and order; after that only a finding goes to the journal (DESIGN 5.5 band).
-    pub(crate) fn band_check(&self, order_id: &str, tid: &str, est: &str, value: &Value, unit: Option<&str>) -> Result<()> {
+    /// A number on the estimate's own rung or a lower one is no better founded: it is only a finding too.
+    pub(crate) fn band_check(&self, order_id: &str, tid: &str, est: &str, value: &Value, unit: Option<&str>,
+                             rung: Option<&str>) -> Result<()> {
         let Some((est_task, est_name)) = est.split_once('/') else { return Ok(()) };
         if est_task == tid || est_name.is_empty() || !is_num(value) || !self.graph(order_id)?.tasks.contains_key(est_task) {
             return Ok(());
@@ -491,6 +493,20 @@ impl Engine {
         if low <= x && x <= high {
             return Ok(());
         }
+        let measured = match unit {
+            Some(u) => format!("{} {u}", py::str_of(value)),
+            None => py::str_of(value),
+        };
+        let (low_text, high_text) = (py::float_repr(low), py::float_repr(high));
+        let est_rung = estimate.as_ref().and_then(|e| e.rung.as_deref());
+        if let (Some(rung), Some(est_rung)) = (rung, est_rung) {
+            if rung != "ref" && rung_index(rung) <= rung_index(est_rung) {
+                let text = format!("{tid} gives {est} as {measured}, outside the band {low_text} to {high_text} that {est_task} assumed. \
+                                    A {rung} does not correct a {est_rung}, so {est_task} does not run again.");
+                self.journal_finding(order_id, tid, &text)?;
+                return Ok(());
+            }
+        }
         let stale_count = self.store.events(order_id, 0, i64::MAX, false)?
             .iter()
             .filter(|ev| ev.kind == "stale" && ev.data == json!({"band": est}))
@@ -500,11 +516,6 @@ impl Engine {
             self.journal_finding(order_id, tid, &text)?;
             return Ok(());
         }
-        let measured = match unit {
-            Some(u) => format!("{} {u}", py::str_of(value)),
-            None => py::str_of(value),
-        };
-        let (low_text, high_text) = (py::float_repr(low), py::float_repr(high));
         let why = json!({
             "by": tid,
             "question": format!("{tid} measured {est} as {measured}, outside the band {low_text} to {high_text} that {est_task} assumed."),
