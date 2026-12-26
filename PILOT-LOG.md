@@ -12,11 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 18:25: the factory was restarted with all repairs up to F22. `set-targets` was sent back, because it still demanded 99%.
-- 18:00: 10 of 65 tasks are done on the 95%: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`,
-  `define-evals`, `cost-schedule`, `physics-budget`, `device-data`, `fold-weights`. 18:18: `clear-rights` passed too, on its third try. `noise-probe`
-  gets a corrected test (F22). No chip design exists yet.
-- To watch: `physics-budget` and `cost-schedule` still count all weights as analog cells. When `noise-probe` has posted, see
-  whether they need to be sent back with the council's choice as the reason.
+- 19:08: 14 of 65 tasks are done for about $86: `survey-prior`, `sign-access`, `run-reference`, `trace-ops`, `set-envelope`,
+  `define-evals`, `device-data`, `fold-weights`, `clear-rights`, `lab-q27`, `noise-probe` (95% held on 64 of 64 simulated chips),
+  `set-targets` (now on the 95%), `cost-schedule`, `physics-budget` (sent back at 19:09, see below). No chip design exists yet.
 
 ## Plan
 
@@ -88,6 +86,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 18:20 | F22: the open test of `noise-probe` could not be passed. It failed for every entry of the journal that it did not know, and the council's own decision and its tripwire had come into the journal after the test was written | Checkers are told to turn journal cases into tests. Nobody told them that notes arrive later, and that a maker may not change its inputs | The maker noticed it and asked the council, which had the test written again. Checkers are now told never to fail for an entry in the inputs that they do not know |
 | 18:20 | The council's design for `noise-probe`, second sitting: only the output layer analog, weight error at most 0.3% (cells of about 11 um2), read error 0.1%, 8-bit converters | Measured: 0.5% holds the 95% on only 54 of 64 chips; 0.3% on 64 of 64, and on 48 of 48 with other texts. Drift is borne up to twice the reference time | About 34 mm2 of capacitors for the output layer (instead of 12). Still open: the area and speed of the exact, digital blocks |
 | 18:24 | `lab-q27` wrote a letter to the foundry IHP with three questions: the largest die, the price of an own mask set, and whether it accepts so much capacitor area. **Not sent**: only the owner may contact the foundry | The kit recommends at most 0.1748 mm2 of MIM capacitors per chip (rule MIM.gR). This design needs about 27 to 34 mm2, some 150 to 200 times as much | An open risk for a real chip, not for the design files: the rule is a recommendation and the foundry's precheck skips it |
+| 19:09 | `physics-budget` still counted all weights as analog cells (227 mm2, 71 of them for the 8 blocks with 10 bits), and `pick-process` would have stood on that | It was made before the council decided that the 8 blocks are digital. It does not read `noise-probe`, so nothing made it run again | Sent back with the reason (the way added in F21): the output layer analog at 0.3%, the blocks as digital logic with the kit's own cells and memories, and how the token lookup is stored. `set-targets` and `cost-schedule` follow by themselves |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
