@@ -12,7 +12,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 04:10 (26th): 27 of 65 tasks are done for $239 (order limit $300). Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
+- 14:40 (26th): 27 of 65 tasks are done for $239 (order limit $300). Going on after a restart of the laptop by Windows Update. Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
   repairs are in service. `flow-check` and `plan-time` (on the new targets) run. Next: `seal-tests` and
   `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
@@ -149,6 +149,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 03:46 | **Finding for the whole chip:** every line of the head is filled up to the same capacitance. Filled with transistor gates, as `physics-budget` has it, the filling does not follow the capacitors when a wafer comes out 10% high or low: agreement falls to 0.83 and 0.76 | `plan-current` and `plan-charge` found it independently | `plan-charge` trims the filling for the whole chip in steps of 1.25%, `plan-current` fills with MIM capacitors. To watch: `mvm-circuit` has to use one of the two |
 | 04:08 | `plan-current` passed on try 2 ($2.73): with every analog error 1.25 times as large, the lowest of 15 dies over all corners keeps 0.964. 420 mm2, 581 us, 73 uJ | A capacitor batch that comes out 10% high or low shifts all looked-up values, and all scores, by a common factor. Two trims for each die, set by fuses, take that out | All three plans now keep the patent rules. `plan-time` gets the last numbers of the new targets; then `pick-plan` |
 | 04:08 | `flow-check` runs: one small cell through the whole path from schematic to precheck. `netgen` is not installed, but the kit's own LVS rules for KLayout are there | | |
+| 04:09 | The factory stopped, and stood still until 14:36. Windows Update restarted the laptop at 04:09 and again at 05:09 (Windows event log, id 1074, MoUsoCoreWorker) | Not a fault of the factory. It stopped in order: database, repository and program were checked and are whole. The two agents at work (`plan-time`, `flow-check`) were cut off | Started again at 14:36; both tasks were taken up again. **Still open:** Windows reports another restart as pending. Its active hours are 7:00 to 1:00, so it may restart between 1:00 and 7:00. Only the owner can decide on that |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
