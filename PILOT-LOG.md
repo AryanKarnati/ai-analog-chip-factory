@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 03:00 (26th): 25 of 65 tasks are done for $221 (order limit $250). Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
-  repairs are in service. `plan-charge` and `plan-current` run, both with the patent rules. Next: `seal-tests` and
+- 03:20 (26th): 25 of 65 tasks are done for $227 (order limit $250). Specification 1.0 is frozen. The factory runs with F28, F29 and F30 since 01:42; all
+  repairs are in service. `plan-charge` (try 2) and `plan-current` run, both with the patent rules. Next: `seal-tests` and
   `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -142,6 +142,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 02:48 | `plan-test-yield` passed ($3.39): about 0.30 good dies (0.19 if defects do not cluster), 0.15 needed; 35 s on the tester for each die. The plan holds up to 0.56 defects per cm2 | The defect density is assumed, IHP does not publish it. The 240 mm2 with the fixed weights cannot be repaired | Open: its question to IHP (defect density, price of 40 bare dies, Q-61) counts as answered, but `lab-q27` had been made before it and says nothing about it. It belongs into the letter to IHP, together with the final sizes |
 | 02:48 | `freeze-spec` runs: the first stage of the blueprint closes with it | | |
 | 02:59 | **`freeze-spec` passed on try 1 ($3.06): specification 1.0 is frozen**, 93 numbered requirements, with the 41 patent rules word for word. The first stage of the blueprint is closed | | From now on a requirement changes only by a decision of the council. `plan-current` is made again with the patent rules, `plan-charge` still runs |
+| 03:17 | `plan-charge` failed try 1 of its new version ($6.03): 0.9488 against 0.95 in the hidden stress test (slow corner, every analog error 1.25 times as large) | A real weakness, not a fault of the factory. The plan now keeps the patent rules (no ROM, lookup by R31), but its one reading of the lookup is noisier (0.0025) than `allow-round` allows (0.0008). At normal errors it keeps 0.961, lowest 0.956. `plan-time` keeps 0.966 in the same stress | Try 2 begins with the case in its test. No help from outside for now: `physics-budget` has shown a quieter reading (short pieces of 8 columns, the held voltage converted 16 times), and that choice is in the inputs by way of `pick-process` |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
