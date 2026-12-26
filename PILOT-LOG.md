@@ -12,9 +12,10 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 22:00: `clear-rights` runs again with two corrections (the scales of the head; the real token lookup). `cost-schedule` and
-  `pick-process` wait for it. After it: send `physics-budget` back for the scales, and for the lookup if the rules need it. The
-  agreement has to be measured again then, because the margin above 0.95 may be small.
+- 22:25: 19 of 65 tasks are done for $147 (order limit $200). `clear-rights` has passed: the digital blocks are clear with rules, the
+  old token lookup is not. `physics-budget` designs the allowed lookup (R31) and the scales of the head (R25, R26) and measures the
+  agreement again: **this decides whether 0.95 can be held.** `plan-charge` runs beside it. `cost-schedule` and `pick-process` wait.
+  F26 is built, but not in service yet: restart at a calm moment (`python3 .wt/tools/calm.py 58`, then `bash .wt/tools/restart.sh`).
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -110,6 +111,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 22:11 | The lookup of `physics-budget` is **not clear**: claim 1 of US9501451B2 covers driving the lines with code patterns and getting each weight back by adding with the same signs. A copy in SRAM is not clear either (US11727259B2) | A finding, not a fault. The two notes were wrong, but the way I had described by mistake is the one that is allowed | The council decided: drive the token's own line and read the 64 values from the other side (R31), with the scale in the size of the step, from a table of logic gates (R26). `physics-budget` has to be changed to it as soon as `clear-rights` has passed |
 | 22:12 | F26: `clear-rights` failed try 3 at once after the council had answered its question | The maker had asked with 0.35 dollars left of 10. The test was written again, and the make died with 1 cent. A council then had to sit once more to give money | When a maker's own question is decided, the task now gets the money for one checked make. The test was seen to fail without it (0.10 left) |
 | 22:20 | `physics-budget` sent back: the lookup of R31, and the scales as R25 and R26 allow, with the rules quoted in full | **The largest risk now.** A rough check of `cost-schedule`, not confirmed: with the allowed lookup the whole chip keeps 0.940 with one reading, 0.957 (lowest 0.951) with 16 averaged. The floor is 0.95 | Waits for a free agent. It has to measure the agreement again. If no design holds 0.95, the council is asked, and then the owner before the floor is touched |
+| 22:25 | `clear-rights` passed (try 4, red team could not break it). Export figure TPP 929.5 at 12 bits, under the limit of 1,600 | | The rules are those quoted to `physics-budget`; only R31 has two words more ("no second step that is read"). `physics-budget` runs since 22:25 |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
