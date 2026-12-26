@@ -127,6 +127,25 @@ impl Engine {
     /// not pay for them.
     fn pay_for_two(&self, order_id: &str, st: &mut TaskState) -> Result<()> {
         let need = 2.0 * CHECKED_MAKE * self.make_cost(order_id, &st.task_id)?;
+        self.pay_for(order_id, st, need)
+    }
+
+    /// A maker's own question is decided in the middle of its try, and it makes the work again with the answer. That make
+    /// needs money too, or it dies at once and the council sits a second time (PILOT-LOG.md, F26). `made` is what the make
+    /// that asked has cost.
+    pub fn pay_for_decision(&self, order_id: &str, task_id: &str, made: f64) -> Result<()> {
+        self.change(order_id, || {
+            let mut st = self.store.get_state(order_id, task_id)?;
+            let need = CHECKED_MAKE * self.make_cost(order_id, task_id)?.max(made);
+            self.pay_for(order_id, &mut st, need)?;
+            self.store.save_state(&st)?;
+            self.mark(order_id);
+            Ok(())
+        })
+    }
+
+    /// Raises the task's cap, and its stage's, when less than `need` is left.
+    fn pay_for(&self, order_id: &str, st: &mut TaskState, need: f64) -> Result<()> {
         if st.cap_usd - st.spent_usd < need {
             st.cap_usd = st.spent_usd + need;
         }

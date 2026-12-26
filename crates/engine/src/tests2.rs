@@ -605,3 +605,25 @@ fn a_try_that_the_rest_of_the_money_cannot_pay_for_goes_to_the_council() {
     eng.apply_council(&oid, &task, &json!({"choice": "the fallback", "argument": "the plain way"})).unwrap();
     assert!(near(eng.state(&oid, &task).unwrap().cap_usd, st.cap_usd));
 }
+
+#[test]
+fn a_maker_that_asked_the_council_gets_the_money_to_make_the_work_again() {
+    // clear-rights asked with 0.35 left of 10. The test was written again, and the make died with nothing left (F26)
+    let eng = eng();
+    let oid = new_order(&eng);
+    let task = eng.claim(&oid, "loop-01").unwrap().unwrap();
+    let mut st = eng.state(&oid, &task).unwrap();
+    st.cap_usd = 5.0;
+    eng.store.save_state(&st).unwrap();
+    made(&eng, &oid, &task, 1, 4.0);
+    let left = |eng: &Engine| {
+        let st = eng.state(&oid, &task).unwrap();
+        st.cap_usd - st.spent_usd
+    };
+    assert!(near(left(&eng), 1.0));
+    eng.pay_for_decision(&oid, &task, 2.0).unwrap();
+    assert!(near(left(&eng), 6.0), "one checked make at 4.00, the dearer of the two: {}", left(&eng));
+    // money that is there already is left alone
+    eng.pay_for_decision(&oid, &task, 2.0).unwrap();
+    assert!(near(left(&eng), 6.0));
+}

@@ -121,6 +121,26 @@ fn test_a_council_on_a_makers_question_does_not_get_what_each_choice_does() {
 }
 
 #[test]
+fn test_the_make_after_a_makers_question_has_the_money_for_it() {
+    // the maker that asks uses up nearly all of its task's money (F26)
+    let env = env();
+    let oid = new_order(&env);
+    let agents = Arc::new(Scripted::new(&env).maker(|call| {
+        let asked = call.prompt.contains("Left is cheaper.");
+        (!asked).then(|| AgentResult { cost_usd: 4.0, ..asking("Which way?", &["go left", "go right"]) })
+    }));
+    let tl = loop_with(&env, &agents, council_with(Some("go left"), "Left is cheaper.", &[]));
+    let tid = env.eng.claim(&oid, LOOP).unwrap().unwrap();
+    let mut st = env.eng.state(&oid, &tid).unwrap();
+    st.cap_usd = st.spent_usd + 4.1;
+    env.store().save_state(&st).unwrap();
+    tl.run(&oid, &tid, LOOP);
+    let calls = agents.calls.lock();
+    let makes: Vec<f64> = calls.iter().filter(|c| c.role == "maker").filter_map(|c| c.max_budget_usd).collect();
+    assert!(makes.len() >= 2 && makes[1] > 5.9, "what each make could spend: {makes:?}");
+}
+
+#[test]
 fn test_a_council_that_says_park_the_order_stops_the_order_at_once() {
     let env = env();
     let oid = new_order(&env);

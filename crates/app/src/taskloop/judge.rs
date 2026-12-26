@@ -189,6 +189,7 @@ impl TaskLoop {
             return Ok(None);
         }
         self.engine.apply_decision(job.oid(), job.tid(), &decision)?;
+        self.engine.pay_for_decision(job.oid(), job.tid(), ap.cost)?;
         inp.decisions = self.engine.decisions(job.oid(), job.tid())?;
         let new_tests = self.testfirst(job, inp)?;
         if let Some(id) = ap.attempt_id.take() {

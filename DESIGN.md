@@ -569,6 +569,9 @@ is not the spend cap:
 - journals the choice (kind `council`) and the tripwire (kind `tripwire`);
 - marks every known task in `record["reopen"]` stale, with the same event as apply_council, and journals unknown ids;
 - logs kind `council`: `"The council decided for {task}: {choice}."`
+After a maker's own question the work is made again in the same try, so `engine.pay_for_decision` first raises the task's
+cap (and its stage's) when less than one checked make is left: `CHECKED_MAKE` × the average make, or × the make that asked
+when that cost more.
 
 `engine.decisions(order_id, task_id)` lists them in order. Makers and checkers of the task get every decision so far
 in their prompts, so nobody asks twice. After a new decision the checker writes the test again (the open entry records
