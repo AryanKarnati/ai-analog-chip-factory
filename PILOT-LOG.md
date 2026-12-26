@@ -12,10 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 01:25 (26th): 18 of 65 tasks are done for $193 (order limit $250). `physics-budget` passed with 0.973 (lowest 0.968) at 337 mm2.
-  `plan-time` (try 2) and `cost-schedule` (try 3) run. Next: `set-targets`, `pick-process`, `system-spec`, and the plans
-  `plan-charge` and `plan-current` again, with the patent rules in their inputs. F28 and F29 are committed on `factory-rust`;
-  F28 needs a build and a restart (`bash .wt/tools/restart.sh`), best when no maker is far along.
+- 01:42 (26th): 20 of 65 tasks are done for $200 (order limit $250). The factory was restarted with F28, F29 and F30; all
+  repairs are in service. `set-targets` and `allow-round` run. Next: `pick-process`, `system-spec`, and the plans `plan-charge`
+  and `plan-current` again, now with the patent rules in their inputs; then `plan-test-yield` and `pick-plan`.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -131,6 +130,10 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 01:21 | Open, the new weak point: the 337 mm2 count on the lookup's buffers and the head's amplifiers fitting **under** the capacitors (79% of the silicon there). If nothing may lie there, the chip needs about 482 mm2, just under the 484 mm2 of the smallest field IHP may have | No rule of the kit forbids it, but nothing is laid out | `mvm-layout` has to show it. If it cannot, the chip grows; it does not fail at once |
 | 01:29 | `cost-schedule` passed on try 3: about 1,227,000 USD for a real run of the pilot, 1,595,000 with the council's margin of 30% (die 395 mm2 with pads and seal ring; nobody has ordered anything) | | |
 | 01:29 | F30: `cost-schedule` sent the finished `physics-budget` back to work. It had posted the bare weight cell (56.6 um2) as a check of the budget's area for a weight **with** drivers, converters and room (78.4 um2) | Any two numbers with the same unit were compared, also two estimates. All 16 comparisons of this order that fall outside a band are of that kind, so finished tasks would have been sent back again and again, at about $9 each | Only a number that is better founded (simulated against estimated, laid out against simulated, or published) sends a task back now; else it is noted in the journal. Makers are told to check only the same quantity, counted the same way. The test was seen to fail in the old rule's way. The false rerun was called off by hand at 01:36 (`.wt/tools/withdraw.py`: the task's row set back to done, a copy kept in `.wt/kept-states/`); its result had passed its test and red team |
+| 01:38 | `plan-time` passed on try 2 ($3.27): one die of 384 mm2, 431 us, 71.6 uJ, 0.973 (0.966 with all analog errors 1.25 times as large). Its simulations now take under 1.3 s each | | All three plans exist; `plan-charge` and `plan-current` have to be made again with the patent rules |
+| 01:38 | The council for `allow-round` decided: the accuracy has to hold in 95% of the simulated chips | | |
+| 01:42 | Restarted with F28, F29 and F30. Checked on the running agents: each has its own folder, the shared one is closed | | |
+| 01:27 | Open: the factory's own test of a whole order failed once in the full suite (it checks that a usage limit makes the order wait), and passed 5 times of 5 when repeated, three of them on a very slow computer | Not known yet | The test now prints its values, so that the next failure shows the cause |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
