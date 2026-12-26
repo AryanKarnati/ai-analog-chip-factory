@@ -232,6 +232,27 @@ fn test_a_rerun_lets_the_tasks_it_reads_from_go_first() {
 }
 
 #[test]
+fn test_a_first_run_waits_for_a_needed_task_that_is_being_done_again_while_there_is_other_work() {
+    // the second agent worked on tasks that stand on a budget which was just being made again (F24)
+    let kit = eng();
+    let oid = new_order(&kit);
+    drive_until(&kit, &oid, &["sign-access"], &["pick-process", "plan-current"]);
+    for tid in ["pick-process", "plan-current"] {
+        if kit.state(&oid, tid).unwrap().status == Status::Active {
+            kit.release(&oid, tid, "loop-01", "").unwrap();
+        }
+    }
+    kit.send_back(&oid, "physics-budget", "faster").unwrap();
+    assert_eq!(kit.claim(&oid, "loop-01").unwrap().as_deref(), Some("physics-budget"));
+    let mut order = Vec::new();
+    while let Some(tid) = kit.claim(&oid, "loop-02").unwrap() {
+        order.push(tid);
+    }
+    assert_eq!(order.last().map(String::as_str), Some("pick-process"), "all other work comes first: {order:?}");
+    assert!(order.len() > 1, "{order:?}");
+}
+
+#[test]
 fn test_a_rerun_whose_input_is_being_worked_on_waits_while_there_is_other_work() {
     let kit = eng();
     let oid = new_order(&kit);

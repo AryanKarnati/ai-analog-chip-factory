@@ -170,9 +170,9 @@ exceptions are a signature and the foundry step (§5.5 T).
 ### 4.3 Claim, heartbeat, release, expiry
 
 - `claim(order_id, loop_id) -> Result<Option<String>>`: order must be `running`. `refresh` first. Take the first READY task in rank
-  order whose kind is `make`, `lab` or `outside` (never `person`). A rerun (`result_version` ≥ 1) that needs or uses a task
-  which is itself READY lets that one go first; when all such tasks are ACTIVE, the next READY task in rank order is taken;
-  when nothing else is READY, the first one runs after all, so no loop waits idle. A first run never waits. Set ACTIVE, `lease=loop_id`,
+  order whose kind is `make`, `lab` or `outside` (never `person`). A task that needs a task which is itself READY (it was sent
+  back or went stale) lets that one go first, and a rerun (`result_version` ≥ 1) also does so for the tasks it only uses; when all such tasks are ACTIVE, the next READY task in rank order is taken;
+  when nothing else is READY, the first one runs after all, so no loop waits idle. A first run does not wait for what it only uses. Set ACTIVE, `lease=loop_id`,
   `lease_expires=now+ttl`, `step=CLAIM`, `progress=0.0`, `restart=False`. If `run_open` is False this is a new run:
   `tries=1`, `run_open=True`, `last_outcome=None`. Record `claim_inputs` = current `result_version` of every task in
   needs ∪ uses ∪ extra_uses. Event `"{loop} took {id} on a lease."` (kind `claim`).

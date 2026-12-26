@@ -21,8 +21,8 @@ pub(crate) fn free(st: &mut TaskState) {
     st.step = Step::Ready;
 }
 
-/// The ready task to work on next: the first in rank order. A rerun that reads from a task which can itself be done now
-/// lets that one go first, since it would otherwise run once more on what that one posts. When all it reads from is being
+/// The ready task to work on next: the first in rank order. A task that stands on one which has to be done again now lets
+/// that one go first, since it would otherwise run once more on what that one posts. When all it reads from is being
 /// worked on, the next in rank order is taken; when nothing else is ready, it runs after all, so nothing ever waits idle.
 fn next_task(graph: &Graph, states: &IndexMap<String, TaskState>) -> Result<Option<String>> {
     let mut ready = Vec::new();
@@ -48,16 +48,16 @@ fn next_task(graph: &Graph, states: &IndexMap<String, TaskState>) -> Result<Opti
     Ok(ready.first().map(|t| t.to_string()))
 }
 
-/// What a rerun reads from that is ready or being worked on. Empty for a first run: that one starts on what there is.
+/// What a task stands on that is ready to be done again or being worked on. For a rerun that is all it reads from. A first
+/// run starts on what there is, so for it only the tasks it needs count.
 fn inputs_to_come<'a>(graph: &'a Graph, states: &IndexMap<String, TaskState>, task_id: &str) -> Result<Vec<&'a String>> {
-    if !states.get(task_id).is_some_and(|st| st.result_version >= 1) {
-        return Ok(Vec::new());
-    }
+    let rerun = states.get(task_id).is_some_and(|st| st.result_version >= 1);
+    let uses = if rerun { graph.uses_of(task_id) } else { &[] };
     let coming = |t: &&String| {
         states.get(*t).is_some_and(|st| !is_done(st) && matches!(st.status, Status::Ready | Status::Active))
             && graph.tasks.get(*t).is_some_and(|d| d.kind != "person")
     };
-    Ok(task_of(graph, task_id)?.needs.iter().chain(graph.uses_of(task_id)).filter(coming).collect())
+    Ok(task_of(graph, task_id)?.needs.iter().chain(uses).filter(coming).collect())
 }
 
 /// A unix time as local time, or None when it is not a date this computer can show.
