@@ -12,10 +12,9 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 22:25: 19 of 65 tasks are done for $147 (order limit $200). `clear-rights` has passed: the digital blocks are clear with rules, the
-  old token lookup is not. `physics-budget` designs the allowed lookup (R31) and the scales of the head (R25, R26) and measures the
-  agreement again: **this decides whether 0.95 can be held.** `plan-charge` runs beside it. `cost-schedule` and `pick-process` wait.
-  F26 is built, but not in service yet: restart at a calm moment (`python3 .wt/tools/calm.py 58`, then `bash .wt/tools/restart.sh`).
+- 23:18: 19 of 65 tasks are done for $158 (order limit $200). `physics-budget` has passed with the allowed lookup: 334 mm2, 301 us per
+  token, agreement 0.961 (lowest 0.956). `cost-schedule` (try 3) and `plan-current` run; `set-targets` and `plan-charge` run again
+  after them, then `pick-process`. F26 and F27 are built, but not in service yet: restart when `plan-current` has ended.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
   (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
@@ -114,6 +113,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 22:25 | `clear-rights` passed (try 4, red team could not break it). Export figure TPP 929.5 at 12 bits, under the limit of 1,600 | | The rules are those quoted to `physics-budget`; only R31 has two words more ("no second step that is read"). `physics-budget` runs since 22:25 |
 | 22:40 | `plan-charge` passed (256 mm2, 408 us, agreement 0.970), but its plan puts the token lookup into mask ROM, which rule R7 of `clear-rights` forbids | F27: only `freeze-spec` is linked to `clear-rights`. The chip plans and the circuits never saw the patent rules | Every task now gets them as `inputs/design_rules.json`, and maker, checker and red team are told to hold the work against them. `plan-charge` sent back at 22:43 with R7, R31 and R33 in full |
 | 22:39 | 4 programs of `plan-charge` were stopped at the limit of 3 GB of memory for each agent | The guard did its work; the task went on and passed | |
+| 23:18 | **0.95 can be held with the allowed lookup.** `physics-budget` passed: with all errors at once the chip keeps 0.961 on average and 0.956 in the lowest of 16 draws (a quick check on the model's own text, not the order's score) | Uncut input lines of 1,024 columns keep only 0.79, because the noise frozen on a long line cannot be averaged away. Lines cut by switches into pieces of 32 columns bring the signal back | Price: 334.3 mm2 instead of 252.6 (the lookup alone 81). Gain: 301 us per token in the slow corner instead of 569. 50 score units, a table of gates for the scales (0.7 mm2) |
+| 23:18 | Open: 20.5 of the 81 mm2 are flip-flops for the offsets, only because rule R31 says "registers". In SRAM they would take about 1 mm2 | | Ask `clear-rights` when it runs the next time whether R31 needs registers there |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
