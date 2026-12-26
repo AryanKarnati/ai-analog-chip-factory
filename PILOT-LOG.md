@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 15:23 (26th): 29 of 65 tasks are done for $251 (order limit $300). Specification 1.0 is frozen. The factory runs with F31 since 15:18; all
-  repairs are in service. `pick-plan` and `bias-circuit` (the first circuit) run. Next: `seal-tests`
+- 16:42 (26th): 30 of 65 tasks are done for $261 (order limit $300). Specification 1.0 is frozen. The factory runs with F32 since 16:40; all
+  repairs are in service. `mvm-circuit` (the core of the chip) and `event-chain` run. Next: `seal-tests`
   and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -156,6 +156,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 15:18 | Restarted with F31. The factory said: "New version of its own tools: check-rules, extract-wiring" | | `flow-check` try 2 starts anew with matching checksums |
 | 15:22 | `flow-check` passed on try 2 ($6.21 in all): the first drawn circuit. 0 violations in the foundry's precheck with density and antenna rules, LVS matches, 5.5% slower after layout, at most 6.9% (allowed: 30%). F31 holds in real use | | `bias-circuit`, the first circuit of the chip itself, has started |
 | 15:51 | F32: `pick-plan` chose `plan-charge` (fallback `plan-current`), but its test could not pass: it looks for a measuring program `check_edge.py` under tools/ that is not there. The maker noticed, measured with a stand-in, said so, and asked the council, which kept the test | The test writer most likely planned it as a ruler of its own (its test says "the fixed ruler"; the answer itself is no longer on disk). The factory takes only rulers that the task's card lists, and dropped any other **without a word** | Such a program now goes beside the test, and the test writer is told; its instructions say so too. In the running order the test writer already repairs the test itself: the measurement goes into the test |
+| 16:40 | **`pick-plan` passed ($9.45): the chip is built from `plan-charge`**, `plan-current` stays as the fallback, `plan-time` breaks the energy limit (72.1 uJ). With every block at the edge of its spec 64 of 64 simulated dies keep 0.95 (lowest 0.958); with dead lines too, 119 of 120 (lowest 0.9492). 14 blocks have their spec: 685 us, 67.0 uJ, 417.7 mm2 together | The pick had hung on the plans' different guesses for leakage. The task measured it with the kit's transistors: the order holds (0.22 against 0.14) | 15 tasks can start. `mvm-circuit` and `event-chain` run; `bias-circuit` starts anew on the real numbers, as it had to. Not checked by `pick-plan`: the scorecard's flips, task and retrieval targets |
+| 16:40 | Restarted with F32, just after a result | | |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
