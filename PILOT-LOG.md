@@ -8,11 +8,11 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 ## Now
 
 - 2026-12-25 12:22: orders 1 to 5 are deleted. The new Pilot order runs. It is called `order-1` again. Limits: $10 of plan use per
-  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) to $200 at 21:36 ($130 used) to $250 at 23:42 ($172 used) and to $300 at 03:46 ($230 used).
+  task (raised by the council), 90 minutes per agent, 2 agents at once. Order limit: $100, raised to $150 at 18:00 ($69 used) to $200 at 21:36 ($130 used) to $250 at 23:42 ($172 used) to $300 at 03:46 ($230 used) and to $350 at 17:45 on the 26th ($273 used).
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 16:57 (26th): 31 of 65 tasks are done for $264 (order limit $300). Specification 1.0 is frozen. The factory runs with F32 since 16:40; all
+- 17:45 (26th): 31 of 65 tasks are done for $273 (order limit $350). Specification 1.0 is frozen. The factory runs with F32 since 16:40; all
   repairs are in service. `mvm-circuit` (the core of the chip) and `bias-circuit` run. Next: `seal-tests`
   and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
@@ -159,6 +159,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 16:40 | **`pick-plan` passed ($9.45): the chip is built from `plan-charge`**, `plan-current` stays as the fallback, `plan-time` breaks the energy limit (72.1 uJ). With every block at the edge of its spec 64 of 64 simulated dies keep 0.95 (lowest 0.958); with dead lines too, 119 of 120 (lowest 0.9492). 14 blocks have their spec: 685 us, 67.0 uJ, 417.7 mm2 together | The pick had hung on the plans' different guesses for leakage. The task measured it with the kit's transistors: the order holds (0.22 against 0.14) | 15 tasks can start. `mvm-circuit` and `event-chain` run; `bias-circuit` starts anew on the real numbers, as it had to. Not checked by `pick-plan`: the scorecard's flips, task and retrieval targets |
 | 16:40 | Restarted with F32, just after a result | | |
 | 16:56 | `event-chain` passed on try 1 ($3.07): it says when a token is finished. 72 noisy runs: no early, double or missing token and no stall. 607 us per token in the slow corner, of which 27.5 us rest on a guessed spread of the converters | | `mvm-circuit` and `bias-circuit` get their tests |
+| 17:42 | `mvm-circuit`, the analog core, has its first full circuit ($8.58 so far). In ngspice: score noise 0.00167 (allowed 0.0026), weight spread 0.00145 (0.0024), settling 5.4 us (9 us), 7.1 uJ a token (9.5 uJ), 5.9 sigma (3.26 needed). Its test failed, because it wants the rung "spice" on five numbers that no simulation gives: two areas, the needed sigma, and the rates of stuck and leaky cells | The test's fault. The maker kept the true rungs (model, guess) and asked. The council: write the test again for exactly these five, and move no limit | No help from outside. **To watch:** the defect rates are guesses (0.5 defects/cm2), and the areas wait for `mvm-layout`. The filling of the lines is made of transistor gates with a trim, as `plan-charge` has it, so the finding of 03:46 is answered |
+| 17:45 | Order limit raised from $300 to $350 ($273 used) | 34 tasks are left | |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
