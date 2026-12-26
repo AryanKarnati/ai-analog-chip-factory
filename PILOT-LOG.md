@@ -12,10 +12,10 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 21:10: the factory was restarted with all repairs up to F25. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 20:55: 15 of 65 tasks are done for about $113 (order limit $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
+- 21:21: 16 of 65 tasks are done for about $126 (order limit $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
-  (251 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `cost-schedule`, `clear-rights` (sent back at 20:58 with one
-  question). `pick-process` and `sweep-head` run. No chip design exists yet.
+  (252.6 mm2, 569 us per token), `set-targets` (95%, 1,000 tokens/s), `clear-rights`, `sweep-head`, `system-spec`.
+  `cost-schedule` (try 2) and `sweep-l01-08` run; `pick-process` waits for the first. No chip design exists yet.
 
 ## Plan
 
@@ -96,6 +96,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 20:58 | F25: `cost-schedule` had asked `clear-rights` whether weights in SRAM with shared multipliers are clear of patents. The question was marked done at once, and nobody answered it | A question to another task only linked the two. When the other one had posted already, that old result counted as the answer | A question to a task whose result the asker had read already now sends that task back with the question (at most twice for each pair), and stays open until it posts again. The lost question was sent to `clear-rights` by hand |
 | 21:09 | `clear-rights` answered: weights in SRAM with shared multipliers are clear of patents under rules R12, R15 to R20 and R22 (51 patents looked at). The narrow point is Google's US11727259B2: rule R16 | | The rules now name the part of the chip they are for |
 | 21:09 | `pick-process` failed try 1: 291.8 mm2 times the council's margin of 1.3 is 379.4, just under the 380 of `set-targets`, but pads, seal ring and gaps were left out | The work was wrong, not the test. But the 380 is a number of `set-targets`, not of the order, which sets no limit on area | Try 2 runs. If it cannot meet the 380, `set-targets` has to say where the 380 comes from |
+| 21:20 | `cost-schedule` failed try 1: its circuit for picking the token holds the head's 50,257 scale factors as a fixed table in logic. The rules of `clear-rights` do not clear such a table, and the estimate did not say so | The work was wrong, not the test. R7 forbids weights of the head in transistors or read-only memory. Whether a scale factor counts as a weight is not decided there | Try 2 runs with the finding. If it asks `clear-rights`, F25 now delivers the question |
+| 21:21 | `cost-schedule` has used $29 of the $126, for 6 results | It reads `physics-budget`, `clear-rights` and `lab-q27`, and each of them moved. `pick-process` needs it, so it cannot simply wait | Looked at, nothing changed: F20 and F24 already let its inputs go first |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
 owner" (approved in chat). 13:21 `run-reference` passed on try 1 ($1.95).
