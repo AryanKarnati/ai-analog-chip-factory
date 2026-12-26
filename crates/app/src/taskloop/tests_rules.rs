@@ -931,6 +931,53 @@ fn test_a_ruler_that_landed_elsewhere_gets_one_more_checker_call() {
 }
 
 #[test]
+fn test_a_program_that_is_no_tool_of_the_task_goes_beside_the_test_and_the_checker_hears_of_it() {
+    // F32: it was dropped without a word, and the test that looked for it under tools/ could never pass
+    let env = env();
+    let oid = new_order(&env);
+    let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+    let log = seen.clone();
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        let beside = fs::read_to_string(call.workdir.join("tests/open/check_edge.py")).ok();
+        log.lock().push((call.prompt.clone(), beside.clone()));
+        write_parts(call, "x = 1\n", "y = 2\n");
+        if beside.is_some() {
+            return Some(described(json!({})));
+        }
+        fs::create_dir_all(call.workdir.join("rulers")).unwrap();
+        fs::write(call.workdir.join("rulers/check_edge.py"), "z = 3\n").unwrap();
+        Some(described(json!({"rulers": [{"name": "check_edge", "file": "rulers/check_edge.py", "description": "d"}]})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, "trace-ops");
+    let mut inp = first_inputs(&tl, &job);
+    let tests = ok(tl.testfirst(&job, &mut inp));
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 2, "one more call, which knows about it");
+    assert_eq!(seen[1].1.as_deref(), Some("z = 3\n"), "the program is kept");
+    assert!(seen[1].0.contains("check_edge is no tool of this task") && seen[1].0.contains("tests/open/check_edge.py"));
+    assert!(tests.open.contains_key("check_edge.py") && tests.open.contains_key("test_open.py"));
+}
+
+#[test]
+fn test_a_ruler_is_known_by_its_files_name_too() {
+    let env = env();
+    let oid = new_order(&env);
+    let (task, ruler) = missing_ruler(&env, &oid);
+    let name = format!("{}.py", ruler.replace('-', "_"));
+    let agents = Arc::new(Scripted::new(&env).checker(move |call| {
+        write_parts(call, "x = 1\n", "y = 2\n");
+        fs::write(call.workdir.join("ruler.py"), "z = 3\n").unwrap();
+        Some(described(json!({"rulers": [{"name": name, "file": "ruler.py", "description": "d"}]})))
+    }));
+    let tl = loop_for(&env, &agents).with_tester(Arc::new(Accept { landed: None }));
+    let job = job_for(&tl, &oid, &task.id);
+    let mut inp = first_inputs(&tl, &job);
+    ok(tl.testfirst(&job, &mut inp));
+    assert_eq!(env.store().latest(&oid, "tools", &ruler).unwrap().unwrap().value["status"], "ready");
+}
+
+#[test]
 fn test_the_next_checker_call_gets_the_test_it_left() {
     let env = env();
     let oid = new_order(&env);

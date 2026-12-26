@@ -550,6 +550,9 @@ disagrees. They come from a second read of the blueprint against the code, and f
   test: `rulers: [{name, file, description}]` in TESTWRITER_SCHEMA. A ruler is one Python file. It prints one JSON
   object on stdout, answers `--help`, and answers `--selftest` with exit 0 after it accepted a planted good case and
   rejected a planted bad one. The task loop runs the self-test (lab Python, 120 s) before registering it.
+- A program the checker lists under `rulers` that is **no tool of the task** cannot become one. The factory puts it beside the
+  open part of the test and sends the checker its problem, so that no test waits for a file under tools/ that never comes.
+  A ruler's name may be given as its file's name (`check_em`, `check_em.py`).
 - `register_ruler` (engine/src/rulers.rs) accepts only a ruler of the task's own `tools` whose status is `missing`. If another
   checker registered it first, it returns False; the task loop then refreshes the tools folder and asks the checker
   again with the problem "The ruler <name> now exists. Use tools/<name>/<file>."

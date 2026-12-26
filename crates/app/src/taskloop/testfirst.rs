@@ -22,6 +22,11 @@ const CHECKER_TRIES: usize = 2;
 const RULER_SELFTEST_S: f64 = 120.0;
 /// The text of a refused ruler: it now exists, so the checker uses it (§5.5 A).
 const LANDED: &str = "now exists. Use tools/";
+
+/// A tool's name as the blueprint writes it. A checker also gives its file's name: "check_em" or "check_em.py".
+fn tool_name(given: &str) -> String {
+    given.trim().trim_end_matches(".py").replace('_', "-")
+}
 /// The checker's test runs get this many seconds each.
 const CHECK_S: f64 = 60.0;
 
@@ -187,7 +192,7 @@ impl TaskLoop {
         let attempt = self.engine.store.start_attempt(&Attempt::new(job.oid(), job.tid(), inp.n, 0, "checker",
                                                                     workdir.to_string_lossy().into_owned()))?;
         let waits = self.only_waits(job);
-        let (result, open, hidden) = {
+        let (result, mut open, hidden) = {
             let _cleanup = Cleanup(vec![workdir.join("tests").join("hidden"), workdir.join("sealed")]);
             let result = job.checker.run(&call, Some(&waits));
             let open = files::test_files(&workdir.join("tests").join("open"));
@@ -204,7 +209,7 @@ impl TaskLoop {
         let data = result.data.clone().filter(Value::is_object).unwrap_or_else(|| json!({}));
         let meta = Meta { open_description: text_of(&data, "open_description"),
                           hidden_description: text_of(&data, "hidden_description"), canary: canary.to_string() };
-        let (mut problems, mut only_landed) = self.rulers(job, inp, workdir, &data)?;
+        let (mut problems, mut only_landed) = self.rulers(job, inp, workdir, &data, &mut open)?;
         let tests = Tests { open, hidden, description: meta.open_description.clone() };
         if !result.ok {                  // its folder may still hold the earlier test, which it did not go through
             let why = short(result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or("there was no answer"), 300);
@@ -273,15 +278,34 @@ impl TaskLoop {
     }
 
     /// Registers the rulers the checker wrote (§5.5 A). Returns (problems for the next call, only_landed).
-    fn rulers(&self, job: &Job, inp: &mut Inputs, workdir: &Path, data: &Value) -> Flow<(Vec<String>, bool)> {
+    ///
+    /// A program that is no tool of this task never comes under tools/, so a test that looks for it there can never pass.
+    /// It goes beside the open part instead, and the checker is told.
+    fn rulers(&self, job: &Job, inp: &mut Inputs, workdir: &Path, data: &Value, open: &mut Files) -> Flow<(Vec<String>, bool)> {
         let mut problems = Vec::new();
         let mut refused = Vec::new();
         let mut touched = false;
         for ruler in data["rulers"].as_array().into_iter().flatten().filter(|r| r.is_object()) {
-            let name = text_of(ruler, "name");
+            let given = text_of(ruler, "name");
+            let name = tool_name(&given);
+            if !job.task.tools.contains(&name) {
+                let source = inside(workdir, &text_of(ruler, "file"));
+                let file = source.as_deref().and_then(Path::file_name).map(|f| f.to_string_lossy().into_owned());
+                let text = source.and_then(|path| fs::read(path).ok()).map(|bytes| py::universal_newlines(&bytes));
+                let mut problem = format!("{given} is no tool of this task, so it cannot become a ruler and will not be under \
+                                           tools/. A program that only your test needs belongs beside the test.");
+                if let (Some(file), Some(text)) = (file.filter(|f| f.ends_with(".py")), text) {
+                    problem += &format!(" It now lies there as tests/open/{file}. Write the same file into tests/hidden/ when \
+                                         that part needs it, let both parts take it from beside themselves, and do not list it \
+                                         under rulers.");
+                    open.entry(file).or_insert(text);
+                }
+                problems.push(problem);
+                continue;
+            }
             let rec = &inp.tools_index[name.as_str()];
-            if !job.task.tools.contains(&name) || self.tools.may_change(&job.task, &name) || rec["status"].as_str() != Some("missing") {
-                continue;                // not this task's, the maker's own work, or there already
+            if self.tools.may_change(&job.task, &name) || rec["status"].as_str() != Some("missing") {
+                continue;                // the maker's own work, or there already
             }
             touched = true;
             let Some(source) = inside(workdir, &text_of(ruler, "file")) else {

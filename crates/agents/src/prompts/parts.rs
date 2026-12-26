@@ -433,7 +433,9 @@ pub(super) const SEAL_TEXT: &str = "HOW SEALING WORKS: the maker hands over one 
 pub(super) fn rulers_rule() -> &'static str {
     "RULERS: a ruler you write is one Python file. It prints one JSON object on stdout, answers --help, and answers \
      --selftest with exit 0 only after it accepted a planted good case and rejected a planted bad one. Write it under \
-     rulers/ and list it under \"rulers\" in your answer."
+     rulers/ and list it under \"rulers\" in your answer. Only a tool of this task that is marked missing can become a \
+     ruler. Any other program your test needs goes beside the test, as a .py file in tests/open/ and in tests/hidden/: \
+     nothing else you write is kept."
 }
 
 /// Both lines of a limit: what one call may use (DESIGN.md §5.5 S). Empty when no limit is known.
