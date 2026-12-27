@@ -761,9 +761,10 @@ no test, no sealed item and no process of the test. It costs 10 ms.
   program on them by itself, or opens a pickle (a Python audit hook). `check_tests` reads every test file for the same
   mistakes, so the checker hears about them before any maker starts.
 - A pass needs exit code 0 and the test's own last line with `"pass": true`.
-- A test can still be wrong when it meets real work: it breaks a rule of `made.py`, or it ends without that last line.
-  That is the test's fault (`TestOutcome.fault`), not the maker's. Its checker repairs it, once per try, and the same
-  approaches are tested again. It is not a failed try, unless the repaired test is wrong again.
+- A test can still be wrong when it meets real work: it breaks a rule of `made.py`, it ends without that last line, or
+  the clock stops the file (`test_timeout_s`) before it comes to a verdict. That is the test's fault
+  (`TestOutcome.fault`), not the maker's. Its checker repairs it, once per try, and the same approaches are tested again.
+  It is not a failed try, unless the repaired test is wrong again.
 - A link in `outputs/` that leads out of it fails the approach: it could point at a sealed file. So does a link that a
   run leaves behind and that leads where only the test can look (the test's own folder, `/tmp`, `/proc`, `/dev`): the
   program cannot follow it, but the test would, and take the hidden file for the program's work.

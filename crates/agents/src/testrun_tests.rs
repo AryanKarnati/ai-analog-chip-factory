@@ -110,6 +110,23 @@ fn test_timeout_fails_with_case() {
     assert_eq!(out.details[0]["exit"], Value::Null);
 }
 
+/// F35: a file without a verdict says nothing about what was made, also when it is hidden or another file passes.
+#[test]
+fn test_a_file_that_the_clock_stops_is_the_fault_of_the_test() {
+    let tmp = tempfile::tempdir().unwrap();
+    let good = "print('{\"pass\": true}')\n";
+    let slow = "import time\ntime.sleep(10)\n";
+    let out = run(&bench(2.0), &[part!("open", [("test_a.py", good)]), part!("hidden", [("test_slow.py", slow)])],
+                  &approach(tmp.path(), &[]), &json!({}));
+    assert!(!out.passed);
+    let fault = out.fault.unwrap_or_default();
+    assert!(fault.starts_with("test_slow.py: It was stopped after 2 s with what the maker handed over"), "{fault}");
+    // a verdict that came in time is one, also a no
+    let no = "print('{\"pass\": false, \"case\": \"too wide\"}')\n";
+    let out = run(&bench(30.0), &[part!("hidden", [("test_a.py", no)])], &approach(tmp.path(), &[]), &json!({}));
+    assert_eq!((out.passed, out.fault), (false, None));
+}
+
 #[test]
 fn test_verify_hook_fails_without_running_tests() {
     let tmp = tempfile::tempdir().unwrap();

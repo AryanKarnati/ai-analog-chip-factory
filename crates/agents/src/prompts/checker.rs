@@ -2,7 +2,7 @@
 use super::parts::*;
 use super::{CheckerPrompt, RedteamPrompt};
 use factory_core::contracts::RUNGS;
-use factory_core::py::dumps_pretty;
+use factory_core::py::{dumps_pretty, fmt_g};
 use serde_json::Value;
 
 pub fn checker_prompt(p: &CheckerPrompt) -> String {
@@ -194,6 +194,17 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
         ]
         .map(String::from),
     );
+    if let Some(m) = p.test_minutes.filter(|m| *m > 0.0) {
+        // F35: a hidden test gave one simulation 15 minutes, as much as the whole file has. It ended without a verdict
+        lines.push(format!(
+            "- The factory stops a test file after {} minutes, and then nobody has a verdict. What the maker hands over can be \
+             far larger than your stand-in, such as a netlist of 60,000 cells: choose your cases for the largest result the \
+             limits allow, and run what can run side by side. Give every program you start its own timeout. Those that run one \
+             after another add up to at most {} minutes, because on a busy computer each gets up to twice its time. Then the \
+             file still ends with its last line, and its case names the program that was too slow.",
+            fmt_g(m), fmt_g(m / 2.0)
+        ));
+    }
     lines.push(format!("- {}", rulers_rule()));
     lines.push(
         "- Do not write a maker tool yourself. One that is missing from tools/ comes from the maker, under outputs/.".into(),

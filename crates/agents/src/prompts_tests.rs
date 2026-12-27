@@ -236,6 +236,7 @@ struct Checker {
     sealed: Vec<String>,
     earlier: bool,
     minutes: Option<f64>,
+    test_minutes: Option<f64>,
     budget: Option<f64>,
     blueprint: Option<Value>,
 }
@@ -257,6 +258,7 @@ impl Checker {
             sealed: Vec::new(),
             earlier: false,
             minutes: None,
+            test_minutes: None,
             budget: None,
             blueprint: None,
         }
@@ -278,6 +280,7 @@ impl Checker {
             sealed: &self.sealed,
             earlier: self.earlier,
             minutes: self.minutes,
+            test_minutes: self.test_minutes,
             budget_usd: self.budget,
             blueprint_raw: self.blueprint.as_ref(),
         };
@@ -1536,6 +1539,16 @@ fn test_made_lines_say_the_model_is_given_by_path_and_the_refused_list_and_file_
                            no / in front and no .. in it."
     ));
     assert!(text.find("- It can read the model").unwrap_or(0) > text.find("made.run(").unwrap_or(usize::MAX));
+}
+
+/// F35: a hidden test was stopped by the clock, and the maker lost a try for it.
+#[test]
+fn test_checker_prompt_says_when_the_factory_stops_a_test_file_and_how_to_share_the_time_out() {
+    let text = Checker { test_minutes: Some(15.0), ..Checker::new() }.text();
+    assert!(text.contains("- The factory stops a test file after 15 minutes, and then nobody has a verdict."));
+    assert!(text.contains("Those that run one after another add up to at most 7.5 minutes, because on a busy computer each \
+                           gets up to twice its time."));
+    assert!(!checker_text().contains("The factory stops a test file after"), "no limit given, no line");
 }
 
 /// F34: a hidden test failed a softmax for 8 changed words of 1,536 where 7 were allowed.

@@ -341,6 +341,9 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
     };
     if got.timed_out {
         run.tail = tail_of(&format!("{stdout}{stderr}"));
+        if !memory_stopped {
+            run.fault = Some(late_text(timeout_s));
+        }
         return Ok(run);
     }
     let obj = last_json_object(&stdout).unwrap_or_default();
@@ -351,6 +354,15 @@ fn run_one(job: &Job, name: &str, root: &Path, env: &BTreeMap<String, String>, t
     run.passed = got.exit == Some(0) && obj.get("pass") == Some(&Value::Bool(true));
     run.fault = fault_text(got.exit, obj.get("pass"), &stderr);
     Ok(run)
+}
+
+/// A file that the clock stopped says nothing about what was made (F35): a unit that met its limits lost a try because
+/// its hidden test gave one simulation as much time as the whole file has.
+fn late_text(limit_s: f64) -> String {
+    format!("It was stopped after {} s with what the maker handed over, before it came to a verdict. Either it takes too \
+             long with a real result, or a program in it has a timeout that leaves the file no time to say so. Test fewer \
+             cases or a part of the result, and give every program a timeout that lets the file end with its last line.",
+            py::fmt_g(limit_s))
 }
 
 /// What the test itself did wrong, whatever was made: it broke a rule of made.py, or its verdict cannot be read.

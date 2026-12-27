@@ -91,6 +91,8 @@ pub struct CheckerPrompt<'a> {
     pub sealed: &'a [String],
     pub earlier: bool,
     pub minutes: Option<f64>,
+    /// the minutes after which the factory stops one test file
+    pub test_minutes: Option<f64>,
     pub budget_usd: Option<f64>,
     pub blueprint_raw: Option<&'a Value>,
 }
@@ -111,6 +113,7 @@ impl<'a> CheckerPrompt<'a> {
             sealed: &[],
             earlier: false,
             minutes: None,
+            test_minutes: None,
             budget_usd: None,
             blueprint_raw: None,
         }
