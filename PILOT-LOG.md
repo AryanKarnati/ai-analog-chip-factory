@@ -12,8 +12,8 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 20:28 (26th): 33 of 65 tasks are done for $297 (order limit $350). Specification 1.0 is frozen. The factory runs with F33 since 18:24; all
-  repairs are in service. `mvm-circuit`, the analog core, is done. `attn-circuit` and `dft-circuit` run. Next: `seal-tests`
+- 20:52 (26th): 34 of 66 tasks are done for $300 (order limit $350; `lab-q73` is new). Specification 1.0 is frozen. The factory runs with F33 since 18:24; all
+  repairs are in service. `mvm-circuit`, the analog core, and `dft-circuit` are done. `attn-circuit` and `elem-circuit` run. Next: `seal-tests`
   and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
   `set-envelope`, `define-evals`, `device-data`, `fold-weights`, `lab-q27`, `noise-probe`, `profile-ranges`, `physics-budget`
@@ -168,6 +168,7 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 19:01 | **Risk for a real chip:** the plates now add up to 128 mm2 of MIM capacitor, 731 times the kit's *recommended* total (rule MIM.gR, 0.175 mm2). The letter to IHP from `lab-q27` asks about 27.5 mm2 only | A bigger, trim-free cell | Only IHP can say whether it makes that. When the owner sends the letter it has to ask about 128 mm2 (not sent; only the owner writes to IHP) |
 | 20:27 | `dft-circuit`: the maker found a mistake in its open test and asked the council. The test counted the power of the fuse banks as 0 (a minus sign too many, hidden by `max(0, p)`) | The council (3 of 3) had the test written again. Read by me: the sign is right now, a bank that measures zero or less fails, and the limit of 100 uW has not moved | The design should still pass: 58.3 uW posted, 26.7 uW of it from the banks. The maker checks its work against the new test |
 | 20:27 | **Second gap for a real chip:** IHP's open kit has no fuse cell. The 296 fuse bits of `dft-circuit` (spares and trims) are simulated with a resistor in place of the fuse | The circuit reads a fuse right at 1 kOhm or less (whole) and 5 kOhm or more (blown) | Only IHP can say whether it has a fuse or other one-time memory cell. The letter from `lab-q27` does not ask this yet: add it, together with the 128 mm2 |
+| 20:52 | **`dft-circuit` passed ($9.22 in all)**, on the corrected test: 296 fuse bits, all 20 test points of the plan reached, 58.8 uW in inference at the worst corner (allowed 100), 48 random power-ups read right | The fuse banks now count: 0.375 uW each | Its request for a fuse became the task `lab-q73`: look for a fuse the kit's rules allow, size it and draw it. This computer cannot prove that a fuse burns through; that takes IHP's word or a test chip. `elem-circuit` runs |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
