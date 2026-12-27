@@ -182,6 +182,12 @@ pub(super) fn checker_rules(p: &CheckerPrompt) -> Vec<String> {
             "- Tests should finish in a few minutes. The maker runs the open part again and again while it works, so keep that \
              part under two minutes on this computer: load a model once, and test on samples. Give a pass band that honest \
              work can meet, and test what the card asks for, not how it is written down.",
+            // F34: 8 changed words of 1,536 failed a softmax that may change 0.5%, so 7. Chance decided, not the circuit
+            "- A limit on a share or a rate (the same next word on 99.5% of the positions, an error rate) needs enough cases, in \
+             the open part and in the hidden part: so many that at the limit itself at least 50 of them go wrong, which is \
+             10,000 positions for 0.5%. With 1,500 a design that has a third of the limit to spare still fails more than one \
+             time in ten, by chance alone. Run them in batches. When so many cannot be run in the time, test a measure that \
+             chance moves less, such as a margin in sigma or a mean, and say in the open part how many cases count.",
             "- To see that your test can pass, try its parts on a small stand-in you make up: a few points, one or two seeds. Do \
              not do the maker's work yourself, and start nothing that takes more than five minutes: the maker waits for you. \
              Where a band must come from a measurement, measure a sample.",

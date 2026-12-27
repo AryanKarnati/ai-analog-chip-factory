@@ -1538,6 +1538,28 @@ fn test_made_lines_say_the_model_is_given_by_path_and_the_refused_list_and_file_
     assert!(text.find("- It can read the model").unwrap_or(0) > text.find("made.run(").unwrap_or(usize::MAX));
 }
 
+/// F34: a hidden test failed a softmax for 8 changed words of 1,536 where 7 were allowed.
+#[test]
+fn test_checker_prompt_asks_for_so_many_cases_that_chance_does_not_decide() {
+    let text = checker_text();
+    assert!(text.contains("- A limit on a share or a rate (the same next word on 99.5% of the positions, an error rate) needs \
+                           enough cases, in the open part and in the hidden part: so many that at the limit itself at least 50 \
+                           of them go wrong, which is 10,000 positions for 0.5%."));
+    // the line's figures: how often a design at two thirds of the limit goes over it (Poisson)
+    let over = |n: f64| {
+        let (mean, allowed) = (n * 0.005 * 2.0 / 3.0, (n * 0.005) as i32);
+        let mut term = (-mean).exp();
+        let mut within = term;
+        for k in 1..=allowed {
+            term *= mean / k as f64;
+            within += term;
+        }
+        1.0 - within
+    };
+    assert!(over(1_500.0) > 0.10, "{}", over(1_500.0));
+    assert!(over(10_000.0) < 0.01, "{}", over(10_000.0));
+}
+
 #[test]
 fn test_checker_prompt_has_the_hidden_case_rule_and_the_three_new_lines() {
     let text = checker_text();
