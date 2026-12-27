@@ -12,7 +12,7 @@ This file is also the crash log. If the computer stops, read **Now** and **Plan*
 - 16:58: the owner lowered the accuracy floor from 99% to 95%. Every finished task was tested again on it, and all held.
 - 17:27: the council decided the shape of the chip: only the output layer is analog (89% of the weights), the 8 blocks are digital.
 - 23:30: the factory was restarted with all repairs up to F27. 17:59: `set-targets` was sent back, because it still demanded 99%.
-- 19:03 (26th): 33 of 65 tasks are done for $289 (order limit $350). Specification 1.0 is frozen. The factory runs with F33 since 18:24; all
+- 20:28 (26th): 33 of 65 tasks are done for $297 (order limit $350). Specification 1.0 is frozen. The factory runs with F33 since 18:24; all
   repairs are in service. `mvm-circuit`, the analog core, is done. `attn-circuit` and `dft-circuit` run. Next: `seal-tests`
   and the other block circuits.
 - 21:21: 16 of 65 tasks are done for about $126 (order limit then $150): `survey-prior`, `sign-access`, `run-reference`, `trace-ops`,
@@ -166,6 +166,8 @@ tries, went to the council three times, and the order was parked. The agents' wo
 | 18:24 | Restarted with F33. `mvm-circuit` try 2 starts anew (6 minutes lost) and now has the hint about mixed corners | | `attn-circuit` gets its test |
 | 19:01 | **`mvm-circuit` passed on try 2 ($17.19 in all): the analog core of the chip as a circuit.** In ngspice: score noise 0.0014 (allowed 0.00167), weight spread 0.00175 (0.0024), settling 7.8 us (9), 8.3 uJ a token (9.5), 5.4 sigma (3.36 needed); line error at most 0.00028 in all 15 mixes of transistor and capacitor corner | With the hint of F33 the maker found the cause itself and a better way than mine: every weight cell holds the same total capacitance, so the lines need no fill and no trim | It costs 45% more capacitor plate in the same cell pitch. Areas are arithmetic until `mvm-layout`; defect rates stay guesses |
 | 19:01 | **Risk for a real chip:** the plates now add up to 128 mm2 of MIM capacitor, 731 times the kit's *recommended* total (rule MIM.gR, 0.175 mm2). The letter to IHP from `lab-q27` asks about 27.5 mm2 only | A bigger, trim-free cell | Only IHP can say whether it makes that. When the owner sends the letter it has to ask about 128 mm2 (not sent; only the owner writes to IHP) |
+| 20:27 | `dft-circuit`: the maker found a mistake in its open test and asked the council. The test counted the power of the fuse banks as 0 (a minus sign too many, hidden by `max(0, p)`) | The council (3 of 3) had the test written again. Read by me: the sign is right now, a bank that measures zero or less fails, and the limit of 100 uW has not moved | The design should still pass: 58.3 uW posted, 26.7 uW of it from the banks. The maker checks its work against the new test |
+| 20:27 | **Second gap for a real chip:** IHP's open kit has no fuse cell. The 296 fuse bits of `dft-circuit` (spares and trims) are simulated with a resistor in place of the fuse | The circuit reads a fuse right at 1 kOhm or less (whole) and 5 kOhm or more (blown) | Only IHP can say whether it has a fuse or other one-time memory cell. The letter from `lab-q27` does not ask this yet: add it, together with the 128 mm2 |
 | 22:05 | `sweep-l09-16`, `sweep-l17-24`, `sweep-l25-32` passed with "nothing to do" | The model has 8 layers | |
 
 Milestones of order 1: 13:05 `survey-prior` passed on try 2 ($10.92 with both tries). 13:07 `sign-access` signed as "Claude, on behalf of the
